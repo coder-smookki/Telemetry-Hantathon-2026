@@ -183,3 +183,25 @@ func (a *Assigner) Device(tripID string) (string, bool) {
 func (a *Assigner) Claims(tripID string) []string {
 	return append([]string(nil), a.claims[tripID]...)
 }
+
+// Near возвращает рейсы устройства deviceID с единственным устройством,
+// окно которых, расширенное на margin в обе стороны, содержит момент t, по
+// возрастанию идентификатора. Наблюдение в такой окрестности влияет на
+// контекст кинематического фильтра рейса, даже если назначено другому рейсу
+// или не назначено никому. Нулевое время даёт пустой результат.
+func (a *Assigner) Near(deviceID string, t time.Time, margin time.Duration) []string {
+	if t.IsZero() {
+		return nil
+	}
+	var out []string
+	for _, w := range a.byDevice[deviceID] {
+		if len(a.claims[w.TripID]) != 1 {
+			continue
+		}
+		if !t.Before(w.Start.Add(-margin)) && !t.After(w.End.Add(margin)) {
+			out = append(out, w.TripID)
+		}
+	}
+	sort.Strings(out)
+	return out
+}

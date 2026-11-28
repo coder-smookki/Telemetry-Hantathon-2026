@@ -20,10 +20,11 @@ func pointSize(p DevicePoint) int {
 	return len(b)
 }
 
-// offlineBuffer - офлайн-буфер терминала на время разрыва связи. Запись
-// хранится не дольше MaxAgeS секунд; при превышении числа записей или
-// объёма удаляются самые старые записи. Каждая потеря учитывается в
-// счётчике своей причины.
+// offlineBuffer - офлайн-буфер на время разрыва связи (терминала или
+// отправителя потока). Записи упорядочены по времени измерения и хранятся
+// не дольше MaxAgeS секунд; при превышении числа записей или объёма
+// удаляются самые старые записи. Каждая потеря учитывается в счётчике
+// своей причины.
 type offlineBuffer struct {
 	cfg         Buffer
 	items       []emitted
@@ -52,13 +53,17 @@ func (b *offlineBuffer) expire(now time.Time) {
 	}
 }
 
-// push помещает запись p в буфер, затем применяет срок хранения и
-// ограничения числа записей и объёма с удалением самых старых записей.
-func (b *offlineBuffer) push(p emitted) {
+// push помещает запись p в буфер по времени измерения, затем применяет
+// срок хранения на момент now и ограничения числа записей и объёма с
+// удалением самых старых записей.
+func (b *offlineBuffer) push(p emitted, now time.Time) {
 	b.buffered++
-	b.expire(p.t)
-	b.items = append(b.items, p)
+	i := sort.Search(len(b.items), func(i int) bool { return b.items[i].t.After(p.t) })
+	b.items = append(b.items, emitted{})
+	copy(b.items[i+1:], b.items[i:])
+	b.items[i] = p
 	b.bytes += p.size
+	b.expire(now)
 	for b.cfg.MaxRecords > 0 && len(b.items) > b.cfg.MaxRecords {
 		b.dropOldest(&b.lostRecords)
 	}
@@ -72,6 +77,18 @@ func (b *offlineBuffer) drain() []emitted {
 	out := b.items
 	b.items, b.bytes = nil, 0
 	return out
+}
+
+// popNewest извлекает самую новую запись; второе значение false, если
+// буфер пуст.
+func (b *offlineBuffer) popNewest() (emitted, bool) {
+	if len(b.items) == 0 {
+		return emitted{}, false
+	}
+	p := b.items[len(b.items)-1]
+	b.items = b.items[:len(b.items)-1]
+	b.bytes -= p.size
+	return p, true
 }
 
 // outageWindows возвращает разрывы связи ТС: из событий link_outage (от
@@ -166,7 +183,7 @@ func (vr *vehicleRun) transmit(sc *Scenario) {
 			oi++
 		}
 		if oi < len(vr.outages) && !p.t.Before(vr.outages[oi].start) {
-			buf.push(p)
+			buf.push(p, p.t)
 			continue
 		}
 		deliver(p, p.t.Add(latency()), DeliveryLive)

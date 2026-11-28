@@ -115,3 +115,38 @@ func TestNewPolylineRejectsDegenerate(t *testing.T) {
 		t.Fatalf("err = %v, want ErrShortPolyline", err)
 	}
 }
+
+// TestPolylineCandidates проверяет поиск ветвей рядом с точкой: на маршруте
+// туда и обратно по одной улице точка даёт два места (прямой и обратный
+// проход), ограничение участка оставляет одно, радиус отсекает дальние
+// места, ближайшее место совпадает с LocateWithin.
+func TestPolylineCandidates(t *testing.T) {
+	ref := NewLocalProjection(domain.LatLon{Lat: 61.0, Lon: 69.0})
+	l, err := NewPolyline([]domain.LatLon{ref.Inverse(0, 0), ref.Inverse(1000, 0), ref.Inverse(1000, 20), ref.Inverse(0, 20)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pt := ref.Inverse(300, 5)
+	cands, nearest := l.Candidates(pt, 0, l.Length(), 50, 30)
+	if len(cands) != 2 || math.Abs(cands[0].AlongM-300) > 0.5 || math.Abs(cands[1].AlongM-1720) > 0.5 {
+		t.Fatalf("candidates = %+v", cands)
+	}
+	if math.Abs(cands[0].DistanceM-5) > 0.5 || math.Abs(cands[1].DistanceM-15) > 0.5 || math.Abs(nearest.AlongM-300) > 0.5 {
+		t.Fatalf("distances %+v nearest %+v", cands, nearest)
+	}
+	within, _ := l.LocateWithin(pt, 1000, l.Length())
+	cands, nearest = l.Candidates(pt, 1000, l.Length(), 50, 30)
+	if len(cands) != 1 || math.Abs(cands[0].AlongM-1720) > 0.5 || math.Abs(nearest.DistanceM-within.DistanceM) > 1e-9 {
+		t.Fatalf("restricted = %+v nearest %+v want %+v", cands, nearest, within)
+	}
+	if cands, _ := l.Candidates(pt, 0, l.Length(), 10, 30); len(cands) != 1 {
+		t.Fatalf("radius 10 m = %+v", cands)
+	}
+	if cands, nearest := l.Candidates(pt, 3000, 4000, 50, 30); cands != nil || !math.IsInf(nearest.DistanceM, 1) {
+		t.Fatalf("empty range = %+v %+v", cands, nearest)
+	}
+	tip := ref.Inverse(1000, 10)
+	if cands, _ := l.Candidates(tip, 0, l.Length(), 50, 30); len(cands) != 1 {
+		t.Fatalf("turnaround tip must merge into one place: %+v", cands)
+	}
+}

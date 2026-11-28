@@ -16,6 +16,11 @@ import (
 // ревизия рейса отличается от ожидаемой (compare-and-swap не прошёл).
 var ErrRevisionConflict = errors.New("ports: revision conflict")
 
+// ErrNotSupported оборачивает ошибку операции Engine, которую реализация не
+// выполняет в своём режиме работы (например, Advance в режиме брокера, где
+// рейсы завершает рабочий процесс приёма). Это ожидаемый отказ, а не сбой.
+var ErrNotSupported = errors.New("ports: operation not supported in this mode")
+
 // LedgerOutcome - результат записи в журнал дедупликации.
 type LedgerOutcome string
 
@@ -55,21 +60,28 @@ type ObservationStore interface {
 	// Append сохраняет наблюдения; повтор EventID в рамках источника игнорируется.
 	Append(ctx context.Context, obs []domain.Observation) error
 	// Range возвращает наблюдения устройства с EventTime в [from, to],
-	// упорядоченные по (EventTime, SourceSeq, EventID).
+	// упорядоченные по EventTime. Порядок наблюдений с равным EventTime
+	// контрактом не задан (хранилища по-разному ставят отсутствующий
+	// SourceSeq): ядро само упорядочивает их полным порядком memstore.Less.
 	Range(ctx context.Context, tenantID, deviceID string, from, to time.Time) ([]domain.Observation, error)
 }
 
-// RevisionStore - хранилище неизменяемых ревизий вердиктов.
+// RevisionStore - хранилище неизменяемых ревизий вердиктов. Цепочка
+// ревизий принадлежит паре (арендатор, рейс): рейсы разных арендаторов с
+// одним идентификатором в одном хранилище не мешают друг другу.
 type RevisionStore interface {
-	// Commit сохраняет v как ревизию expectedLatest+1, если последняя
-	// сохранённая ревизия рейса равна expectedLatest (0 - ревизий нет), и
-	// возвращает сохранённую ревизию с заполненными Revision и Supersedes.
-	// Иначе возвращает ErrRevisionConflict. Прошлые ревизии не изменяются.
+	// Commit сохраняет v как ревизию expectedLatest+1 цепочки (v.TenantID,
+	// v.TripID), если последняя сохранённая ревизия этой цепочки равна
+	// expectedLatest (0 - ревизий нет), и возвращает сохранённую ревизию с
+	// заполненными Revision и Supersedes. Иначе возвращает
+	// ErrRevisionConflict. Пустые TenantID или TripID - ошибка. Прошлые
+	// ревизии не изменяются.
 	Commit(ctx context.Context, v domain.Verdict, expectedLatest int) (domain.Verdict, error)
-	// Latest возвращает последнюю ревизию рейса; второе значение false, если ревизий нет.
-	Latest(ctx context.Context, tripID string) (domain.Verdict, bool, error)
-	// History возвращает все ревизии рейса по возрастанию номера.
-	History(ctx context.Context, tripID string) ([]domain.Verdict, error)
+	// Latest возвращает последнюю ревизию рейса арендатора; второе значение
+	// false, если ревизий нет.
+	Latest(ctx context.Context, tenantID, tripID string) (domain.Verdict, bool, error)
+	// History возвращает все ревизии рейса арендатора по возрастанию номера.
+	History(ctx context.Context, tenantID, tripID string) ([]domain.Verdict, error)
 }
 
 // RawMessage - входящее сообщение источника до нормализации. Format:
@@ -95,10 +107,11 @@ type IngestResult struct {
 	Revised      []string `json:"revised"`
 }
 
-// LivePosition - актуальное положение ТС в live-проекции. Version растёт при
-// каждом продвижении позиции; позиция продвигается только более новым
-// валидным временем измерения. Stale - данных нет дольше StaleAfterS по
-// времени приёма.
+// LivePosition - актуальное положение ТС в live-проекции. Version - версия
+// записи устройства: растёт на 1 при каждом продвижении позиции (только
+// более новым валидным временем измерения) и при каждой смене признака
+// Stale. Stale - данных нет дольше StaleAfterS по времени приёма; переход в
+// Stale публикуется при Engine.Advance, возврат - при следующем приёме.
 type LivePosition struct {
 	TenantID   string        `json:"tenant_id"`
 	DeviceID   string        `json:"device_id"`
@@ -129,11 +142,14 @@ type TripSummary struct {
 }
 
 // Notification - событие для подписчиков (WebSocket): Kind = "position.delta"
-// (Version - версия live-позиции устройства) или "trip.revised" (Version -
-// номер новой ревизии рейса). TenantID - арендатор, которому принадлежит
-// событие (API рассылает его только подписчикам этого арендатора); Seq -
-// монотонный номер уведомления в пределах ядра, по пропуску номера клиент
-// понимает, что нужна повторная синхронизация.
+// (Version - версия live-записи устройства, Payload - LivePosition) или
+// "trip.revised" (Version - номер новой ревизии рейса, Payload -
+// domain.Verdict). TenantID - арендатор, которому принадлежит событие (API
+// рассылает его только подписчикам этого арендатора). Seq - номер
+// уведомления в пределах ядра: растёт на 1 с каждым опубликованным
+// уведомлением, все подписчики получают одно и то же значение; пропуск
+// номера означает, что подписчик потерял уведомления и должен заново
+// получить состояние (снимок). Seq = 0 - номер не задан.
 type Notification struct {
 	Kind     string `json:"kind"`
 	TenantID string `json:"tenant_id,omitempty"`
@@ -144,13 +160,37 @@ type Notification struct {
 	Payload  any    `json:"payload"`
 }
 
+// Исходы назначения наблюдения в ReviewItem.Outcome.
+const (
+	ReviewUnassigned = "UNASSIGNED"
+	ReviewAmbiguous  = "AMBIGUOUS"
+)
+
+// ReviewItem - наблюдение, которое не назначено ни одному рейсу
+// (ReviewUnassigned) или назначено неоднозначно (ReviewAmbiguous,
+// Candidates - рейсы-кандидаты). Наблюдение сохранено в истории и ждёт
+// разбора; Reason - причина для человека.
+type ReviewItem struct {
+	TenantID   string    `json:"tenant_id"`
+	SourceID   string    `json:"source_id"`
+	DeviceID   string    `json:"device_id"`
+	EventID    string    `json:"event_id"`
+	EventTime  time.Time `json:"event_time"`
+	ReceivedAt time.Time `json:"received_at"`
+	Outcome    string    `json:"outcome"`
+	Candidates []string  `json:"candidates,omitempty"`
+	Reason     string    `json:"reason"`
+}
+
 // Engine - бизнес-ядро, используемое API и адаптерами источников.
 type Engine interface {
 	// Ingest нормализует, проверяет и дедуплицирует сообщения, обновляет
 	// live- и историческую проекции и пересчитывает затронутые рейсы.
 	Ingest(ctx context.Context, msgs []RawMessage, receivedAt time.Time) (IngestResult, error)
-	// Advance переводит рейсы в FINISHED по плановому окончанию с допуском
-	// FinalizeGraceS на момент asOf и возвращает рейсы с новой ревизией.
+	// Advance продвигает зависящее от времени состояние ядра к моменту
+	// asOf: переводит рейсы в FINISHED по плановому окончанию с допуском
+	// FinalizeGraceS, публикует переход ТС в Stale и возвращает рейсы с
+	// новой ревизией.
 	Advance(ctx context.Context, asOf time.Time) ([]string, error)
 	// Trips возвращает сводки всех известных рейсов.
 	Trips(ctx context.Context) ([]TripSummary, error)
@@ -162,6 +202,12 @@ type Engine interface {
 	Live(ctx context.Context, tenantID, deviceID string) (LivePosition, bool, error)
 	// Fleet возвращает live-позиции всех устройств.
 	Fleet(ctx context.Context) ([]LivePosition, error)
+	// LinkOutages возвращает интервалы потери связи устройства арендатора
+	// (LINK_OUTAGE по времени приёма) по возрастанию начала.
+	LinkOutages(ctx context.Context, tenantID, deviceID string) ([]domain.Event, error)
+	// Review возвращает наблюдения арендатора, ожидающие разбора, в порядке
+	// приёма.
+	Review(ctx context.Context, tenantID string) ([]ReviewItem, error)
 	// Subscribe возвращает канал уведомлений до отмены ctx.
 	Subscribe(ctx context.Context) (<-chan Notification, error)
 }

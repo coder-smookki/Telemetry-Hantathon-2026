@@ -55,6 +55,7 @@ func TestValidateObservationKey(t *testing.T) {
 func TestValidateVerdict(t *testing.T) {
 	base := domain.Verdict{
 		TripID:    "trip-1",
+		TenantID:  "t1",
 		Lifecycle: domain.LifecycleInProgress,
 		Status:    domain.StatusProvisional,
 		Result:    domain.TriUnknown,
@@ -76,6 +77,7 @@ func TestValidateVerdict(t *testing.T) {
 			v.Lifecycle, v.Status, v.Result = domain.LifecycleFinished, domain.StatusFinal, domain.TriUnknown
 		}, 0, false},
 		{"empty trip", func(v *domain.Verdict) { v.TripID = "" }, 0, false},
+		{"empty tenant", func(v *domain.Verdict) { v.TenantID = "" }, 0, false},
 		{"negative expected", func(*domain.Verdict) {}, -1, false},
 		{"unknown lifecycle", func(v *domain.Verdict) { v.Lifecycle = "" }, 0, false},
 		{"unknown status", func(v *domain.Verdict) { v.Status = "DONE" }, 0, false},

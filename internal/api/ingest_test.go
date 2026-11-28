@@ -190,3 +190,38 @@ func TestIngestEngineFailure(t *testing.T) {
 		t.Fatalf("error = %+v", e)
 	}
 }
+
+// TestIngestRecordTooLarge проверяет предел размера одной записи: элемент
+// JSON-массива, строка NDJSON и строка CSV больше MaxRecordBytes дают 413
+// RECORD_TOO_LARGE с номером записи до вызова ядра, а не 503 для всей пачки
+// на каждом повторе; записи у предела принимаются.
+func TestIngestRecordTooLarge(t *testing.T) {
+	eng := newFakeEngine()
+	h := newTestAPI(t, eng, func(o *Options) { o.MaxRecordBytes = 256 })
+	pad := strings.Repeat("x", 300)
+	small := `{"vehicle_id":"D1","timestamp":"2025-01-01T10:00:00Z","latitude":61.2,"longitude":60.1}`
+	big := `{"vehicle_id":"D1","timestamp":"2025-01-01T10:00:00Z","note":"` + pad + `"}`
+	csvHead := "\"DeviceCode\",\"Longitude\",\"Latitude\",\"Speed\",\"Course\",\"DeviceTime\"\n"
+	cases := []struct {
+		name, media, body, where string
+	}{
+		{"json element", MediaJSON, "[" + small + "," + big + "]", "element 1"},
+		{"ndjson line", MediaNDJSON, small + "\n" + big + "\n", "line 2"},
+		{"csv row", MediaCSV, csvHead + "\"D1\",\"60.1\",\"61.2\",\"30\",\"90\",\"" + pad + "\"\n", "row 1"},
+	}
+	for _, c := range cases {
+		rec := do(t, h, http.MethodPost, "/api/v1/telemetry?source_id=gw-1", keyIngest, c.media, c.body)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("%s: status %d: %s", c.name, rec.Code, rec.Body)
+		}
+		if e := decodeError(t, rec.Body.Bytes()); e.Code != CodeRecordTooLarge || !strings.Contains(e.Message, c.where) {
+			t.Fatalf("%s: error %+v, want RECORD_TOO_LARGE at %s", c.name, e, c.where)
+		}
+	}
+	if len(eng.ingested) != 0 {
+		t.Fatalf("oversize batches reached the engine: %d", len(eng.ingested))
+	}
+	if rec := do(t, h, http.MethodPost, "/api/v1/telemetry?source_id=gw-1", keyIngest, MediaJSON, "["+small+"]"); rec.Code != http.StatusAccepted {
+		t.Fatalf("record under the limit: status %d: %s", rec.Code, rec.Body)
+	}
+}

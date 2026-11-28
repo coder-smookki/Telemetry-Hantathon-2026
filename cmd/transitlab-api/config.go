@@ -18,26 +18,41 @@ import (
 // флагах и файлах настроек.
 var errConfig = errors.New("transitlab-api: invalid configuration")
 
+// defaultAdvanceEvery - период шага ядра по времени по умолчанию: ТС
+// получает признак stale не позже чем через stale_after_s + 5 с после
+// последнего приёма, а рейс переходит в FINISHED с той же задержкой.
+const defaultAdvanceEvery = 5 * time.Second
+
 // config - настройки сервиса из флагов командной строки. ThresholdM - порог
 // схода в метрах, HoldS - минимальная длительность схода в секундах,
 // FinalizeGraceS - допуск FINISHED в секундах (отрицательное значение -
-// из политики по умолчанию), AdvanceEvery - период перевода рейсов в
-// FINISHED (0 - выключено), ShutdownTimeout - срок корректного завершения.
+// из политики по умолчанию), AdvanceEvery - период шага ядра по времени
+// (перевод рейсов в FINISHED, переход ТС в stale; 0 - выключено),
+// ShutdownTimeout - срок корректного завершения. KinematicMarginS - запас
+// истории устройства вокруг окна рейса для кинематического фильтра в
+// секундах (0 - по умолчанию ядра, отрицательное - без запаса). WebDir -
+// каталог собранного веб-клиента (пусто - клиент не обслуживается),
+// IngestMode - режим приёма телематики (engine или bus), NatsURL - адрес
+// NATS для режима bus.
 type config struct {
-	Listen          string
-	PlanPath        string
-	KeysPath        string
-	TenantID        string
-	PolicyID        string
-	ThresholdM      float64
-	HoldS           int
-	FinalizeGraceS  int
-	SourceTZ        listFlag
-	DevicePatterns  listFlag
-	AdvanceEvery    time.Duration
-	ShutdownTimeout time.Duration
-	DatabaseURL     string
-	Migrate         bool
+	Listen           string
+	PlanPath         string
+	KeysPath         string
+	TenantID         string
+	PolicyID         string
+	ThresholdM       float64
+	HoldS            int
+	FinalizeGraceS   int
+	KinematicMarginS float64
+	SourceTZ         listFlag
+	DevicePatterns   listFlag
+	AdvanceEvery     time.Duration
+	ShutdownTimeout  time.Duration
+	DatabaseURL      string
+	Migrate          bool
+	WebDir           string
+	IngestMode       string
+	NatsURL          string
 }
 
 // listFlag - повторяемый строковый флаг.

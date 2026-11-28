@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Transit Lab API
-  version: 1.0.0
+  version: 1.1.0
   summary: Telemetry ingest, trip verdicts with revisions, live fleet and change stream.
   description: |
     HTTP and WebSocket API over the Transit Lab engine. A trip verdict is
@@ -13,11 +13,14 @@ info:
     available through /api/v1/trips/{tripId}/revisions.
 
     Access is deny-by-default. Every /api/v1 request carries an API key in
-    the X-API-Key header. Roles: `viewer` reads trips, vehicles and the
-    change stream; `dispatcher` additionally ingests telemetry (file import)
-    and finalizes trips by planned time; `ingest` only posts telemetry. The
-    tenant of all data is taken from the key, never from the request. Health
-    probes need no key.
+    the X-API-Key header. Roles: `viewer` reads trips, vehicles, link
+    outages and the change stream; `dispatcher` additionally ingests
+    telemetry (file import), finalizes trips by planned time and reads the
+    review queue; `ingest` only posts telemetry. The tenant of all data is
+    taken from the key, never from the request: lists, trip cards,
+    revisions, vehicles, outages, the review queue and every WebSocket
+    message contain only data of the key's tenant, and a trip or vehicle of
+    another tenant is reported as not found. Health probes need no key.
 
     Errors always have the body `{"code": "...", "message": "..."}`; the
     codes are listed in the Error schema.
@@ -34,6 +37,7 @@ tags:
   - name: ingest
   - name: trips
   - name: vehicles
+  - name: review
   - name: stream
   - name: health
 paths:
@@ -180,11 +184,13 @@ paths:
       operationId: getTrip
       summary: Trip card by the latest verdict revision
       description: |
-        Roles: `viewer`, `dispatcher`. Lifecycle, verdict, revision,
+        Roles: `viewer`, `dispatcher`. Vehicle, lifecycle, verdict, revision,
         evaluated_at, input watermark, coverage, reason codes and the last
         observation by event time and by receive time (spec 4.3, p. 107);
-        `verdict` holds the full revision with criteria, stops and
-        violations.
+        `verdict` holds the full revision with criteria, stops, violations
+        and the evidence events: observation gaps (`gaps`), critical dwells
+        (`dwells`) and GPS quality events (`quality_events`). A trip of
+        another tenant is reported as not found.
       parameters:
         - $ref: "#/components/parameters/TripId"
       responses:
@@ -208,7 +214,7 @@ paths:
       tags: [trips]
       operationId: listTripRevisions
       summary: All verdict revisions of a trip
-      description: Roles `viewer`, `dispatcher`. Ascending by revision; previous revisions are never modified.
+      description: Roles `viewer`, `dispatcher`. Ascending by revision; previous revisions are never modified. Only revisions of the key's tenant are returned; a trip of another tenant is reported as not found.
       parameters:
         - $ref: "#/components/parameters/TripId"
       responses:
@@ -234,9 +240,14 @@ paths:
       summary: Finalize trips by planned end
       description: |
         Role `dispatcher` only. Moves trips to FINISHED whose planned end
-        plus the policy grace period is before `as_of` and returns the trips
-        that received a new revision. `as_of` defaults to the server time
-        and must not be in the future.
+        plus the policy grace period is before `as_of`, marks vehicles
+        without data for longer than the policy stale_after_s as stale
+        (`position.delta` with `stale: true` on the stream) and returns the
+        trips of the key's tenant that received a new revision. `as_of`
+        defaults to the server time and must not be in the future. The
+        server runs the same step periodically. A server in bus ingest mode
+        does not finalize trips (the ingest worker does) and answers 409
+        NOT_SUPPORTED.
       requestBody:
         required: false
         content:
@@ -254,6 +265,8 @@ paths:
           $ref: "#/components/responses/Unauthenticated"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/NotSupported"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
         "500":
@@ -307,6 +320,90 @@ paths:
           $ref: "#/components/responses/Internal"
         "503":
           $ref: "#/components/responses/Timeout"
+  /api/v1/vehicles/{deviceId}/outages:
+    get:
+      tags: [vehicles]
+      operationId: listVehicleOutages
+      summary: Link outages of one vehicle
+      description: |
+        Roles `viewer`, `dispatcher`. LINK_OUTAGE intervals measured by
+        receive time: a pause between two received messages longer than the
+        policy link_alert_s. They are facts about the connection and stay
+        after late history fills the matching OBSERVATION_GAP of a trip.
+        Ascending by start. A vehicle without outages and without a live
+        position of the key's tenant (including vehicles of other tenants)
+        is reported as not found.
+      parameters:
+        - name: deviceId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Link outages
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OutageList" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/review:
+    get:
+      tags: [review]
+      operationId: listReviewQueue
+      summary: Observations waiting for manual review
+      description: |
+        Role `dispatcher` only. Observations of the key's tenant that were
+        stored but not assigned to a trip (`UNASSIGNED`: outside planned
+        trip windows, unconfirmed time zone, tenant without a plan) or that
+        several trips claim (`AMBIGUOUS`, with `candidates`). They never
+        count as evidence of a trip until resolved. Ordered by receipt.
+        The server keeps the newest 10,000 items per tenant (the
+        observations themselves stay in the history); while the queue is
+        below that size it only grows and a cursor is stable for the same
+        filter, after that each newly dropped old item shifts the next page
+        of an open cursor by one item.
+      parameters:
+        - name: device_id
+          in: query
+          schema: { $ref: "#/components/schemas/Identifier" }
+          description: Only observations of this device.
+        - name: outcome
+          in: query
+          schema: { type: string, enum: [UNASSIGNED, AMBIGUOUS] }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, default: 100 }
+          description: Page size; values above the configured maximum (1000 by default) are truncated.
+        - name: cursor
+          in: query
+          schema: { type: string }
+          description: Opaque cursor from `next_cursor`; valid only with the same device_id and outcome.
+      responses:
+        "200":
+          description: One page of the review queue
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReviewPage" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
   /api/v1/ws:
     get:
       tags: [stream]
@@ -318,10 +415,12 @@ paths:
         `api_key` query parameter. Server-to-client JSON text messages only;
         a client data message closes the connection.
 
+        Every message carries only data of the key's tenant.
+
         Protocol:
         1. Without `cursor` the first message is `snapshot`
-           (StreamSnapshot) with the tenant fleet, all trip summaries and
-           the stream cursor.
+           (StreamSnapshot) with the tenant fleet, the tenant's trip
+           summaries and the stream cursor.
         2. Then `position.delta` (StreamPositionDelta) and `trip.revised`
            (StreamTripRevised) follow in stream order. Position versions and
            trip revisions are independent; on one connection a device
@@ -335,8 +434,20 @@ paths:
            the cursor is unknown (server restart, too old, malformed) the
            first message is a `snapshot` with `resync: true`.
         4. A client whose queue overflows receives a new `snapshot` with
-           `resync: true` instead of the dropped deltas.
-        5. Close codes: 1013 (try again later) when the engine stream
+           `resync: true` instead of the dropped deltas. The same happens to
+           every client when the server sees a gap in the engine
+           notification numbers (`seq`), that is when the engine could not
+           deliver notifications to the server; cursors issued before the
+           gap become unknown.
+        5. `seq` in deltas is the engine notification number: it grows
+           across all tenants, so gaps between messages of one connection
+           are normal; it is absent in messages sent while resuming or
+           reconciling. Resume always uses `cursor`.
+        6. A vehicle that sends nothing for longer than the policy
+           stale_after_s gets `position.delta` with `stale: true` and a new
+           version; the next received message clears it with another
+           version.
+        7. Close codes: 1013 (try again later) when the engine stream
            restarted, 1001 on shutdown, 1011 on internal errors. Reconnect
            with the latest cursor.
       security:
@@ -401,7 +512,7 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
     PayloadTooLarge:
-      description: Body, NDJSON line or record count over the limit (PAYLOAD_TOO_LARGE, TOO_MANY_RECORDS)
+      description: Body, NDJSON line, single record (64 KiB by default) or record count over the limit (PAYLOAD_TOO_LARGE, RECORD_TOO_LARGE, TOO_MANY_RECORDS)
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
@@ -430,6 +541,11 @@ components:
           schema: { $ref: "#/components/schemas/Error" }
     Internal:
       description: Internal error without details (INTERNAL)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotSupported:
+      description: The operation is not performed by the server in its ingest mode (NOT_SUPPORTED)
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
@@ -462,10 +578,12 @@ components:
             - INVALID_CURSOR
             - PAYLOAD_TOO_LARGE
             - TOO_MANY_RECORDS
+            - RECORD_TOO_LARGE
             - UNSUPPORTED_MEDIA_TYPE
             - TIMEOUT
             - INGEST_UNAVAILABLE
             - STREAM_UNAVAILABLE
+            - NOT_SUPPORTED
             - NOT_READY
             - INTERNAL
         message:
@@ -534,7 +652,7 @@ components:
         pos: { $ref: "#/components/schemas/LatLon" }
         speed_mps: { type: number }
         bearing_deg: { type: number }
-        version: { type: integer, description: Grows with every forward move of the live position. }
+        version: { type: integer, description: Version of the vehicle's live record; grows by one with every forward move of the position and with every change of `stale`. }
         stale: { type: boolean, description: No data for longer than the policy stale_after_s by receive time. }
     VehicleList:
       type: object
@@ -544,9 +662,10 @@ components:
         server_time: { type: string, format: date-time }
     TripSummary:
       type: object
-      required: [trip_id, pattern_id, vehicle_id, planned_start, planned_end, lifecycle, status, result, revision, reason_codes]
+      required: [trip_id, tenant_id, pattern_id, vehicle_id, planned_start, planned_end, lifecycle, status, result, revision, reason_codes]
       properties:
         trip_id: { type: string }
+        tenant_id: { type: string }
         pattern_id: { type: string }
         vehicle_id: { type: string }
         planned_start: { type: string, format: date-time }
@@ -575,7 +694,7 @@ components:
         id: { type: string }
         type:
           type: string
-          enum: [OFF_ROUTE, MISSED_STOP, STOP_EARLY, STOP_LATE, CHECKPOINT_MISSED, CHECKPOINT_EARLY, CHECKPOINT_LATE, OBSERVATION_GAP, LINK_OUTAGE, POSITION_SPIKE, SPEED_INVALID, LONG_DWELL]
+          enum: [OFF_ROUTE, MISSED_STOP, STOP_EARLY, STOP_LATE, CHECKPOINT_MISSED, CHECKPOINT_EARLY, CHECKPOINT_LATE, OBSERVATION_GAP, LINK_OUTAGE, POSITION_SPIKE, SPEED_INVALID, SPEED_SUSPECT, GROSS_POSITION_ERROR, COORD_INVALID, LONG_DWELL]
         trip_id: { type: string }
         start: { $ref: "#/components/schemas/TimeBound" }
         end: { $ref: "#/components/schemas/TimeBound" }
@@ -633,10 +752,20 @@ components:
         required: { type: integer, description: ceil(N x stop_min_pct / 100). }
     Verdict:
       type: object
-      description: Immutable verdict revision (domain.Verdict).
-      required: [trip_id, pattern_id, plan_version, policy_id, policy_version, algorithm_version, revision, lifecycle, status, result, reason_codes, criterion_a, criterion_b, criterion_c, combined, stop_counts, stops, violations, coverage, evidence_complete, input_revision, input_watermark, evaluated_at]
+      description: |
+        Immutable verdict revision (domain.Verdict). A new revision is
+        committed when the decision changes (lifecycle, status, result,
+        reason codes, criteria, stop statuses, violations, evidence
+        completeness) or when an observation gap or a critical dwell
+        appears, disappears or moves (gap by start and end, dwell by
+        start). GPS quality events alone, the input watermark and coverage
+        numbers do not create a revision; every revision carries their
+        state at commit time.
+      required: [trip_id, tenant_id, pattern_id, plan_version, policy_id, policy_version, algorithm_version, revision, lifecycle, status, result, reason_codes, criterion_a, criterion_b, criterion_c, combined, stop_counts, stops, violations, gaps, dwells, quality_events, coverage, evidence_complete, input_revision, input_watermark, evaluated_at]
       properties:
         trip_id: { type: string }
+        tenant_id: { type: string }
+        vehicle_id: { type: string, description: Vehicle of the trip from the plan or the device assignment; absent when unknown. }
         pattern_id: { type: string }
         plan_version: { type: string }
         policy_id: { type: string }
@@ -656,6 +785,9 @@ components:
         stop_counts: { $ref: "#/components/schemas/StopCounts" }
         stops: { type: [array, "null"], items: { $ref: "#/components/schemas/StopVisit" } }
         violations: { type: [array, "null"], items: { $ref: "#/components/schemas/Event" } }
+        gaps: { type: [array, "null"], items: { $ref: "#/components/schemas/Event" }, description: OBSERVATION_GAP events by event time (pause between observations longer than observation_gap_s). }
+        dwells: { type: [array, "null"], items: { $ref: "#/components/schemas/Event" }, description: LONG_DWELL events outside terminals; an event, not a fail reason. }
+        quality_events: { type: [array, "null"], items: { $ref: "#/components/schemas/Event" }, description: GPS quality events (for example POSITION_SPIKE); the flagged points are not used as evidence. }
         coverage: { $ref: "#/components/schemas/Coverage" }
         evidence_complete: { type: boolean }
         input_revision: { type: integer }
@@ -663,10 +795,11 @@ components:
         evaluated_at: { type: string, format: date-time }
     TripView:
       type: object
-      required: [trip_id, pattern_id, lifecycle, status, result, revision, supersedes, evaluated_at, input_revision, input_watermark, coverage, reason_codes, last_event_time, last_received_at, verdict]
+      required: [trip_id, pattern_id, vehicle_id, lifecycle, status, result, revision, supersedes, evaluated_at, input_revision, input_watermark, coverage, reason_codes, last_event_time, last_received_at, verdict]
       properties:
         trip_id: { type: string }
         pattern_id: { type: string }
+        vehicle_id: { type: string, description: Empty when the trip has no single vehicle. }
         lifecycle: { $ref: "#/components/schemas/Lifecycle" }
         status: { $ref: "#/components/schemas/VerdictStatus" }
         result: { $ref: "#/components/schemas/Tri" }
@@ -687,6 +820,33 @@ components:
       properties:
         trip_id: { type: string }
         items: { type: array, items: { $ref: "#/components/schemas/Verdict" } }
+    OutageList:
+      type: object
+      required: [device_id, items, server_time]
+      properties:
+        device_id: { type: string }
+        items: { type: array, items: { $ref: "#/components/schemas/Event" }, description: LINK_OUTAGE events by receive time. }
+        server_time: { type: string, format: date-time }
+    ReviewItem:
+      type: object
+      required: [tenant_id, source_id, device_id, event_id, event_time, received_at, outcome, reason]
+      properties:
+        tenant_id: { type: string }
+        source_id: { type: string }
+        device_id: { type: string }
+        event_id: { type: string }
+        event_time: { type: string, format: date-time, description: Zero time when the source time zone is not confirmed. }
+        received_at: { type: string, format: date-time }
+        outcome: { type: string, enum: [UNASSIGNED, AMBIGUOUS] }
+        candidates: { type: array, items: { type: string }, description: Candidate trips of an AMBIGUOUS observation. }
+        reason: { type: string }
+    ReviewPage:
+      type: object
+      required: [items, total]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/ReviewItem" } }
+        total: { type: integer, description: Number of queue items that match the filter. }
+        next_cursor: { type: string, description: Absent on the last page. }
     AdvanceRequest:
       type: object
       additionalProperties: false
@@ -726,6 +886,7 @@ components:
       properties:
         type: { const: position.delta }
         cursor: { type: string }
+        seq: { type: integer, description: Engine notification number; absent in resume and reconcile messages. }
         device_id: { type: string }
         version: { type: integer }
         position: { $ref: "#/components/schemas/LivePosition" }
@@ -735,6 +896,7 @@ components:
       properties:
         type: { const: trip.revised }
         cursor: { type: string }
+        seq: { type: integer, description: Engine notification number; absent in resume and reconcile messages. }
         trip_id: { type: string }
         version: { type: integer, description: Revision number. }
         trip: { $ref: "#/components/schemas/TripDelta" }

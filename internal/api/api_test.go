@@ -30,7 +30,7 @@ func decodeError(t *testing.T, body []byte) ErrorBody {
 // 401, роль без разрешения - 403, разрешённая роль проходит проверку.
 func TestRoleMatrix(t *testing.T) {
 	eng := newFakeEngine()
-	eng.addVerdict(domain.Verdict{TripID: "T1", Revision: 1})
+	eng.addVerdict(domain.Verdict{TripID: "T1", TenantID: "t1", Revision: 1})
 	eng.setPosition(ports.LivePosition{TenantID: "t1", DeviceID: "D1", Version: 1})
 	h := newTestAPI(t, eng, nil)
 	type route struct {
@@ -44,14 +44,16 @@ func TestRoleMatrix(t *testing.T) {
 		"advance":   {http.MethodPost, "/api/v1/lifecycle/advance", MediaJSON, `{}`},
 		"vehicles":  {http.MethodGet, "/api/v1/vehicles", "", ""},
 		"live":      {http.MethodGet, "/api/v1/vehicles/D1/live", "", ""},
+		"outages":   {http.MethodGet, "/api/v1/vehicles/D1/outages", "", ""},
+		"review":    {http.MethodGet, "/api/v1/review", "", ""},
 	}
 	allowed := map[string]int{"ingest": http.StatusAccepted, "advance": http.StatusOK}
 	cases := []struct {
 		key   string
 		allow map[string]bool
 	}{
-		{keyViewer, map[string]bool{"trips": true, "trip": true, "revisions": true, "vehicles": true, "live": true}},
-		{keyDispatcher, map[string]bool{"ingest": true, "trips": true, "trip": true, "revisions": true, "advance": true, "vehicles": true, "live": true}},
+		{keyViewer, map[string]bool{"trips": true, "trip": true, "revisions": true, "vehicles": true, "live": true, "outages": true}},
+		{keyDispatcher, map[string]bool{"ingest": true, "trips": true, "trip": true, "revisions": true, "advance": true, "vehicles": true, "live": true, "outages": true, "review": true}},
 		{keyIngest, map[string]bool{"ingest": true}},
 	}
 	for _, c := range cases {

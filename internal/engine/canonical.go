@@ -12,10 +12,22 @@ import (
 
 // Decision - каноническое содержание решения по рейсу: то, изменение чего
 // создаёт новую ревизию. Не включает номер ревизии, время оценки,
-// InputRevision и InputWatermark, поэтому одна лишь новая точка без
-// изменения решения ревизию не создаёт. Stops - "seq:status" по порядку
+// InputRevision, InputWatermark и покрытие, поэтому одна лишь новая точка
+// без изменения решения ревизию не создаёт. Stops - "seq:status" по порядку
 // вхождений; Violations - отсортированные ключи нарушений с границами,
 // округлёнными до секунды.
+//
+// Evidence - отсортированные ключи событий контроля, на которые
+// диспетчер опирается при разборе рейса, хотя они сами не причина
+// незачёта: разрыв наблюдений (OBSERVATION_GAP) с границами начала и конца
+// и критическая стоянка (LONG_DWELL) с границами начала. Появление,
+// исчезновение или сдвиг такого события создаёт ревизию: закрытый
+// досылкой разрыв не остаётся в карточке. Конец стоянки в ключ не входит,
+// иначе каждая точка стоящего ТС создавала бы ревизию; итоговую
+// длительность фиксирует ревизия завершения рейса. События качества GPS
+// (QualityEvents) в ключ не входят: на решение они влияют только через
+// критерии, остановки и нарушения, а их изменение без изменения решения
+// не существенно; ревизия несёт их состояние на момент записи.
 type Decision struct {
 	Lifecycle        domain.Lifecycle     `json:"lifecycle"`
 	Status           domain.VerdictStatus `json:"status"`
@@ -26,6 +38,7 @@ type Decision struct {
 	C                domain.Tri           `json:"c"`
 	Stops            []string             `json:"stops"`
 	Violations       []string             `json:"violations"`
+	Evidence         []string             `json:"evidence"`
 	EvidenceComplete bool                 `json:"evidence_complete"`
 }
 
@@ -41,6 +54,7 @@ func Canonical(v domain.Verdict) Decision {
 		C:                v.C.State,
 		Stops:            make([]string, 0, len(v.Stops)),
 		Violations:       make([]string, 0, len(v.Violations)),
+		Evidence:         make([]string, 0, len(v.Gaps)+len(v.Dwells)),
 		EvidenceComplete: v.EvidenceComplete,
 	}
 	for _, s := range v.Stops {
@@ -49,7 +63,14 @@ func Canonical(v domain.Verdict) Decision {
 	for _, ev := range v.Violations {
 		d.Violations = append(d.Violations, violationKey(ev))
 	}
+	for _, ev := range v.Gaps {
+		d.Evidence = append(d.Evidence, violationKey(ev))
+	}
+	for _, ev := range v.Dwells {
+		d.Evidence = append(d.Evidence, startKey(ev))
+	}
 	sort.Strings(d.Violations)
+	sort.Strings(d.Evidence)
 	return d
 }
 
@@ -58,24 +79,35 @@ func (d Decision) Equal(o Decision) bool {
 	return d.Lifecycle == o.Lifecycle && d.Status == o.Status && d.Result == o.Result &&
 		d.A == o.A && d.B == o.B && d.C == o.C && d.EvidenceComplete == o.EvidenceComplete &&
 		slices.Equal(d.ReasonCodes, o.ReasonCodes) && slices.Equal(d.Stops, o.Stops) &&
-		slices.Equal(d.Violations, o.Violations)
+		slices.Equal(d.Violations, o.Violations) && slices.Equal(d.Evidence, o.Evidence)
 }
 
 // violationKey - ключ нарушения: тип, вхождение остановки и границы начала
 // и конца, округлённые до секунды.
 func violationKey(ev domain.Event) string {
+	return strings.Join([]string{startKey(ev), roundTime(ev.End.Earliest), roundTime(ev.End.Latest)}, "|")
+}
+
+// startKey - ключ события по типу, вхождению остановки и границам начала,
+// округлённым до секунды.
+func startKey(ev domain.Event) string {
 	seq := "-"
 	if ev.StopSeq != nil {
 		seq = fmt.Sprint(*ev.StopSeq)
 	}
-	r := func(t time.Time) string { return t.Round(time.Second).UTC().Format(time.RFC3339) }
-	return strings.Join([]string{string(ev.Type), seq, r(ev.Start.Earliest), r(ev.Start.Latest), r(ev.End.Earliest), r(ev.End.Latest)}, "|")
+	return strings.Join([]string{string(ev.Type), seq, roundTime(ev.Start.Earliest), roundTime(ev.Start.Latest)}, "|")
+}
+
+// roundTime возвращает момент t, округлённый до секунды, в RFC 3339 UTC.
+func roundTime(t time.Time) string {
+	return t.Round(time.Second).UTC().Format(time.RFC3339)
 }
 
 // changeReason описывает причину новой ревизии v относительно предыдущей
 // prev (had = false - ревизий не было): источник изменения (новые или
-// поздние данные, завершение рейса) и список изменений вида
-// "OFF_ROUTE added", "PASS->FAIL", "PROVISIONAL->FINAL".
+// поздние данные, данные в запасе окна рейса, завершение рейса) и список
+// изменений вида "OFF_ROUTE added", "OBSERVATION_GAP removed",
+// "PASS->FAIL", "PROVISIONAL->FINAL".
 func changeReason(prev domain.Verdict, had bool, v domain.Verdict, m dirtyMark) string {
 	var trigger []string
 	if m.finish {
@@ -86,6 +118,8 @@ func changeReason(prev domain.Verdict, had bool, v domain.Verdict, m dirtyMark) 
 		trigger = append(trigger, "late data")
 	case m.data:
 		trigger = append(trigger, "new data")
+	case m.context:
+		trigger = append(trigger, "data near the trip window")
 	}
 	if len(trigger) == 0 {
 		trigger = append(trigger, "recompute")
@@ -96,12 +130,14 @@ func changeReason(prev domain.Verdict, had bool, v domain.Verdict, m dirtyMark) 
 	}
 	p, n := Canonical(prev), Canonical(v)
 	var changes []string
-	added, removed := diffTypes(p.Violations, n.Violations)
-	for _, t := range added {
-		changes = append(changes, t+" added")
-	}
-	for _, t := range removed {
-		changes = append(changes, t+" removed")
+	for _, keys := range [][2][]string{{p.Violations, n.Violations}, {p.Evidence, n.Evidence}} {
+		added, removed := diffTypes(keys[0], keys[1])
+		for _, t := range added {
+			changes = append(changes, t+" added")
+		}
+		for _, t := range removed {
+			changes = append(changes, t+" removed")
+		}
 	}
 	if p.Lifecycle != n.Lifecycle {
 		changes = append(changes, fmt.Sprintf("%s->%s", p.Lifecycle, n.Lifecycle))
@@ -129,8 +165,11 @@ func changeReason(prev domain.Verdict, had bool, v domain.Verdict, m dirtyMark) 
 	if p.EvidenceComplete != n.EvidenceComplete {
 		changes = append(changes, fmt.Sprintf("evidence complete %t->%t", p.EvidenceComplete, n.EvidenceComplete))
 	}
-	if len(changes) == 0 {
+	if len(changes) == 0 && !slices.Equal(p.Violations, n.Violations) {
 		changes = append(changes, "violation bounds changed")
+	}
+	if len(changes) == 0 {
+		changes = append(changes, "evidence bounds changed")
 	}
 	return head + ": " + strings.Join(changes, "; ")
 }

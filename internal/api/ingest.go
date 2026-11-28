@@ -56,14 +56,15 @@ func (s *server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	body := http.MaxBytesReader(w, r.Body, s.opts.MaxBodyBytes)
 	var payloads [][]byte
 	format := FormatPointJSON
+	lim := recordLimits{maxRecords: s.opts.MaxRecords, maxBytes: s.opts.MaxRecordBytes}
 	switch media {
 	case MediaJSON:
-		payloads, rerr = readJSONArray(body, s.opts.MaxRecords)
+		payloads, rerr = readJSONArray(body, lim)
 	case MediaNDJSON, "application/ndjson", "application/jsonl":
-		payloads, rerr = readNDJSON(body, s.opts.MaxRecords)
+		payloads, rerr = readNDJSON(body, lim)
 	case MediaCSV:
 		format = FormatCtrlCSVRow
-		payloads, rerr = readCtrlCSV(body, s.opts.MaxRecords)
+		payloads, rerr = readCtrlCSV(body, lim)
 	default:
 		writeError(w, http.StatusUnsupportedMediaType, CodeUnsupportedMedia, "Content-Type must be application/json, application/x-ndjson or text/csv")
 		return
@@ -144,6 +145,22 @@ func tooManyRecords(limit int) *requestError {
 	return &requestError{status: http.StatusRequestEntityTooLarge, code: CodeTooManyRecords, message: fmt.Sprintf("batch exceeds %d records", limit)}
 }
 
+// recordLimits - пределы пачки телематики: число записей и размер одной
+// записи в байтах.
+type recordLimits struct {
+	maxRecords int
+	maxBytes   int
+}
+
+// checkRecord возвращает ошибку 413 RECORD_TOO_LARGE, если запись размером
+// size байт в месте where больше предела.
+func (l recordLimits) checkRecord(size int, where string) *requestError {
+	if size <= l.maxBytes {
+		return nil
+	}
+	return &requestError{status: http.StatusRequestEntityTooLarge, code: CodeRecordTooLarge, message: fmt.Sprintf("%s: record of %d bytes exceeds %d bytes", where, size, l.maxBytes)}
+}
+
 // pointPayload проверяет, что raw - JSON-объект, и возвращает его
 // компактную копию; where описывает место записи для сообщения об ошибке.
 func pointPayload(raw []byte, where string) ([]byte, *requestError) {
@@ -159,10 +176,11 @@ func pointPayload(raw []byte, where string) ([]byte, *requestError) {
 }
 
 // readJSONArray читает JSON-массив объектов формата точки не длиннее
-// maxRecords и возвращает компактные копии элементов в исходном порядке.
-// Ошибки: не массив, элемент не объект, синтаксическая ошибка, данные после
-// массива - 400 INVALID_JSON; превышение лимитов - 413.
-func readJSONArray(body io.Reader, maxRecords int) ([][]byte, *requestError) {
+// lim.maxRecords и возвращает компактные копии элементов в исходном
+// порядке. Ошибки: не массив, элемент не объект, синтаксическая ошибка,
+// данные после массива - 400 INVALID_JSON; превышение лимитов, в том числе
+// размера элемента, - 413.
+func readJSONArray(body io.Reader, lim recordLimits) ([][]byte, *requestError) {
 	dec := json.NewDecoder(body)
 	tok, err := dec.Token()
 	if err != nil {
@@ -173,14 +191,18 @@ func readJSONArray(body io.Reader, maxRecords int) ([][]byte, *requestError) {
 	}
 	var out [][]byte
 	for dec.More() {
-		if len(out) >= maxRecords {
-			return nil, tooManyRecords(maxRecords)
+		if len(out) >= lim.maxRecords {
+			return nil, tooManyRecords(lim.maxRecords)
 		}
 		var raw json.RawMessage
 		if err := dec.Decode(&raw); err != nil {
 			return nil, bodyError(err, CodeInvalidJSON, fmt.Sprintf("element %d: invalid JSON", len(out)))
 		}
-		p, rerr := pointPayload(raw, fmt.Sprintf("element %d", len(out)))
+		where := fmt.Sprintf("element %d", len(out))
+		if rerr := lim.checkRecord(len(raw), where); rerr != nil {
+			return nil, rerr
+		}
+		p, rerr := pointPayload(raw, where)
 		if rerr != nil {
 			return nil, rerr
 		}
@@ -200,9 +222,9 @@ func readJSONArray(body io.Reader, maxRecords int) ([][]byte, *requestError) {
 
 // readNDJSON читает NDJSON: по одному объекту формата точки в строке,
 // пустые строки пропускаются. Ошибки: строка не JSON-объект - 400
-// INVALID_JSON с номером строки; строка длиннее maxLineBytes или превышение
-// лимитов - 413.
-func readNDJSON(body io.Reader, maxRecords int) ([][]byte, *requestError) {
+// INVALID_JSON с номером строки; строка длиннее maxLineBytes или
+// lim.maxBytes и превышение числа записей - 413.
+func readNDJSON(body io.Reader, lim recordLimits) ([][]byte, *requestError) {
 	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 0, 64<<10), maxLineBytes)
 	var out [][]byte
@@ -213,10 +235,13 @@ func readNDJSON(body io.Reader, maxRecords int) ([][]byte, *requestError) {
 		if len(text) == 0 {
 			continue
 		}
-		if len(out) >= maxRecords {
-			return nil, tooManyRecords(maxRecords)
+		if len(out) >= lim.maxRecords {
+			return nil, tooManyRecords(lim.maxRecords)
 		}
 		where := fmt.Sprintf("line %d", line)
+		if rerr := lim.checkRecord(len(text), where); rerr != nil {
+			return nil, rerr
+		}
 		if !json.Valid(text) {
 			return nil, badRequest(CodeInvalidJSON, where+": invalid JSON")
 		}
@@ -240,8 +265,9 @@ func readNDJSON(body io.Reader, maxRecords int) ([][]byte, *requestError) {
 // возвращается вместе с заголовком в виде двухстрочного CSV, чтобы ядро
 // разбирало её тем же разборщиком, что и файл. Ошибки: нет заголовка или
 // колонки - 400 CSV_MISSING_COLUMN / EMPTY_BATCH, нарушение структуры CSV -
-// 400 INVALID_CSV с номером строки, превышение лимитов - 413.
-func readCtrlCSV(body io.Reader, maxRecords int) ([][]byte, *requestError) {
+// 400 INVALID_CSV с номером строки, превышение лимитов, в том числе
+// размера строки данных, - 413.
+func readCtrlCSV(body io.Reader, lim recordLimits) ([][]byte, *requestError) {
 	br := bufio.NewReader(body)
 	if bom, err := br.Peek(3); err == nil && bytes.Equal(bom, []byte("\xef\xbb\xbf")) {
 		_, _ = br.Discard(3)
@@ -278,10 +304,13 @@ func readCtrlCSV(body io.Reader, maxRecords int) ([][]byte, *requestError) {
 		if err != nil {
 			return nil, bodyError(err, CodeInvalidCSV, "CSV: "+err.Error())
 		}
-		if len(out) >= maxRecords {
-			return nil, tooManyRecords(maxRecords)
+		if len(out) >= lim.maxRecords {
+			return nil, tooManyRecords(lim.maxRecords)
 		}
 		row := encodeCSVRecord(rec)
+		if rerr := lim.checkRecord(len(row), fmt.Sprintf("row %d", len(out)+1)); rerr != nil {
+			return nil, rerr
+		}
 		payload := make([]byte, 0, len(headerLine)+len(row))
 		payload = append(append(payload, headerLine...), row...)
 		out = append(out, payload)

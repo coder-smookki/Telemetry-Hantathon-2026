@@ -1,0 +1,157 @@
+package routecontrol
+
+import (
+	"math"
+	"sort"
+
+	"transitlab/internal/domain"
+	"transitlab/internal/geo"
+)
+
+// excursionMaxS - наибольшая длительность (от последней точки на трассе до
+// первой точки после возврата), при которой отлёт с возвратом проверяется
+// на физическую достижимость; совпадает с пределом кинематического фильтра.
+const excursionMaxS = 120.0
+
+// qualityKind - вид события качества GPS: тип, часть идентификатора,
+// признак наблюдения и пояснение.
+type qualityKind struct {
+	typ  domain.EventType
+	slug string
+	has  func(o domain.Observation) bool
+	note string
+}
+
+// excursionSpikes возвращает индексы точек отлётов, которые физически
+// невозможны для автобуса: ряд точек дальше порога от трассы (по привязке с
+// учётом прогресса) между двумя точками на трассе без разрыва наблюдений,
+// длительностью не больше excursionMaxS, для которого длина пути через все
+// точки (сумма хорд, нижняя граница пройденного пути), делённая на время
+// между точками на трассе, больше VehicleMaxKmh. Такой отлёт - выброс
+// положения, а не сход. Реальный сход этим правилом не исключается, пока
+// автобус не превышает VehicleMaxKmh: путь по хордам не длиннее
+// фактического.
+func excursionSpikes(pts []domain.Observation, tr tracking, gapS float64, p trackParams) []int {
+	var out []int
+	n := len(tr.locs)
+	for i := 0; i < n; {
+		if tr.locs[i].DistanceM <= p.thr+distEpsM {
+			i++
+			continue
+		}
+		j := i
+		for j+1 < n && tr.locs[j+1].DistanceM > p.thr+distEpsM {
+			j++
+		}
+		prev, next := i-1, j+1
+		if prev >= 0 && next < n && returnedFast(pts, prev, next, gapS, p.vmaxMps) {
+			for k := i; k <= j; k++ {
+				out = append(out, k)
+			}
+		}
+		i = j + 1
+	}
+	return out
+}
+
+// returnedFast сообщает, что путь через точки prev..next без разрывов
+// наблюдений требует скорости выше vmaxMps.
+func returnedFast(pts []domain.Observation, prev, next int, gapS, vmaxMps float64) bool {
+	total := pts[next].EventTime.Sub(pts[prev].EventTime).Seconds()
+	if total <= 0 || total > excursionMaxS {
+		return false
+	}
+	path := 0.0
+	for k := prev; k < next; k++ {
+		if pts[k+1].EventTime.Sub(pts[k].EventTime).Seconds() > gapS {
+			return false
+		}
+		path += geo.DistanceM(*pts[k].Pos, *pts[k+1].Pos)
+	}
+	return path/total > vmaxMps
+}
+
+// qualityEvents строит события качества GPS по наблюдениям окна рейса
+// (в порядке времени измерения): по одному событию на каждый эпизод одного
+// вида нарушения - выброс положения (кинематический или отлёт с невозможным
+// возвратом), грубая ошибка положения, невалидные координаты, невалидная и
+// подозрительная скорость. Эпизод - наблюдения с нарушением, между которыми
+// не больше mergeS секунд (чередование выбросов с нормальными точками даёт
+// одно событие); доказательства - только наблюдения с нарушением. Границы
+// события - соседние наблюдения без нарушения. События не влияют на
+// критерий C и итог рейса.
+func qualityEvents(tripID string, line *geo.Polyline, window []domain.Observation, excursion, gross map[string]bool, mergeS float64, ids eventIDs) []domain.Event {
+	kinds := []qualityKind{
+		{domain.EventPositionSpike, "spike", func(o domain.Observation) bool {
+			return o.HasFlag(domain.FlagPositionSpike) || excursion[o.EventID]
+		}, ""},
+		{domain.EventGrossPosition, "gross", func(o domain.Observation) bool { return gross[o.EventID] }, "дальше предела грубой ошибки от трассы"},
+		{domain.EventCoordInvalid, "coord", func(o domain.Observation) bool { return o.HasFlag(domain.FlagCoordInvalid) }, "невалидные координаты"},
+		{domain.EventSpeedInvalid, "speed", func(o domain.Observation) bool { return o.HasFlag(domain.FlagSpeedInvalid) }, "невалидная скорость, координаты используются"},
+		{domain.EventSpeedSuspect, "speed-suspect", func(o domain.Observation) bool { return o.HasFlag(domain.FlagSpeedSuspect) }, "скорость выше правдоподобной для автобуса"},
+	}
+	var out []domain.Event
+	for _, k := range kinds {
+		for i := 0; i < len(window); {
+			if !k.has(window[i]) {
+				i++
+				continue
+			}
+			j := i
+			for x := i + 1; x < len(window); x++ {
+				if window[x].EventTime.Sub(window[j].EventTime).Seconds() > mergeS {
+					break
+				}
+				if k.has(window[x]) {
+					j = x
+				}
+			}
+			ev := qualityEvent(tripID, line, window, i, j, k, excursion)
+			ev.ID = ids.next(tripID, k.slug, ev.Start.Latest)
+			out = append(out, ev)
+			i = j + 1
+		}
+	}
+	sort.SliceStable(out, func(a, b int) bool { return out[a].Start.Latest.Before(out[b].Start.Latest) })
+	return out
+}
+
+// qualityEvent строит событие качества для ряда наблюдений window[i..j].
+func qualityEvent(tripID string, line *geo.Polyline, window []domain.Observation, i, j int, k qualityKind, excursion map[string]bool) domain.Event {
+	first, last := window[i].EventTime, window[j].EventTime
+	ev := domain.Event{
+		Type:              k.typ,
+		TripID:            tripID,
+		Start:             domain.TimeBound{Earliest: first, Latest: first},
+		End:               domain.TimeBound{Earliest: last, Latest: last},
+		ObservedDurationS: last.Sub(first).Seconds(),
+		Confirmed:         true,
+		Note:              k.note,
+	}
+	if i > 0 {
+		ev.Start.Earliest = window[i-1].EventTime
+	}
+	if j+1 < len(window) {
+		ev.End.Latest = window[j+1].EventTime
+	}
+	ev.MaxDurationS = ev.End.Latest.Sub(ev.Start.Earliest).Seconds()
+	fast := false
+	for x := i; x <= j; x++ {
+		o := window[x]
+		if !k.has(o) {
+			continue
+		}
+		ev.Evidence = append(ev.Evidence, o.EventID)
+		fast = fast || excursion[o.EventID]
+		if o.Pos != nil && (k.typ == domain.EventPositionSpike || k.typ == domain.EventGrossPosition) {
+			ev.MaxDistanceM = math.Max(ev.MaxDistanceM, line.Locate(*o.Pos).DistanceM)
+		}
+	}
+	if k.typ == domain.EventPositionSpike {
+		ev.Note = "кинематический выброс: перемещение быстрее физически возможного"
+		if fast {
+			ev.Note = "отлёт от трассы с возвратом быстрее наибольшей скорости автобуса"
+		}
+	}
+	return ev
+}

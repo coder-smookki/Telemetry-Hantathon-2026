@@ -99,9 +99,12 @@ type LedgerResult struct {
 // obs.IngestOffset <= 0 заменяется следующим значением последовательности
 // ingest_offset_seq; итоговая позиция возвращается в записи журнала.
 // Признаки качества, добавленные к наблюдению после Record, последующим
-// Append не сохраняются. Ошибка означает откат всей транзакции: сообщение не
-// принято и не должно подтверждаться источнику; ErrInvalidInput - при пустых
-// TenantID, SourceID, DeviceID, EventID, payloadSHA256 или нулевом ReceivedAt.
+// Append не сохраняются. С настройкой WithDirtyRanges новое наблюдение с
+// временем измерения создаёт в той же транзакции строку dirty_ranges с
+// пачкой из WithIngestBatch. Ошибка означает откат всей транзакции:
+// сообщение не принято и не должно подтверждаться источнику;
+// ErrInvalidInput - при пустых TenantID, SourceID, DeviceID, EventID,
+// payloadSHA256 или нулевом ReceivedAt.
 func (s *Store) Record(ctx context.Context, obs domain.Observation, payloadSHA256 string, raw []byte) (ports.LedgerOutcome, ports.LedgerEntry, error) {
 	if err := validateLedgerItem(obs, payloadSHA256); err != nil {
 		return "", ports.LedgerEntry{}, err
@@ -110,7 +113,10 @@ func (s *Store) Record(ctx context.Context, obs domain.Observation, payloadSHA25
 	err := s.inTx(ctx, func(tx pgx.Tx) error {
 		var err error
 		res, err = recordOne(ctx, tx, obs, payloadSHA256, raw)
-		return err
+		if err != nil || !s.dirty || res.Outcome != ports.LedgerNew {
+			return err
+		}
+		return insertDirty(ctx, tx, coalesceDirty([]domain.Observation{obs}), IngestBatch(ctx))
 	})
 	if err != nil {
 		return "", ports.LedgerEntry{}, fmt.Errorf("postgres: record %s/%s/%s: %w", obs.TenantID, obs.SourceID, obs.EventID, err)
@@ -125,9 +131,13 @@ func (s *Store) Record(ctx context.Context, obs domain.Observation, payloadSHA25
 // items, поэтому конкурентные пачки с пересекающимися ключами не
 // взаимоблокируются, а повтор ключа внутри пачки обрабатывается как
 // повторная доставка (ports.LedgerDuplicate или ports.LedgerConflict).
-// Ошибка любого элемента откатывает всю пачку: ни одно сообщение пачки не
-// принято и не должно подтверждаться источнику; ErrInvalidInput - при
-// нарушении контракта Record любым элементом (до обращения к базе).
+// С настройкой WithDirtyRanges новые наблюдения пачки дают в той же
+// транзакции по одной строке dirty_ranges на устройство (интервал от
+// наименьшего до наибольшего времени измерения) с пачкой из
+// WithIngestBatch. Ошибка любого элемента откатывает всю пачку: ни одно
+// сообщение пачки не принято и не должно подтверждаться источнику;
+// ErrInvalidInput - при нарушении контракта Record любым элементом (до
+// обращения к базе).
 func (s *Store) RecordBatch(ctx context.Context, items []LedgerItem) ([]LedgerResult, error) {
 	if len(items) == 0 {
 		return []LedgerResult{}, nil
@@ -153,6 +163,7 @@ func (s *Store) RecordBatch(ctx context.Context, items []LedgerItem) ([]LedgerRe
 	})
 	results := make([]LedgerResult, len(items))
 	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		var fresh []domain.Observation
 		for _, i := range order {
 			it := items[i]
 			res, err := recordOne(ctx, tx, it.Observation, it.PayloadSHA256, it.Raw)
@@ -160,8 +171,14 @@ func (s *Store) RecordBatch(ctx context.Context, items []LedgerItem) ([]LedgerRe
 				return fmt.Errorf("item %d %s/%s/%s: %w", i, it.Observation.TenantID, it.Observation.SourceID, it.Observation.EventID, err)
 			}
 			results[i] = res
+			if res.Outcome == ports.LedgerNew {
+				fresh = append(fresh, it.Observation)
+			}
 		}
-		return nil
+		if !s.dirty {
+			return nil
+		}
+		return insertDirty(ctx, tx, coalesceDirty(fresh), IngestBatch(ctx))
 	})
 	if err != nil {
 		return nil, fmt.Errorf("postgres: record batch of %d: %w", len(items), err)

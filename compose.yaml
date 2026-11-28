@@ -8,7 +8,7 @@ x-app-build: &app-build
 
 services:
   db:
-    image: postgis/postgis:18-3.6
+    image: postgis/postgis:18-3.6@sha256:4a43e3c3e5d55b9208240fc71db543b79c638766280c625a425bd0a2390989c4
     platform: linux/amd64
     environment:
       POSTGRES_DB: transitlab
@@ -93,6 +93,16 @@ services:
       api:
         condition: service_healthy
 
+  nats:
+    profiles: ["test"]
+    image: nats:2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e
+    command: ["-n", "transitlab-test", "-p", "4222", "-m", "8222", "-js"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
   integration:
     profiles: ["test"]
     build:
@@ -103,15 +113,22 @@ services:
       - test
       - -count=1
       - -race
+      - -p
+      - "1"
       - -tags
-      - postgres
+      - postgres,integration
       - ./internal/store/postgres/...
       - ./cmd/transitlab-migrate/...
       - ./cmd/transitlab-api/...
+      - ./internal/bus/...
+      - ./cmd/transitlab-ingest/...
     environment:
       DATABASE_URL: *database-url
+      NATS_URL: nats://nats:4222
     depends_on:
       db:
+        condition: service_healthy
+      nats:
         condition: service_healthy
 
 volumes:

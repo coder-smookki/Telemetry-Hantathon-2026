@@ -37,7 +37,10 @@ const (
 type EventType string
 
 // Типы событий контроля. LINK_OUTAGE определяется по времени приёма,
-// OBSERVATION_GAP - по времени измерения.
+// OBSERVATION_GAP - по времени измерения. События качества GPS
+// (POSITION_SPIKE, GROSS_POSITION_ERROR, COORD_INVALID, SPEED_INVALID,
+// SPEED_SUSPECT) объясняют, какие наблюдения не использованы как
+// доказательство, и сами по себе не являются причинами незачёта.
 const (
 	EventOffRoute         EventType = "OFF_ROUTE"
 	EventMissedStop       EventType = "MISSED_STOP"
@@ -50,6 +53,9 @@ const (
 	EventLinkOutage       EventType = "LINK_OUTAGE"
 	EventPositionSpike    EventType = "POSITION_SPIKE"
 	EventSpeedInvalid     EventType = "SPEED_INVALID"
+	EventSpeedSuspect     EventType = "SPEED_SUSPECT"
+	EventGrossPosition    EventType = "GROSS_POSITION_ERROR"
+	EventCoordInvalid     EventType = "COORD_INVALID"
 	EventLongDwell        EventType = "LONG_DWELL"
 )
 

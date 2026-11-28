@@ -20,6 +20,7 @@ const (
 	keyViewer     = "viewer-key-0000000001"
 	keyViewerB    = "viewer-key-tenant-b-01"
 	keyDispatcher = "dispatcher-key-000001"
+	keyDispatchB  = "dispatcher-key-tenant-b"
 	keyIngest     = "ingest-key-000000001"
 	keyIngestSrc  = "ingest-key-bound-src1"
 	keyShort      = "short"
@@ -30,23 +31,27 @@ var testNow = time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
 
 // fakeEngine - детерминированная реализация ports.Engine в памяти.
 type fakeEngine struct {
-	mu        sync.Mutex
-	trips     []ports.TripSummary
-	verdicts  map[string][]domain.Verdict
-	fleet     map[string]ports.LivePosition
-	ingested  [][]ports.RawMessage
-	received  []time.Time
-	result    ports.IngestResult
-	ingestErr error
-	advanced  []time.Time
-	subErr    error
-	subs      []chan ports.Notification
-	subCalls  int
+	mu         sync.Mutex
+	trips      []ports.TripSummary
+	verdicts   map[string][]domain.Verdict
+	fleet      map[string]ports.LivePosition
+	ingested   [][]ports.RawMessage
+	received   []time.Time
+	result     ports.IngestResult
+	ingestErr  error
+	advanceErr error
+	advanced   []time.Time
+	revised    []string
+	outages    map[string][]domain.Event
+	review     []ports.ReviewItem
+	subErr     error
+	subs       []chan ports.Notification
+	subCalls   int
 }
 
 // newFakeEngine возвращает пустое ядро.
 func newFakeEngine() *fakeEngine {
-	return &fakeEngine{verdicts: map[string][]domain.Verdict{}, fleet: map[string]ports.LivePosition{}}
+	return &fakeEngine{verdicts: map[string][]domain.Verdict{}, fleet: map[string]ports.LivePosition{}, outages: map[string][]domain.Event{}}
 }
 
 // Ingest сохраняет пачку и возвращает заданный результат или ошибку.
@@ -65,12 +70,35 @@ func (f *fakeEngine) Ingest(_ context.Context, msgs []ports.RawMessage, received
 	return res, nil
 }
 
-// Advance запоминает момент и возвращает рейсы без ревизий.
+// Advance запоминает момент и возвращает заданный список рейсов.
 func (f *fakeEngine) Advance(_ context.Context, asOf time.Time) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.advanced = append(f.advanced, asOf)
-	return nil, nil
+	if f.advanceErr != nil {
+		return nil, f.advanceErr
+	}
+	return append([]string(nil), f.revised...), nil
+}
+
+// LinkOutages возвращает интервалы потери связи устройства арендатора.
+func (f *fakeEngine) LinkOutages(_ context.Context, tenantID, deviceID string) ([]domain.Event, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]domain.Event{}, f.outages[tenantID+"/"+deviceID]...), nil
+}
+
+// Review возвращает очередь разбора арендатора.
+func (f *fakeEngine) Review(_ context.Context, tenantID string) ([]ports.ReviewItem, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := []ports.ReviewItem{}
+	for _, r := range f.review {
+		if r.TenantID == tenantID {
+			out = append(out, r)
+		}
+	}
+	return out, nil
 }
 
 // Trips возвращает копию сводок рейсов.
@@ -150,6 +178,13 @@ func (f *fakeEngine) addVerdict(v domain.Verdict) {
 	f.verdicts[v.TripID] = append(f.verdicts[v.TripID], v)
 }
 
+// setOutages задаёт интервалы потери связи устройства арендатора.
+func (f *fakeEngine) setOutages(tenantID, deviceID string, evs ...domain.Event) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.outages[tenantID+"/"+deviceID] = evs
+}
+
 // notify отправляет уведомление последнему подписчику.
 func (f *fakeEngine) notify(t *testing.T, n ports.Notification) {
 	t.Helper()
@@ -173,6 +208,7 @@ func testKeys() map[string]Key {
 		keyViewer:     {Role: RoleViewer, TenantID: "t1"},
 		keyViewerB:    {Role: RoleViewer, TenantID: "t2"},
 		keyDispatcher: {Role: RoleDispatcher, TenantID: "t1"},
+		keyDispatchB:  {Role: RoleDispatcher, TenantID: "t2"},
 		keyIngest:     {Role: RoleIngest, TenantID: "t1"},
 		keyIngestSrc:  {Role: RoleIngest, TenantID: "t1", SourceID: "src-1"},
 		keyShort:      {Role: RoleDispatcher, TenantID: "t1"},

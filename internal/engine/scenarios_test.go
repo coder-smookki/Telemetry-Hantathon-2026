@@ -239,7 +239,7 @@ func TestL05LateBatchFillsGap(t *testing.T) {
 	if hasViolation(prev, domain.EventOffRoute) {
 		t.Fatal("gap produced a fake OFF_ROUTE")
 	}
-	outages := h.eng.LinkOutages(tenant, device)
+	outages := h.outages()
 	if len(outages) == 0 || outages[0].Start.Earliest.After(gapFrom.Add(time.Minute)) {
 		t.Fatalf("link outage not recorded: %+v", outages)
 	}
@@ -254,7 +254,7 @@ func TestL05LateBatchFillsGap(t *testing.T) {
 	if !strings.Contains(v.ChangeReason, "late data") || !strings.Contains(v.ChangeReason, "FAIL->PASS") {
 		t.Fatalf("change reason %q", v.ChangeReason)
 	}
-	after := h.eng.LinkOutages(tenant, device)
+	after := h.outages()
 	if len(after) < len(outages) || after[0].Start != outages[0].Start || after[0].End != outages[0].End {
 		t.Fatalf("link outage lost: before %+v after %+v", outages, after)
 	}

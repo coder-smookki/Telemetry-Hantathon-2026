@@ -23,9 +23,10 @@ import (
 // Role - роль ключа доступа.
 type Role string
 
-// Роли ключей доступа: viewer читает рейсы, ТС и поток изменений;
-// dispatcher дополнительно загружает телематику и завершает рейсы по
-// плановому времени; ingest только передаёт телематику.
+// Роли ключей доступа: viewer читает рейсы, ТС, потери связи и поток
+// изменений; dispatcher дополнительно загружает телематику, завершает
+// рейсы по плановому времени и читает очередь разбора наблюдений; ingest
+// только передаёт телематику.
 const (
 	RoleViewer     Role = "viewer"
 	RoleDispatcher Role = "dispatcher"
@@ -37,13 +38,16 @@ const (
 const MinKeyLength = 16
 
 // Значения настроек по умолчанию: размер тела запроса в байтах, число
-// записей в одной пачке телематики, срок обработки обычного запроса, срок
+// записей в одной пачке телематики, размер одной записи в байтах (точка
+// GPS занимает меньше 1 КиБ; предел держит запись далеко ниже предела
+// сообщения брокера), срок обработки обычного запроса, срок
 // записи, период ping и период сверки с ядром для WebSocket, размер очереди
 // одного подписчика, глубина журнала уведомлений для продолжения по курсору
 // и размеры страниц.
 const (
 	DefaultMaxBodyBytes        int64 = 16 << 20
 	DefaultMaxRecords                = 100_000
+	DefaultMaxRecordBytes            = 64 << 10
 	DefaultRequestTimeout            = 30 * time.Second
 	DefaultWSWriteTimeout            = 10 * time.Second
 	DefaultWSPingInterval            = 30 * time.Second
@@ -68,7 +72,11 @@ type Key struct {
 //
 // Keys сопоставляет значение ключа доступа и его описание. MaxBodyBytes -
 // предельный размер тела запроса в байтах (превышение - 413). MaxRecords -
-// предельное число записей телематики в одном запросе. RequestTimeout -
+// предельное число записей телематики в одном запросе. MaxRecordBytes -
+// предельный размер одной записи (элемента JSON, строки NDJSON, строки CSV)
+// в байтах: больше - 413 RECORD_TOO_LARGE с номером записи до вызова ядра,
+// поэтому одна огромная запись не делает всю пачку неприёмной навсегда.
+// RequestTimeout -
 // срок обработки обычного запроса, включая чтение тела. WSWriteTimeout -
 // срок записи одного сообщения WebSocket, WSPingInterval - период проверки
 // живости соединения. WSReconcileInterval - период сверки отправленного
@@ -89,6 +97,7 @@ type Options struct {
 	Keys                map[string]Key
 	MaxBodyBytes        int64
 	MaxRecords          int
+	MaxRecordBytes      int
 	RequestTimeout      time.Duration
 	WSWriteTimeout      time.Duration
 	WSPingInterval      time.Duration
@@ -123,6 +132,7 @@ func (o Options) Validate() error {
 	}{
 		{"MaxBodyBytes", o.MaxBodyBytes},
 		{"MaxRecords", int64(o.MaxRecords)},
+		{"MaxRecordBytes", int64(o.MaxRecordBytes)},
 		{"RequestTimeout", int64(o.RequestTimeout)},
 		{"WSWriteTimeout", int64(o.WSWriteTimeout)},
 		{"WSPingInterval", int64(o.WSPingInterval)},
@@ -167,6 +177,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.MaxRecords <= 0 {
 		o.MaxRecords = DefaultMaxRecords
+	}
+	if o.MaxRecordBytes <= 0 {
+		o.MaxRecordBytes = DefaultMaxRecordBytes
 	}
 	if o.RequestTimeout <= 0 {
 		o.RequestTimeout = DefaultRequestTimeout
@@ -245,7 +258,7 @@ func newServer(engine ports.Engine, opts Options) *server {
 		}
 		s.keys[sha256.Sum256([]byte(value))] = k
 	}
-	s.hub = newHub(o.BaseContext, engine, o.Now, o.WSReplaySize, o.WSQueueSize)
+	s.hub = newHub(o.BaseContext, engine, o.Now, o.WSReplaySize, o.WSQueueSize, o.Logger)
 	return s
 }
 
@@ -288,6 +301,8 @@ func (s *server) routes() http.Handler {
 			r.With(s.require(permAdvance)).Post("/lifecycle/advance", s.handleAdvance)
 			r.With(s.require(permRead)).Get("/vehicles", s.handleVehicles)
 			r.With(s.require(permRead)).Get("/vehicles/{deviceID}/live", s.handleLive)
+			r.With(s.require(permRead)).Get("/vehicles/{deviceID}/outages", s.handleOutages)
+			r.With(s.require(permReview)).Get("/review", s.handleReview)
 		})
 		r.With(s.authenticate(true), s.require(permRead)).Get("/ws", s.handleWS)
 	})

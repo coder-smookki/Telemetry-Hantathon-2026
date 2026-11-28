@@ -82,10 +82,12 @@ func Run(sc Scenario, plan domain.Plan, planSource string) (*Output, error) {
 		})
 		vr := buildVehicle(&sc, vid, trips, patterns, lines)
 		vr.tripEvents(&sc)
+		vr.stopTruth(&sc)
 		vr.emit(&sc)
 		vr.transmit(&sc)
 		out.Truth = append(out.Truth, vr.samples...)
 		out.Events = append(out.Events, vr.events...)
+		out.Stops = append(out.Stops, vr.stops...)
 		out.Deliveries = append(out.Deliveries, vr.deliveries...)
 		out.Manifest.Vehicles = append(out.Manifest.Vehicles, vr.man)
 		counts.Vehicles++
@@ -127,6 +129,12 @@ func Run(sc Scenario, plan domain.Plan, planSource string) (*Output, error) {
 	for _, ev := range out.Events {
 		if ev.Deviation {
 			counts.TruthDeviations++
+		}
+	}
+	counts.TruthStops = len(out.Stops)
+	for _, st := range out.Stops {
+		if st.VisitAt != nil {
+			counts.TruthStopVisits++
 		}
 	}
 	planJSON, err := json.Marshal(plan)

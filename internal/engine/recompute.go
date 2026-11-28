@@ -21,9 +21,11 @@ import (
 const commitAttempts = 3
 
 // recomputeDirty забирает отмеченные рейсы и пересчитывает их по
-// возрастанию идентификатора. Возвращает рейсы с новой ревизией и
-// уведомления trip.revised. При ошибке необработанные рейсы снова
-// отмечаются и ошибка возвращается.
+// возрастанию идентификатора. Забранные рейсы до окончания своего
+// пересчёта считаются пересчитываемыми (inflight), чтобы settle другого
+// вызова дождался их. Возвращает рейсы с новой ревизией и уведомления
+// trip.revised. При ошибке необработанные рейсы снова отмечаются и ошибка
+// возвращается.
 func (e *Engine) recomputeDirty(ctx context.Context) ([]string, []ports.Notification, error) {
 	e.mu.Lock()
 	ids := make([]string, 0, len(e.dirty))
@@ -31,6 +33,7 @@ func (e *Engine) recomputeDirty(ctx context.Context) ([]string, []ports.Notifica
 	for id, m := range e.dirty {
 		ids = append(ids, id)
 		marks[id] = m
+		e.inflight[id]++
 	}
 	e.dirty = map[string]dirtyMark{}
 	e.mu.Unlock()
@@ -42,19 +45,30 @@ func (e *Engine) recomputeDirty(ctx context.Context) ([]string, []ports.Notifica
 		if err != nil {
 			e.mu.Lock()
 			for _, rest := range ids[i:] {
-				m := e.dirty[rest]
-				o := marks[rest]
-				e.dirty[rest] = dirtyMark{data: m.data || o.data, late: m.late || o.late, finish: m.finish || o.finish}
+				e.dirty[rest] = e.dirty[rest].merge(marks[rest])
+				e.landed(rest)
 			}
 			e.mu.Unlock()
 			return revised, notes, fmt.Errorf("engine: recompute %s: %w", id, err)
 		}
+		e.mu.Lock()
+		e.landed(id)
+		e.mu.Unlock()
 		if changed {
 			revised = append(revised, id)
-			notes = append(notes, ports.Notification{Kind: NotifyTripRevised, TripID: id, Version: int64(v.Revision), Payload: v})
+			notes = append(notes, ports.Notification{Kind: NotifyTripRevised, TenantID: v.TenantID, TripID: id, Version: int64(v.Revision), Payload: v})
 		}
 	}
 	return revised, notes, nil
+}
+
+// landed снимает признак пересчёта рейса id, взятого recomputeDirty, и
+// будит ожидающих settle. Вызывается под e.mu.
+func (e *Engine) landed(id string) {
+	if e.inflight[id]--; e.inflight[id] <= 0 {
+		delete(e.inflight, id)
+	}
+	e.idle.Broadcast()
 }
 
 // recompute пересчитывает рейс tripID по полной истории его наблюдений под
@@ -70,27 +84,21 @@ func (e *Engine) recompute(ctx context.Context, tripID string, mark dirtyMark) (
 		return domain.Verdict{}, false, fmt.Errorf("unknown trip %s", tripID)
 	}
 	win, _ := e.assigner.Window(tripID)
-	var obs []domain.Observation
-	if dev, ok := e.assigner.Device(tripID); ok {
-		got, err := e.store.Range(ctx, e.tenant, dev, win.Start, win.End)
-		if err != nil {
-			return domain.Verdict{}, false, err
-		}
-		for _, o := range got {
-			if a := e.assigner.Assign(dev, o.EventTime); a.Outcome == assign.Assigned && a.TripID == tripID {
-				obs = append(obs, memstore.CloneObservation(o))
-			}
-		}
+	obs, err := e.tripObservations(ctx, tripID, win)
+	if err != nil {
+		return domain.Verdict{}, false, err
 	}
-	sort.Slice(obs, func(i, j int) bool { return memstore.Less(obs[i], obs[j]) })
 	e.mu.Lock()
 	finished := e.finished[tripID]
 	e.mu.Unlock()
 	v := e.evaluate(trip, win, obs, finished, e.clock())
 	for attempt := 0; ; attempt++ {
-		latest, had, err := e.revs.Latest(ctx, tripID)
+		latest, had, err := e.revs.Latest(ctx, e.tenant, tripID)
 		if err != nil {
 			return domain.Verdict{}, false, err
+		}
+		if !had && mark.contextOnly() {
+			return domain.Verdict{}, false, nil
 		}
 		if had && Canonical(latest).Equal(Canonical(v)) {
 			return latest, false, nil
@@ -111,16 +119,49 @@ func (e *Engine) recompute(ctx context.Context, tripID string, mark dirtyMark) (
 	}
 }
 
+// tripObservations возвращает копии наблюдений рейса tripID с окном win в
+// порядке memstore.Less после кинематического фильтра. Фильтр работает на
+// истории устройства рейса в окне, расширенном на запас KinematicMarginS в
+// обе стороны, а не только на точках рейса: признак выброса у границы окна
+// зависит от соседних участков трека, и так ядро совпадает с оценкой по
+// полному потоку устройства. В результат входят только наблюдения,
+// назначенные этому рейсу. Рейс без единственного устройства не имеет
+// наблюдений.
+func (e *Engine) tripObservations(ctx context.Context, tripID string, win assign.Window) ([]domain.Observation, error) {
+	dev, ok := e.assigner.Device(tripID)
+	if !ok {
+		return nil, nil
+	}
+	got, err := e.store.Range(ctx, e.tenant, dev, win.Start.Add(-e.margin), win.End.Add(e.margin))
+	if err != nil {
+		return nil, err
+	}
+	hist := make([]domain.Observation, len(got))
+	for i, o := range got {
+		hist[i] = memstore.CloneObservation(o)
+	}
+	sort.Slice(hist, func(i, j int) bool { return memstore.Less(hist[i], hist[j]) })
+	telemetry.FlagKinematics(hist, e.pol.ImpliedSpeedMaxKmh, e.maxBurstS)
+	var obs []domain.Observation
+	for _, o := range hist {
+		if a := e.assigner.Assign(dev, o.EventTime); a.Outcome == assign.Assigned && a.TripID == tripID {
+			obs = append(obs, o)
+		}
+	}
+	return obs, nil
+}
+
 // evaluate вычисляет вердикт рейса по наблюдениям obs, упорядоченным по
-// memstore.Less: кинематический фильтр на копии, контроль трассы (C),
+// memstore.Less и уже прошедшим кинематический фильтр: контроль трассы (C),
 // сопоставление остановок, критерии A и B, объединение и решение по
-// состоянию рейса. Для незавершённого рейса окно оценки обрезается моментом
+// состоянию рейса. Вердикт несёт арендатора плана, ТС рейса и
+// доказательные события контроля трассы (разрывы, стоянки, события
+// качества GPS). Для незавершённого рейса окно оценки обрезается моментом
 // max(now, последнее время измерения), будущие остановки остаются PENDING.
 func (e *Engine) evaluate(trip domain.TripInstance, win assign.Window, obs []domain.Observation, finished bool, now time.Time) domain.Verdict {
 	pol := e.pol
 	pattern := e.patterns[trip.PatternID]
 	line := e.lines[trip.PatternID]
-	telemetry.FlagKinematics(obs, pol.ImpliedSpeedMaxKmh, e.maxBurstS)
 	lifecycle := domain.LifecycleInProgress
 	if finished {
 		lifecycle = domain.LifecycleFinished
@@ -143,7 +184,7 @@ func (e *Engine) evaluate(trip domain.TripInstance, win assign.Window, obs []dom
 	}
 	tr := routecontrol.DetectTrace(routecontrol.TraceInput{
 		TripID: trip.TripID, Line: line, Obs: obs, Policy: pol,
-		WindowStart: win.Start, WindowEnd: windowEnd, PlannedStart: trip.PlannedStart,
+		WindowStart: win.Start, WindowEnd: windowEnd, PlannedStart: trip.PlannedStart, Finished: finished,
 	})
 	stops := routecontrol.MatchStops(routecontrol.StopInput{
 		Line: line, Stops: pattern.Stops, Planned: plannedStopTimes(trip, pattern), Obs: obs, Policy: pol,
@@ -175,6 +216,8 @@ func (e *Engine) evaluate(trip domain.TripInstance, win assign.Window, obs []dom
 	}
 	return domain.Verdict{
 		TripID:           trip.TripID,
+		TenantID:         e.tenant,
+		VehicleID:        e.vehicleOf(trip),
 		PatternID:        trip.PatternID,
 		PlanVersion:      planVersion,
 		PolicyID:         pol.PolicyID,
@@ -191,6 +234,9 @@ func (e *Engine) evaluate(trip domain.TripInstance, win assign.Window, obs []dom
 		StopCounts:       counts,
 		Stops:            stops,
 		Violations:       violations(trip.TripID, tr.Deviations, stops, pol),
+		Gaps:             nonNilEvents(tr.Gaps),
+		Dwells:           nonNilEvents(tr.Dwells),
+		QualityEvents:    nonNilEvents(tr.QualityEvents),
 		Coverage:         tr.Coverage,
 		EvidenceComplete: raw != domain.TriUnknown,
 		InputRevision:    int64(len(obs)),
@@ -266,6 +312,15 @@ func violations(tripID string, deviations []domain.Event, stops []domain.StopVis
 		out = append(out, ev)
 	}
 	return out
+}
+
+// nonNilEvents возвращает глубокую копию evs; пустой результат - пустой
+// список, а не nil, чтобы карточка рейса передавала [] вместо null.
+func nonNilEvents(evs []domain.Event) []domain.Event {
+	if len(evs) == 0 {
+		return []domain.Event{}
+	}
+	return memstore.CloneEvents(evs)
 }
 
 func appendOnce(list []string, s string) []string {

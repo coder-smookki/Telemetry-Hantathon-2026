@@ -11,20 +11,29 @@ import (
 // проверяется на физическую достижимость.
 const noiseFloorM = 30.0
 
-// SortByEventTime упорядочивает наблюдения по времени измерения, затем по
-// порядковому номеру источника и идентификатору, что даёт одинаковый порядок
-// независимо от порядка поступления.
+// SortByEventTime упорядочивает наблюдения в полном порядке: время
+// измерения, затем порядковый номер источника (наблюдение без номера раньше
+// наблюдения с номером), затем идентификатор события и источник. Порядок не
+// зависит от порядка поступления и совпадает с порядком хранилища наблюдений.
 func SortByEventTime(obs []domain.Observation) {
-	sort.SliceStable(obs, func(i, j int) bool {
-		a, b := obs[i], obs[j]
-		if !a.EventTime.Equal(b.EventTime) {
-			return a.EventTime.Before(b.EventTime)
-		}
-		if a.SourceSeq != nil && b.SourceSeq != nil && *a.SourceSeq != *b.SourceSeq {
-			return *a.SourceSeq < *b.SourceSeq
-		}
+	sort.SliceStable(obs, func(i, j int) bool { return lessObservation(obs[i], obs[j]) })
+}
+
+// lessObservation - строгий слабый порядок наблюдений для SortByEventTime.
+func lessObservation(a, b domain.Observation) bool {
+	if !a.EventTime.Equal(b.EventTime) {
+		return a.EventTime.Before(b.EventTime)
+	}
+	if (a.SourceSeq == nil) != (b.SourceSeq == nil) {
+		return a.SourceSeq == nil
+	}
+	if a.SourceSeq != nil && *a.SourceSeq != *b.SourceSeq {
+		return *a.SourceSeq < *b.SourceSeq
+	}
+	if a.EventID != b.EventID {
 		return a.EventID < b.EventID
-	})
+	}
+	return a.SourceID < b.SourceID
 }
 
 // FlagKinematics помечает кинематические выбросы координат одного

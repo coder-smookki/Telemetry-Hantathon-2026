@@ -1,0 +1,24 @@
+services:
+  postgres:
+    command:
+      - postgres
+      - -c
+      - shared_buffers=4GB
+      - -c
+      - effective_cache_size=16GB
+      - -c
+      - max_connections=200
+      - -c
+      - max_wal_size=8GB
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - wal_compression=on
+      - -c
+      - work_mem=16MB
+    shm_size: 4gb
+    cpus: 16
+    mem_limit: 24g
+  nats:
+    cpus: 4
+    mem_limit: 4g

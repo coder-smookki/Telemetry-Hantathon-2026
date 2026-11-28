@@ -13,14 +13,16 @@ import (
 	"transitlab/internal/telemetry"
 )
 
-// tripTrace - результат контроля трассы одного рейса в документе
-// обнаружений; формат совместим с отчётом transitlab-eval.
+// tripTrace - результат контроля трассы и сопоставления остановок одного
+// рейса в документе обнаружений; формат совместим с отчётом
+// transitlab-eval.
 type tripTrace struct {
 	TripID      string                   `json:"trip_id"`
 	VehicleID   string                   `json:"vehicle_id"`
 	WindowStart time.Time                `json:"window_start"`
 	WindowEnd   time.Time                `json:"window_end"`
 	Trace       routecontrol.TraceResult `json:"trace"`
+	Stops       []domain.StopVisit       `json:"stops"`
 }
 
 // detectionDoc - документ обнаружений базового контроля трассы.
@@ -61,7 +63,24 @@ func toObservations(rows []sim.ObservedRow, pol domain.Policy) map[string][]doma
 	return byVehicle
 }
 
-// detect выполняет базовый контроль трассы (routecontrol.DetectTrace) для
+// plannedStopTimes возвращает плановые времена вхождений рейса trip: его
+// StopTimes, если их число совпадает с числом остановок варианта pat, иначе
+// плановое начало плюс PlannedOffsetS (нулевое время - нет плана).
+func plannedStopTimes(trip domain.TripInstance, pat domain.RoutePattern) []time.Time {
+	if len(trip.StopTimes) == len(pat.Stops) {
+		return trip.StopTimes
+	}
+	out := make([]time.Time, len(pat.Stops))
+	for i, st := range pat.Stops {
+		if st.PlannedOffsetS != nil {
+			out[i] = trip.PlannedStart.Add(time.Duration(*st.PlannedOffsetS) * time.Second)
+		}
+	}
+	return out
+}
+
+// detect выполняет базовый контроль трассы (routecontrol.DetectTrace) и
+// сопоставление остановок (routecontrol.MatchStops, рейс завершён) для
 // каждого рейса плана по наблюдениям его ТС. Окно рейса - плановое время с
 // допусками, разделённое с соседними рейсами ТС посередине планового
 // перерыва, как в transitlab-eval. Ошибка возвращается при вырожденной
@@ -69,12 +88,13 @@ func toObservations(rows []sim.ObservedRow, pol domain.Policy) map[string][]doma
 func detect(plan domain.Plan, rows []sim.ObservedRow, pol domain.Policy) (detectionDoc, error) {
 	doc := detectionDoc{Algorithm: routecontrol.AlgorithmVersion, Policy: pol}
 	lines := map[string]*geo.Polyline{}
+	patterns := map[string]domain.RoutePattern{}
 	for _, p := range plan.Patterns {
 		line, err := geo.NewPolyline(p.Shape)
 		if err != nil {
 			return doc, fmt.Errorf("pattern %s: %w", p.PatternID, err)
 		}
-		lines[p.PatternID] = line
+		lines[p.PatternID], patterns[p.PatternID] = line, p
 	}
 	obs := toObservations(rows, pol)
 	byVehicle := map[string][]domain.TripInstance{}
@@ -110,7 +130,10 @@ func detect(plan domain.Plan, rows []sim.ObservedRow, pol domain.Policy) (detect
 			tr := routecontrol.DetectTrace(routecontrol.TraceInput{TripID: t.TripID, Line: line, Obs: obs[vid], Policy: pol,
 				WindowStart: ws, WindowEnd: we, PlannedStart: t.PlannedStart})
 			tr.Distances = nil
-			doc.Trips = append(doc.Trips, tripTrace{TripID: t.TripID, VehicleID: vid, WindowStart: ws, WindowEnd: we, Trace: tr})
+			pat := patterns[t.PatternID]
+			stops := routecontrol.MatchStops(routecontrol.StopInput{Line: line, Stops: pat.Stops, Planned: plannedStopTimes(t, pat), Obs: obs[vid],
+				Policy: pol, WindowStart: ws, WindowEnd: we, Finished: true, CoverageKnown: tr.Trace != domain.TriUnknown})
+			doc.Trips = append(doc.Trips, tripTrace{TripID: t.TripID, VehicleID: vid, WindowStart: ws, WindowEnd: we, Trace: tr, Stops: stops})
 		}
 	}
 	return doc, nil

@@ -7,3 +7,9 @@ coverage.*
 .env.*
 .DS_Store
 .go/
+/web/node_modules/
+/web/dist/
+/web/test-results/
+/web/playwright-report/
+/web/blob-report/
+.npm/

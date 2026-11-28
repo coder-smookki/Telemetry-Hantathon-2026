@@ -53,6 +53,8 @@ func writeKeys(t *testing.T, body string) string {
 	return path
 }
 
+// TestReadKeys проверяет чтение файла ключей: корректный ключ принимается,
+// короткий ключ, неизвестная роль и пустой арендатор отклоняются.
 func TestReadKeys(t *testing.T) {
 	cases := []struct {
 		name string
@@ -85,6 +87,8 @@ func TestReadKeys(t *testing.T) {
 	}
 }
 
+// TestParseSourcesAndDevices проверяет разбор флагов -source-tz и
+// -device-patterns и отказ на некорректных значениях.
 func TestParseSourcesAndDevices(t *testing.T) {
 	p, _ := testPlan(t)
 	src, err := parseSources([]string{"ctrl-rzv=UTC", "local=+05:00", "named=Asia/Yekaterinburg"}, "t1")
@@ -116,6 +120,8 @@ func TestParseSourcesAndDevices(t *testing.T) {
 	}
 }
 
+// TestBuildPolicy проверяет политику из флагов: порог, удержание, допуск
+// завершения и отказ на неположительном пороге.
 func TestBuildPolicy(t *testing.T) {
 	pol, err := buildPolicy("p", 150, 20, 60)
 	if err != nil {
@@ -132,6 +138,8 @@ func TestBuildPolicy(t *testing.T) {
 	}
 }
 
+// TestRunServesAndStops проверяет запуск сервиса: проверка здоровья, отказ
+// без ключа, матрица ролей при приёме и чтении, корректное завершение.
 func TestRunServesAndStops(t *testing.T) {
 	p, planPath := testPlan(t)
 	keys := writeKeys(t, `{"`+testDispatcherKey+`": {"role": "dispatcher", "tenant_id": "default"}, "`+testViewerKey+`": {"role": "viewer", "tenant_id": "default"}}`)
@@ -205,6 +213,8 @@ func TestRunServesAndStops(t *testing.T) {
 	}
 }
 
+// TestRunRejectsBadConfig проверяет отказ запуска при недопустимой
+// конфигурации.
 func TestRunRejectsBadConfig(t *testing.T) {
 	_, planPath := testPlan(t)
 	keys := writeKeys(t, `{"`+testDispatcherKey+`": {"role": "dispatcher", "tenant_id": "default"}}`)

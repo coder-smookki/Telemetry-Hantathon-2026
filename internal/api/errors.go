@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+
+	"transitlab/internal/ports"
 )
 
 // ErrorBody - тело ответа об ошибке: машинный код из констант Code* и
@@ -32,10 +34,12 @@ const (
 	CodeInvalidCursor     = "INVALID_CURSOR"
 	CodePayloadTooLarge   = "PAYLOAD_TOO_LARGE"
 	CodeTooManyRecords    = "TOO_MANY_RECORDS"
+	CodeRecordTooLarge    = "RECORD_TOO_LARGE"
 	CodeUnsupportedMedia  = "UNSUPPORTED_MEDIA_TYPE"
 	CodeTimeout           = "TIMEOUT"
 	CodeIngestUnavailable = "INGEST_UNAVAILABLE"
 	CodeStreamUnavailable = "STREAM_UNAVAILABLE"
+	CodeNotSupported      = "NOT_SUPPORTED"
 	CodeNotReady          = "NOT_READY"
 	CodeInternal          = "INTERNAL"
 )
@@ -83,11 +87,18 @@ func writeRequestError(w http.ResponseWriter, e *requestError) {
 }
 
 // engineError отвечает на ошибку вызова ядра в операции op: истечение срока
-// или отмена запроса - 503 TIMEOUT, прочие ошибки - 500 INTERNAL с записью
-// в журнал без передачи подробностей клиенту.
+// или отмена запроса - 503 TIMEOUT; операция, не выполняемая ядром в его
+// режиме (ports.ErrNotSupported), - 409 NOT_SUPPORTED без записи ошибки в
+// журнал; прочие ошибки - 500 INTERNAL с записью в журнал без передачи
+// подробностей клиенту.
 func (s *server) engineError(w http.ResponseWriter, op string, err error) {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		writeError(w, http.StatusServiceUnavailable, CodeTimeout, "request timed out")
+		return
+	}
+	if errors.Is(err, ports.ErrNotSupported) {
+		s.log.Info("api: operation not supported in this mode", "op", op)
+		writeError(w, http.StatusConflict, CodeNotSupported, "operation "+op+" is not supported in this ingest mode")
 		return
 	}
 	s.log.Error("api: engine call failed", "op", op, "error", err)

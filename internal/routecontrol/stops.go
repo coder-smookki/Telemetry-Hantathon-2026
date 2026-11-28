@@ -1,6 +1,7 @@
 package routecontrol
 
 import (
+	"math"
 	"time"
 
 	"transitlab/internal/domain"
@@ -35,7 +36,10 @@ type StopInput struct {
 // временем считается отправление (последняя точка первого пребывания в
 // радиусе), для остальных - прибытие. Отклонение от плана в окне
 // [-EarlyToleranceS, +LateToleranceS] включительно даёт ON_TIME, иначе EARLY
-// или LATE. Непосещённое вхождение на завершённом рейсе получает MISSED,
+// или LATE; сравнение выполняется по точной разности времён, включая доли
+// секунды. DeltaS - отклонение в целых секундах с округлением от нуля, так
+// что целое значение никогда не попадает в окно, если точное вне окна.
+// Непосещённое вхождение на завершённом рейсе получает MISSED,
 // только если всё допустимое окно посещения покрыто наблюдениями без
 // разрывов длиннее ObservationGapS (доказано, что автобус был в другом
 // месте); иначе UNKNOWN. На незавершённом рейсе - PENDING.
@@ -117,12 +121,13 @@ func MatchStops(in StopInput) []domain.StopVisit {
 		if v.PlannedTime == nil {
 			v.Status = domain.VisitNoSchedule
 		} else {
-			delta := int(t.Sub(*v.PlannedTime).Seconds())
-			v.DeltaS = &delta
+			delta := t.Sub(*v.PlannedTime)
+			whole := roundAwayFromZero(delta)
+			v.DeltaS = &whole
 			switch {
-			case delta < -in.Policy.EarlyToleranceS:
+			case delta < -time.Duration(in.Policy.EarlyToleranceS)*time.Second:
 				v.Status = domain.VisitEarly
-			case delta > in.Policy.LateToleranceS:
+			case delta > time.Duration(in.Policy.LateToleranceS)*time.Second:
 				v.Status = domain.VisitLate
 			default:
 				v.Status = domain.VisitOnTime
@@ -133,6 +138,18 @@ func MatchStops(in StopInput) []domain.StopVisit {
 	return out
 }
 
+// roundAwayFromZero переводит длительность в целые секунды с округлением от
+// нуля: -600,2 с -> -601, 900,4 с -> 901, ровно 900 с -> 900.
+func roundAwayFromZero(d time.Duration) int {
+	s := d.Seconds()
+	if s < 0 {
+		return int(math.Floor(s))
+	}
+	return int(math.Ceil(s))
+}
+
+// covered сообщает, что интервал [from, to] покрыт наблюдениями pts без
+// разрывов длиннее gapS секунд.
 func covered(pts []domain.Observation, from, to time.Time, gapS float64) bool {
 	prev := from
 	for _, p := range pts {

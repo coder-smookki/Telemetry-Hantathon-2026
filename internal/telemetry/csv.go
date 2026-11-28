@@ -19,7 +19,11 @@ import (
 )
 
 // QualityVersion - версия правил проверки качества, записываемая в наблюдения.
-const QualityVersion = "q1"
+// q2 (относительно q1): координаты (0, 0) получают COORD_INVALID и не
+// используются как положение; скорость выше Policy.VehicleMaxKmh (но не выше
+// жёсткого предела SpeedHardMaxKmh) получает SPEED_SUSPECT, координаты при
+// этом используются.
+const QualityVersion = "q2"
 
 // ErrMissingColumn возвращается, если в заголовке CSV нет обязательной колонки.
 var ErrMissingColumn = errors.New("telemetry: missing required CSV column")
@@ -109,7 +113,11 @@ func Fingerprint(tenantID, sourceID string, p RawPoint) string {
 // Normalize приводит исходную точку к domain.Observation: разбирает время в
 // поясе loc (или ISO 8601 с поясом при TimeIsUTC), координаты, скорость в
 // км/ч и курс; невалидные поля помечаются признаками качества и не
-// заполняются, исходные значения остаются в ссылке на источник.
+// заполняются, исходные значения остаются в ссылке на источник. Координаты
+// (0, 0) - типичное значение приёмника без решения, а не положение, - и
+// координаты вне диапазона получают COORD_INVALID. Допустимая скорость выше
+// VehicleMaxKmh (но не выше SpeedHardMaxKmh) сохраняется с признаком
+// SPEED_SUSPECT.
 func Normalize(p RawPoint, tenantID, sourceID string, loc *time.Location, receivedAt time.Time, pol domain.Policy) domain.Observation {
 	o := domain.Observation{
 		TenantID:       tenantID,
@@ -139,7 +147,7 @@ func Normalize(p RawPoint, tenantID, sourceID string, loc *time.Location, receiv
 	}
 	lat, errLat := strconv.ParseFloat(p.Lat, 64)
 	lon, errLon := strconv.ParseFloat(p.Lon, 64)
-	if errLat != nil || errLon != nil || !finite(lat) || !finite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180 {
+	if errLat != nil || errLon != nil || !finite(lat) || !finite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180 || (lat == 0 && lon == 0) {
 		o.AddFlag(domain.FlagCoordInvalid)
 	} else {
 		o.Pos = &domain.LatLon{Lat: lat, Lon: lon}
@@ -151,6 +159,9 @@ func Normalize(p RawPoint, tenantID, sourceID string, loc *time.Location, receiv
 	} else {
 		mps := v / 3.6
 		o.SpeedMps = &mps
+		if pol.VehicleMaxKmh > 0 && v > pol.VehicleMaxKmh {
+			o.AddFlag(domain.FlagSpeedSuspect)
+		}
 	}
 	if c, err := strconv.ParseFloat(p.Course, 64); p.Course != "" && (err != nil || !finite(c) || c < 0 || c >= 360) {
 		o.AddFlag(domain.FlagCourseInvalid)

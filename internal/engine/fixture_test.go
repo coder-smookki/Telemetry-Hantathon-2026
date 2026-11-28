@@ -112,12 +112,23 @@ type harness struct {
 
 func newHarness(t tester) *harness {
 	t.Helper()
+	return newHarnessWith(t, nil)
+}
+
+// newHarnessWith создаёт тестовое ядро; mutate изменяет конфигурацию перед
+// созданием (nil - без изменений).
+func newHarnessWith(t tester, mutate func(*Config)) *harness {
+	t.Helper()
 	h := &harness{t: t, ledger: memstore.NewLedger(), store: memstore.NewObservations(), revs: memstore.NewRevisions(), clock: &fakeClock{t: t1Start}}
-	eng, err := New(Config{
+	cfg := Config{
 		TenantID: tenant, Plan: testPlan(), Policy: domain.DefaultPolicy("test-policy", 100),
 		Sources: map[string]SourceConfig{source: {TenantID: tenant}, "ctrl": {TenantID: tenant, Location: time.UTC}},
 		Ledger:  h.ledger, Observations: h.store, Revisions: h.revs, Clock: h.clock.Now,
-	})
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	eng, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,6 +163,15 @@ func (h *harness) latest(tripID string) domain.Verdict {
 		h.t.Fatalf("trip %s: ok=%v err=%v", tripID, ok, err)
 	}
 	return v
+}
+
+func (h *harness) outages() []domain.Event {
+	h.t.Helper()
+	evs, err := h.eng.LinkOutages(context.Background(), tenant, device)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return evs
 }
 
 func (h *harness) history(tripID string) []domain.Verdict {

@@ -1,0 +1,170 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+
+	"transitlab/internal/bus"
+	"transitlab/internal/ports"
+)
+
+// Режимы приёма телематики (-ingest-mode): ingestModeEngine - пачки
+// обрабатывает ядро этого процесса; ingestModeBus - пачки публикуются в
+// поток сырья NATS JetStream, журнал, ревизии и завершение рейсов ведёт
+// рабочий процесс transitlab-ingest, а этот процесс читает рейсы и ревизии
+// из PostgreSQL и получает уведомления trip.revised из потока событий.
+const (
+	ingestModeEngine = "engine"
+	ingestModeBus    = "bus"
+)
+
+// errBusAdvance возвращается шагом по времени в режиме брокера: рейсы
+// завершает рабочий процесс приёма, второе ядро фиксировало бы
+// конкурирующие ревизии. Оборачивает ports.ErrNotSupported, поэтому API
+// отвечает 409 NOT_SUPPORTED, а не внутренней ошибкой.
+var errBusAdvance = fmt.Errorf("%w: trips are finished by transitlab-ingest in bus mode", ports.ErrNotSupported)
+
+// busEngine - ядро API в режиме брокера. Чтение рейсов, ревизий, live-записей,
+// разрывов связи и очереди разбора выполняет встроенное ядро над
+// хранилищами PostgreSQL; приём - функция publish (публикация в поток
+// сырья), подписка - функция subscribe (уведомления trip.revised потока
+// событий). Advance всегда возвращает errBusAdvance.
+type busEngine struct {
+	ports.Engine
+	publish   func(ctx context.Context, msgs []ports.RawMessage, receivedAt time.Time) (ports.IngestResult, error)
+	subscribe func(ctx context.Context) (<-chan ports.Notification, error)
+}
+
+// Ingest публикует пачку в поток сырья: Accepted - число сообщений, впервые
+// сохранённых брокером, Duplicates - повторы, отброшенные брокером.
+func (b busEngine) Ingest(ctx context.Context, msgs []ports.RawMessage, receivedAt time.Time) (ports.IngestResult, error) {
+	return b.publish(ctx, msgs, receivedAt)
+}
+
+// Subscribe возвращает уведомления trip.revised, ретранслированные рабочим
+// процессом приёма из outbox.
+func (b busEngine) Subscribe(ctx context.Context) (<-chan ports.Notification, error) {
+	return b.subscribe(ctx)
+}
+
+// Advance не выполняется в режиме брокера и возвращает errBusAdvance.
+func (b busEngine) Advance(context.Context, time.Time) ([]string, error) {
+	return nil, errBusAdvance
+}
+
+// busLink - соединение с NATS режима брокера: публикатор потока сырья и
+// параметры подписки на поток событий арендатора tenant.
+type busLink struct {
+	nc     *nats.Conn
+	js     jetstream.JetStream
+	topo   bus.Topology
+	pub    *bus.Publisher
+	tenant string
+}
+
+// checkIngestMode проверяет режим приёма cfg.IngestMode: пустое значение и
+// engine допустимы всегда; bus требует адреса NATS и строки подключения
+// PostgreSQL, потому что рейсы и ревизии читаются из базы рабочего процесса
+// приёма. Ошибка errConfig - неизвестный режим или нет нужных настроек.
+func checkIngestMode(cfg config) error {
+	switch cfg.IngestMode {
+	case "", ingestModeEngine:
+		return nil
+	case ingestModeBus:
+		if cfg.NatsURL == "" {
+			return fmt.Errorf("%w: -ingest-mode bus requires -nats-url or NATS_URL", errConfig)
+		}
+		if cfg.DatabaseURL == "" {
+			return fmt.Errorf("%w: -ingest-mode bus requires -database-url (trips and revisions are read from the ingest worker's database)", errConfig)
+		}
+		return nil
+	}
+	return fmt.Errorf("%w: -ingest-mode %q must be engine or bus", errConfig, cfg.IngestMode)
+}
+
+// connectBus подключается к NATS по url (переподключение без ограничения
+// числа попыток), создаёт отсутствующие потоки топологии по умолчанию, не
+// меняя настроек существующих (пределы потоков задаёт рабочий процесс
+// приёма, см. bus.Ensure), и возвращает соединение режима брокера для
+// арендатора tenant. Ошибка возвращается, если сервер недоступен или потоки
+// не созданы; соединение при этом закрывается.
+func connectBus(ctx context.Context, url, tenant string) (*busLink, error) {
+	nc, err := nats.Connect(url, nats.Name("transitlab-api"), nats.MaxReconnects(-1), nats.ReconnectWait(time.Second))
+	if err != nil {
+		return nil, fmt.Errorf("nats connect: %w", err)
+	}
+	js, err := jetstream.New(nc, jetstream.WithPublishAsyncMaxPending(4096))
+	if err != nil {
+		nc.Close()
+		return nil, fmt.Errorf("jetstream: %w", err)
+	}
+	topo := bus.DefaultTopology()
+	if err := bus.Ensure(ctx, js, topo); err != nil {
+		nc.Close()
+		return nil, err
+	}
+	return &busLink{nc: nc, js: js, topo: topo, pub: bus.NewPublisher(js, nil), tenant: tenant}, nil
+}
+
+// wrap возвращает ядро режима брокера поверх ядра чтения eng.
+func (l *busLink) wrap(eng ports.Engine) ports.Engine {
+	return busEngine{
+		Engine:  eng,
+		publish: l.pub.Ingest,
+		subscribe: func(ctx context.Context) (<-chan ports.Notification, error) {
+			feed, err := bus.SubscribeRevisions(ctx, l.js, l.topo, bus.FeedOptions{TenantID: l.tenant})
+			if err != nil {
+				return nil, err
+			}
+			return feed.C, nil
+		},
+	}
+}
+
+// ready сообщает об ошибке, если соединение с NATS сейчас не установлено
+// или поток сырья заполнен до предела MaxBytes: тогда каждая публикация
+// отклоняется брокером, и приём телематики недоступен.
+func (l *busLink) ready(ctx context.Context) error {
+	if st := l.nc.Status(); st != nats.CONNECTED {
+		return fmt.Errorf("nats: connection %s", st)
+	}
+	used, limit, fill, err := bus.RawFill(ctx, l.js, l.topo)
+	if err != nil {
+		return err
+	}
+	if limit > 0 && fill >= rawFullFill {
+		return fmt.Errorf("nats: stream %s is full (%d of %d bytes)", l.topo.RawStream, used, limit)
+	}
+	return nil
+}
+
+// rawFullFill - доля заполнения потока сырья, с которой API считает приём
+// недоступным: публикации с DiscardNew уже отклоняются или вот-вот начнут.
+const rawFullFill = 0.99
+
+// close завершает отправку начатых публикаций и закрывает соединение.
+func (l *busLink) close() {
+	if err := l.nc.Drain(); err != nil {
+		l.nc.Close()
+	}
+}
+
+// joinReady объединяет проверки готовности: nil пропускается, первая
+// ошибка возвращается.
+func joinReady(checks ...func(context.Context) error) func(context.Context) error {
+	return func(ctx context.Context) error {
+		for _, c := range checks {
+			if c == nil {
+				continue
+			}
+			if err := c(ctx); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}

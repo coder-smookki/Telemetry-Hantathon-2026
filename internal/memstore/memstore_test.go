@@ -136,7 +136,7 @@ func TestObservationsOrderProperty(t *testing.T) {
 func TestRevisionsCAS(t *testing.T) {
 	ctx := context.Background()
 	s := NewRevisions()
-	v := domain.Verdict{TripID: "T1", Result: domain.TriPass, ReasonCodes: []string{"A"}, Stops: []domain.StopVisit{{Seq: 1, Evidence: []string{"e1"}}}}
+	v := domain.Verdict{TripID: "T1", TenantID: "t", Result: domain.TriPass, ReasonCodes: []string{"A"}, Stops: []domain.StopVisit{{Seq: 1, Evidence: []string{"e1"}}}}
 	r1, err := s.Commit(ctx, v, 0)
 	if err != nil || r1.Revision != 1 || r1.Supersedes != nil {
 		t.Fatalf("first commit %+v %v", r1, err)
@@ -152,16 +152,43 @@ func TestRevisionsCAS(t *testing.T) {
 	r1.ReasonCodes[0] = "MUTATED"
 	r1.Stops[0].Evidence[0] = "MUTATED"
 	v.ReasonCodes[0] = "MUTATED"
-	hist, _ := s.History(ctx, "T1")
+	hist, _ := s.History(ctx, "t", "T1")
 	if len(hist) != 2 || hist[0].Result != domain.TriPass || hist[0].ReasonCodes[0] != "A" || hist[0].Stops[0].Evidence[0] != "e1" {
 		t.Fatalf("history mutated: %+v", hist)
 	}
-	latest, ok, _ := s.Latest(ctx, "T1")
+	latest, ok, _ := s.Latest(ctx, "t", "T1")
 	if !ok || latest.Revision != 2 || latest.Result != domain.TriFail {
 		t.Fatalf("latest %+v", latest)
 	}
-	if _, ok, _ := s.Latest(ctx, "T9"); ok {
+	if _, ok, _ := s.Latest(ctx, "t", "T9"); ok {
 		t.Fatal("unknown trip has revisions")
+	}
+}
+
+// TestRevisionsIsolatedByTenant проверяет, что цепочка ревизий принадлежит
+// паре (арендатор, рейс): одинаковый идентификатор рейса двух арендаторов в
+// одном хранилище даёт две независимые цепочки с ревизией 1, а вердикт без
+// арендатора не сохраняется.
+func TestRevisionsIsolatedByTenant(t *testing.T) {
+	ctx := context.Background()
+	s := NewRevisions()
+	a, err := s.Commit(ctx, domain.Verdict{TripID: "T1", TenantID: "A", Result: domain.TriPass}, 0)
+	if err != nil || a.Revision != 1 {
+		t.Fatalf("tenant A: %+v %v", a, err)
+	}
+	b, err := s.Commit(ctx, domain.Verdict{TripID: "T1", TenantID: "B", Result: domain.TriFail}, 0)
+	if err != nil || b.Revision != 1 || b.Supersedes != nil {
+		t.Fatalf("tenant B must start its own chain: %+v %v", b, err)
+	}
+	got, ok, _ := s.Latest(ctx, "A", "T1")
+	if !ok || got.TenantID != "A" || got.Result != domain.TriPass || got.Revision != 1 {
+		t.Fatalf("tenant A latest %+v", got)
+	}
+	if hist, _ := s.History(ctx, "B", "T1"); len(hist) != 1 || hist[0].TenantID != "B" {
+		t.Fatalf("tenant B history %+v", hist)
+	}
+	if _, err := s.Commit(ctx, domain.Verdict{TripID: "T2"}, 0); !errors.Is(err, ErrEmptyKey) {
+		t.Fatalf("verdict without tenant: %v", err)
 	}
 }
 
@@ -176,7 +203,7 @@ func TestRevisionsConcurrentCAS(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := s.Commit(context.Background(), domain.Verdict{TripID: "T"}, 0); err == nil {
+			if _, err := s.Commit(context.Background(), domain.Verdict{TripID: "T", TenantID: "t"}, 0); err == nil {
 				mu.Lock()
 				wins++
 				mu.Unlock()
@@ -184,7 +211,7 @@ func TestRevisionsConcurrentCAS(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if hist, _ := s.History(context.Background(), "T"); wins != 1 || len(hist) != 1 {
+	if hist, _ := s.History(context.Background(), "t", "T"); wins != 1 || len(hist) != 1 {
 		t.Fatalf("wins %d, revisions %d", wins, len(hist))
 	}
 }

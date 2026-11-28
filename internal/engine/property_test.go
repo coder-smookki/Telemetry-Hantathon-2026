@@ -174,11 +174,18 @@ func TestReviewAndFormats(t *testing.T) {
 		t.Fatalf("result: %+v", res)
 	}
 	reasons := map[string]string{}
-	for _, r := range h.eng.Review() {
+	review, err := h.eng.Review(context.Background(), tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range review {
 		reasons[r.EventID+"/"+r.SourceID] = r.Reason
 	}
 	if reasons["OUT/"+source] == "" || len(reasons) != 2 {
-		t.Fatalf("review: %+v", h.eng.Review())
+		t.Fatalf("review: %+v", review)
+	}
+	if other, err := h.eng.Review(context.Background(), "other"); err != nil || len(other) != 0 {
+		t.Fatalf("review of another tenant: %+v %v", other, err)
 	}
 	var ctrlOK bool
 	for _, o := range h.stored() {

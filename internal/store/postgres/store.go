@@ -2,8 +2,8 @@
 // неизменяемые сырые сообщения и долговременный журнал дедупликации
 // (ports.Ledger), историю уникальных наблюдений с точкой PostGIS в SRID 4326
 // (ports.ObservationStore), неизменяемые ревизии вердиктов с
-// compare-and-swap (ports.RevisionStore), outbox уведомлений и встроенные
-// миграции схемы.
+// compare-and-swap (ports.RevisionStore), outbox уведомлений, долговременную
+// работу пересчёта (dirty ranges) и встроенные миграции схемы.
 //
 // Все записи выполняются в транзакциях уровня READ COMMITTED. Времена
 // хранятся в timestamptz с точностью до микросекунды и возвращаются в UTC;
@@ -30,7 +30,21 @@ var ErrInvalidInput = errors.New("postgres: invalid input")
 // Store - реализация портов хранения поверх пула соединений pgx. Безопасна
 // для конкурентного использования из нескольких горутин и процессов.
 type Store struct {
-	pool *pgxpool.Pool
+	pool  *pgxpool.Pool
+	dirty bool
+}
+
+// Option - необязательная настройка хранилища, передаваемая в New.
+type Option func(*Store)
+
+// WithDirtyRanges включает запись долговременной работы пересчёта: для
+// каждого нового наблюдения с подтверждённым временем измерения Record и
+// RecordBatch в той же транзакции записывают интервал времени устройства в
+// dirty_ranges (с идентификатором пачки из WithIngestBatch). Рабочий процесс
+// приёма удаляет строки после пересчёта рейсов, а после перезапуска
+// пересчитывает оставшиеся. Без этой настройки строки не пишутся.
+func WithDirtyRanges() Option {
+	return func(s *Store) { s.dirty = true }
 }
 
 var (
@@ -44,11 +58,15 @@ var (
 // ожидания конкурирующей вставки.
 var readCommitted = pgx.TxOptions{IsoLevel: pgx.ReadCommitted}
 
-// New возвращает хранилище поверх пула pool. Пул принадлежит вызывающему и
-// закрывается им; схема базы должна быть приведена к актуальной версии
-// через Migrator.Up.
-func New(pool *pgxpool.Pool) *Store {
-	return &Store{pool: pool}
+// New возвращает хранилище поверх пула pool с настройками opts. Пул
+// принадлежит вызывающему и закрывается им; схема базы должна быть приведена
+// к актуальной версии через Migrator.Up.
+func New(pool *pgxpool.Pool, opts ...Option) *Store {
+	s := &Store{pool: pool}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
 }
 
 // Open создаёт пул соединений по строке подключения databaseURL (URL или

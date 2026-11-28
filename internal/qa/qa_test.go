@@ -3,9 +3,12 @@ package qa
 import (
 	"errors"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 
 	"transitlab/internal/sim"
 )
@@ -39,6 +42,17 @@ func val(p *float64) float64 {
 		return math.NaN()
 	}
 	return *p
+}
+
+func outcome(t *testing.T, rep Report, id string) TruthOutcome {
+	t.Helper()
+	for _, o := range rep.Truths {
+		if o.TruthID == id {
+			return o
+		}
+	}
+	t.Fatalf("no outcome for truth %s in %+v", id, rep.Truths)
+	return TruthOutcome{}
 }
 
 func TestOneToOneMatching(t *testing.T) {
@@ -79,7 +93,7 @@ func TestOneToOneMatching(t *testing.T) {
 	}
 }
 
-func TestGreedyPrefersBestIoU(t *testing.T) {
+func TestMatchingPrefersHigherIoU(t *testing.T) {
 	obs := map[string][]time.Time{"V1": every(5, 0, 3600)}
 	truth := []sim.TruthEvent{trip("T1", "V1"), dev("a", "T1", 100, 200, 150)}
 	dets := []Detection{det("loose", "T1", 50, 60, 150, 160, 150), det("tight", "T1", 98, 102, 198, 202, 150)}
@@ -92,6 +106,126 @@ func TestGreedyPrefersBestIoU(t *testing.T) {
 	}
 }
 
+func TestMatchingMaximisesCardinalityOverGreedy(t *testing.T) {
+	obs := map[string][]time.Time{"V1": every(5, 0, 3600)}
+	truth := []sim.TruthEvent{trip("T1", "V1"), dev("a", "T1", 100, 199, 200), dev("b", "T1", 150, 229, 200)}
+	dets := []Detection{det("x", "T1", 105, 105, 200, 200, 200), det("y", "T1", 80, 80, 160, 160, 200)}
+	rep := Evaluate(truth, dets, obs, Config{})
+	got := map[string]string{}
+	for _, mt := range rep.Matches {
+		got[mt.TruthID] = mt.DetectionID
+	}
+	if rep.Overall.TP != 2 || rep.Overall.FP != 0 || rep.Overall.FN != 0 || got["a"] != "y" || got["b"] != "x" {
+		t.Fatalf("matches %v, metrics %+v; greedy by IoU would pair a-x and leave b and y unmatched", got, rep.Overall)
+	}
+}
+
+func bruteForce(iou [][]float64, tau float64) (int, int64) {
+	bestN, bestW := 0, int64(0)
+	var walk func(i int, used []bool, n int, w int64)
+	walk = func(i int, used []bool, n int, w int64) {
+		if i == len(iou) {
+			if n > bestN || (n == bestN && w > bestW) {
+				bestN, bestW = n, w
+			}
+			return
+		}
+		walk(i+1, used, n, w)
+		for j, v := range iou[i] {
+			if used[j] || v < tau || v <= 0 {
+				continue
+			}
+			used[j] = true
+			walk(i+1, used, n+1, w+int64(math.Round(v*iouScale)))
+			used[j] = false
+		}
+	}
+	if len(iou) > 0 {
+		walk(0, make([]bool, len(iou[0])), 0, 0)
+	}
+	return bestN, bestW
+}
+
+func TestMatchPairsAgainstBruteForce(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		n, m := rapid.IntRange(1, 5).Draw(rt, "n"), rapid.IntRange(1, 5).Draw(rt, "m")
+		tau := rapid.SampledFrom([]float64{0.3, 0.5}).Draw(rt, "tau")
+		mat := make([][]float64, n)
+		for i := range mat {
+			mat[i] = make([]float64, m)
+			for j := range mat[i] {
+				if rapid.Bool().Draw(rt, "edge") {
+					mat[i][j] = float64(rapid.IntRange(0, 100).Draw(rt, "iou")) / 100
+				}
+			}
+		}
+		got := matchPairs(mat, tau)
+		used := map[int]bool{}
+		count, weight := 0, int64(0)
+		for i, j := range got {
+			if j < 0 {
+				continue
+			}
+			if used[j] || mat[i][j] < tau || mat[i][j] <= 0 {
+				rt.Fatalf("row %d got column %d (iou %.2f, used %v)", i, j, mat[i][j], used[j])
+			}
+			used[j] = true
+			count++
+			weight += int64(math.Round(mat[i][j] * iouScale))
+		}
+		wantN, wantW := bruteForce(mat, tau)
+		if count != wantN || weight != wantW {
+			rt.Fatalf("matrix %v tau %.1f: got %d pairs weight %d, optimum %d pairs weight %d", mat, tau, count, weight, wantN, wantW)
+		}
+	})
+}
+
+func TestEvaluateIndependentOfInputOrder(t *testing.T) {
+	obs := map[string][]time.Time{"V1": every(7, 0, 3600)}
+	truth := []sim.TruthEvent{trip("T1", "V1"), trip("T2", "V1"), dev("a", "T1", 100, 199, 200), dev("b", "T1", 150, 229, 200),
+		dev("c", "T2", 500, 620, 180), dev("d", "T2", 640, 700, 160)}
+	dets := []Detection{det("x", "T1", 105, 105, 200, 200, 200), det("y", "T1", 80, 80, 160, 160, 200), det("z", "T2", 490, 510, 690, 710, 170),
+		det("w", "T2", 495, 505, 615, 625, 175)}
+	want := Evaluate(truth, dets, obs, Config{})
+	revT := make([]sim.TruthEvent, len(truth))
+	for i := range truth {
+		revT[i] = truth[len(truth)-1-i]
+	}
+	revD := make([]Detection, len(dets))
+	for i := range dets {
+		revD[i] = dets[len(dets)-1-i]
+	}
+	got := Evaluate(revT, revD, obs, Config{})
+	if !reflect.DeepEqual(want, got) {
+		t.Fatalf("report depends on input order:\n%+v\n%+v", want.Matches, got.Matches)
+	}
+}
+
+func TestThresholdSummaries(t *testing.T) {
+	obs := map[string][]time.Time{"V1": every(5, 0, 3600)}
+	truth := []sim.TruthEvent{trip("T1", "V1"), dev("a", "T1", 100, 199, 200)}
+	dets := []Detection{det("d", "T1", 140, 140, 240, 240, 200)}
+	rep := Evaluate(truth, dets, obs, Config{})
+	if len(rep.Thresholds) != 2 || rep.Thresholds[0].MinIoU != DefaultMinIoU || rep.Thresholds[1].MinIoU != StrictMinIoU {
+		t.Fatalf("thresholds %+v, want 0.3 then 0.5", rep.Thresholds)
+	}
+	if rep.MinIoU != DefaultMinIoU || rep.Overall.TP != 1 || len(rep.Matches) != 1 || math.Abs(rep.Matches[0].IoU-60.0/140) > 1e-9 {
+		t.Fatalf("primary threshold %+v matches %+v", rep.Overall, rep.Matches)
+	}
+	strict := rep.Thresholds[1].Overall
+	if strict.TP != 0 || strict.FP != 1 || strict.FN != 1 {
+		t.Errorf("IoU %.3f must not match at 0.5: %+v", 60.0/140, strict)
+	}
+	custom := Evaluate(truth, dets, obs, Config{MinIoU: 0.5, ReportIoU: []float64{0.1, 0.5, 0.3}})
+	var got []float64
+	for _, th := range custom.Thresholds {
+		got = append(got, th.MinIoU)
+	}
+	if !reflect.DeepEqual(got, []float64{0.5, 0.1, 0.3}) || custom.Overall.TP != 0 {
+		t.Errorf("custom thresholds %v, primary %+v", got, custom.Overall)
+	}
+}
+
 func TestUnobservableIsNotAMiss(t *testing.T) {
 	obs := map[string][]time.Time{"V1": every(30, 0, 3600)}
 	truth := []sim.TruthEvent{trip("T1", "V1"), dev("short", "T1", 101, 111, 120), dev("long", "T1", 300, 420, 150)}
@@ -100,8 +234,8 @@ func TestUnobservableIsNotAMiss(t *testing.T) {
 	if m.Truth != 2 || m.Unobservable != 1 || m.Observable != 1 || m.FN != 1 {
 		t.Fatalf("metrics %+v", m)
 	}
-	if rep.Truths[0].Observability != ObservableNone || rep.Truths[0].PointsInside != 0 {
-		t.Errorf("short deviation outcome %+v", rep.Truths[0])
+	if o := outcome(t, rep, "short"); o.Observability != ObservableNone || o.PointsInside != 0 {
+		t.Errorf("short deviation outcome %+v", o)
 	}
 	if val(m.Recall) != 0 {
 		t.Errorf("recall %v, want 0 over the observable deviation", val(m.Recall))
@@ -128,13 +262,16 @@ func TestMetricsAndErrors(t *testing.T) {
 		t.Fatalf("tp/fp/fn %d/%d/%d", m.TP, m.FP, m.FN)
 	}
 	checks := map[string][2]float64{
-		"precision":   {val(m.Precision), 2.0 / 3},
-		"recall":      {val(m.Recall), 2.0 / 3},
-		"f1":          {val(m.F1), 2.0 / 3},
-		"fp/100":      {val(rep.FPPer100Trips), 25},
-		"start mae":   {val(m.StartMAES), 7.5},
-		"end mae":     {val(m.EndMAES), 7.5},
-		"distance ae": {val(m.MaxDistMAEM), 15},
+		"precision":    {val(m.Precision), 2.0 / 3},
+		"recall":       {val(m.Recall), 2.0 / 3},
+		"f1":           {val(m.F1), 2.0 / 3},
+		"fp/100":       {val(rep.FPPer100Trips), 25},
+		"trips w/ fp":  {float64(rep.TripsWithFP), 1},
+		"fp share":     {val(rep.TripsWithFPShare), 0.25},
+		"start mae":    {val(m.StartMAES), 7.5},
+		"end mae":      {val(m.EndMAES), 7.5},
+		"duration mae": {val(m.DurationMAES), 15},
+		"distance ae":  {val(m.MaxDistMAEM), 15},
 	}
 	for name, c := range checks {
 		if math.Abs(c[0]-c[1]) > 1e-9 {
@@ -146,6 +283,30 @@ func TestMetricsAndErrors(t *testing.T) {
 	}
 	if got := Evaluate(truth, dets, obs, Config{Trips: 10}); val(got.FPPer100Trips) != 10 {
 		t.Errorf("fp per 100 trips with override %v", val(got.FPPer100Trips))
+	}
+}
+
+func TestBootstrapByTrips(t *testing.T) {
+	obs := map[string][]time.Time{"V1": every(10, 0, 3600)}
+	truth := []sim.TruthEvent{trip("T1", "V1"), trip("T2", "V1"), trip("T3", "V1"), trip("T4", "V1"),
+		dev("a", "T1", 100, 200, 150), dev("b", "T2", 100, 200, 150), dev("c", "T3", 100, 200, 150)}
+	dets := []Detection{det("d1", "T1", 100, 110, 190, 200, 160), det("d2", "T2", 80, 100, 200, 220, 130), det("fp", "T4", 1200, 1210, 1500, 1510, 250)}
+	a := Evaluate(truth, dets, obs, Config{})
+	b := Evaluate(truth, dets, obs, Config{})
+	ci := a.CI95
+	if ci == nil || ci.Reps != BootstrapReps || ci.Seed != BootstrapSeed || ci.Precision == nil || ci.Recall == nil || ci.F1 == nil {
+		t.Fatalf("bootstrap %+v", ci)
+	}
+	if !reflect.DeepEqual(a.CI95, b.CI95) {
+		t.Errorf("bootstrap is not reproducible: %+v vs %+v", a.CI95, b.CI95)
+	}
+	for name, iv := range map[string]*[2]float64{"precision": ci.Precision, "recall": ci.Recall, "f1": ci.F1} {
+		if iv[0] > 2.0/3 || iv[1] < 2.0/3 || iv[0] < 0 || iv[1] > 1 {
+			t.Errorf("%s interval %v does not contain the point estimate 2/3", name, *iv)
+		}
+	}
+	if Evaluate(nil, nil, nil, Config{}).CI95 != nil {
+		t.Error("bootstrap without trips should be absent")
 	}
 }
 
@@ -190,6 +351,9 @@ func TestStratification(t *testing.T) {
 	}
 	if len(rep.ByDuration) != 1 || rep.ByDuration[0].Bin != "60-120" || rep.ByDuration[0].Truth != 2 {
 		t.Errorf("duration strata %+v", rep.ByDuration)
+	}
+	if strict := rep.Thresholds[1]; len(strict.ByInterval) != len(rep.ByInterval) || strict.ByInterval[0].Truth == 0 {
+		t.Errorf("strata missing at the strict threshold: %+v", strict.ByInterval)
 	}
 }
 

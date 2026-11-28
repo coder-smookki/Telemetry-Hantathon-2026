@@ -76,6 +76,79 @@ func TestValidate(t *testing.T) {
 	}
 }
 
+// TestValidateTraceSettings проверяет настройки привязки с учётом прогресса
+// и режим подтверждения: нули и оба режима допустимы, отрицательные
+// значения и неизвестный режим - нет.
+func TestValidateTraceSettings(t *testing.T) {
+	pat := domain.RoutePattern{Stops: []domain.StopOccurrence{{Seq: 1, IsCheckpoint: true}}}
+	ok := []func(*domain.Policy){
+		func(p *domain.Policy) {
+			p.VehicleMaxKmh, p.TraceBacktrackM, p.TraceSkipToleranceM, p.TraceConfirmMode = 0, 0, 0, ""
+		},
+		func(p *domain.Policy) { p.TraceConfirmMode = domain.ConfirmEstimatedDuration },
+	}
+	for i, f := range ok {
+		p := domain.DefaultPolicy("t", 100)
+		f(&p)
+		if err := Validate(p, pat); err != nil {
+			t.Fatalf("case %d: %v", i, err)
+		}
+	}
+	bad := []func(*domain.Policy){
+		func(p *domain.Policy) { p.VehicleMaxKmh = -1 },
+		func(p *domain.Policy) { p.TraceBacktrackM = -1 },
+		func(p *domain.Policy) { p.TraceSkipToleranceM = -1 },
+		func(p *domain.Policy) { p.TraceConfirmMode = "TRUE_DURATION" },
+	}
+	for i, f := range bad {
+		p := domain.DefaultPolicy("t", 100)
+		f(&p)
+		if err := Validate(p, pat); !errors.Is(err, ErrInvalidParameter) {
+			t.Fatalf("case %d: %v", i, err)
+		}
+	}
+}
+
+// TestEvaluateCheckpoints проверяет критерий A: все КП в окне - PASS;
+// пропуск - FAIL CHECKPOINT_MISSED; вне окна - FAIL CHECKPOINT_OUT_OF_WINDOW;
+// неизвестный или ожидаемый КП при остальных в окне - UNKNOWN; обычные
+// остановки не влияют; без КП - UNKNOWN NO_CHECKPOINTS_CONFIGURED.
+func TestEvaluateCheckpoints(t *testing.T) {
+	cp := func(s domain.VisitStatus) domain.StopVisit { return domain.StopVisit{IsCheckpoint: true, Status: s} }
+	stop := func(s domain.VisitStatus) domain.StopVisit { return domain.StopVisit{Status: s} }
+	on, miss, early, late := domain.VisitOnTime, domain.VisitMissed, domain.VisitEarly, domain.VisitLate
+	cases := []struct {
+		name   string
+		visits []domain.StopVisit
+		state  domain.Tri
+		reason string
+	}{
+		{"all on time", []domain.StopVisit{cp(on), stop(miss), cp(on)}, domain.TriPass, ""},
+		{"missed", []domain.StopVisit{cp(on), cp(miss)}, domain.TriFail, domain.ReasonCheckpointMissed},
+		{"early", []domain.StopVisit{cp(early), cp(on)}, domain.TriFail, domain.ReasonCheckpointOutOfWindow},
+		{"late", []domain.StopVisit{cp(on), cp(late)}, domain.TriFail, domain.ReasonCheckpointOutOfWindow},
+		{"unknown", []domain.StopVisit{cp(on), cp(domain.VisitUnknown)}, domain.TriUnknown, ""},
+		{"pending", []domain.StopVisit{cp(domain.VisitPending), cp(on)}, domain.TriUnknown, ""},
+		{"fail beats unknown", []domain.StopVisit{cp(domain.VisitUnknown), cp(miss)}, domain.TriFail, domain.ReasonCheckpointMissed},
+		{"no checkpoints", []domain.StopVisit{stop(on), stop(on)}, domain.TriUnknown, domain.ReasonNoCheckpoints},
+	}
+	for _, c := range cases {
+		got := EvaluateCheckpoints(c.visits, true)
+		if got.State != c.state || !got.Enabled {
+			t.Errorf("%s: state %s, want %s", c.name, got.State, c.state)
+		}
+		if c.reason != "" && (len(got.Reasons) != 1 || got.Reasons[0] != c.reason) {
+			t.Errorf("%s: reasons %v, want %s", c.name, got.Reasons, c.reason)
+		}
+		if c.reason == "" && len(got.Reasons) != 0 {
+			t.Errorf("%s: unexpected reasons %v", c.name, got.Reasons)
+		}
+	}
+	if got := EvaluateCheckpoints([]domain.StopVisit{cp(miss)}, false); got.Enabled {
+		t.Fatal("disabled criterion must stay disabled")
+	}
+}
+
 // TestRequiredStops проверяет ceil(N*50/100) для нечётного и чётного N.
 func TestRequiredStops(t *testing.T) {
 	for _, c := range []struct{ n, want int }{{13, 7}, {14, 7}, {1, 1}, {0, 0}, {26, 13}} {

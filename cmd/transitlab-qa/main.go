@@ -1,54 +1,116 @@
-// Команда transitlab-qa сравнивает обнаруженные события OFF_ROUTE с истиной
-// симулятора и печатает точность, полноту, F1, ложные срабатывания на 100
-// рейсов и ошибки границ с разбивкой по интервалу передачи и длительности.
-// Обнаружения читаются из JSON вердикта, результата контроля трассы или
-// отчёта transitlab-eval (-detected); без него при заданном плане (-plan)
-// команда сама выполняет базовый контроль трассы ядра по observed.jsonl и
-// может сохранить его результат (-detected-out). Отчёт сохраняется в JSON (-out).
+// Команда transitlab-qa сравнивает обнаруженные события OFF_ROUTE и
+// результаты проверки остановок с истиной симулятора. Для сходов печатает
+// точность, полноту, F1, ложные срабатывания на 100 рейсов, ошибки границ и
+// доверительные интервалы при порогах IoU 0,3 и 0,5 (стр. 52 и 67
+// спецификации) с разбивкой по интервалу передачи и длительности; для
+// остановок - совпадение статусов с истинным посещением по радиусу и
+// ошибку времени посещения. Обнаружения читаются из JSON вердикта,
+// результата контроля трассы или отчёта transitlab-eval (-detected); без
+// него при заданном плане (-plan) команда сама выполняет базовый контроль
+// трассы и остановок ядра по observed.jsonl или воспроизводит поток в ядре
+// (-engine) и может сохранить результат (-detected-out). Отчёт сохраняется
+// в JSON (-out).
 package main
 
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 
 	"transitlab/internal/domain"
 	"transitlab/internal/qa"
 )
 
+// report - JSON-отчёт команды: оценка сходов и оценка остановок (nil, если
+// истина остановок не задана).
+type report struct {
+	Deviations qa.Report      `json:"deviations"`
+	Stops      *qa.StopReport `json:"stops"`
+}
+
+// inputs - пути входных и выходных файлов команды.
+type inputs struct {
+	truth, truthStops, observed, detected, plan, detectedOut, out string
+}
+
 func main() {
-	truthPath := flag.String("truth", "", "truth_events.json симулятора")
-	observedPath := flag.String("observed", "", "observed.jsonl симулятора")
-	detectedPath := flag.String("detected", "", "JSON с событиями OFF_ROUTE (вердикт, контроль трассы, отчёт transitlab-eval)")
-	planPath := flag.String("plan", "", "JSON плана domain.Plan для базового контроля трассы, если -detected не задан")
-	detectedOut := flag.String("detected-out", "", "путь для сохранения результата контроля трассы или воспроизведения в ядре")
+	var in inputs
+	flag.StringVar(&in.truth, "truth", "", "truth_events.json симулятора")
+	flag.StringVar(&in.truthStops, "truth-stops", "", "truth_stops.json симулятора; пусто - файл рядом с -truth, если есть; none - без оценки остановок")
+	flag.StringVar(&in.observed, "observed", "", "observed.jsonl симулятора")
+	flag.StringVar(&in.detected, "detected", "", "JSON с событиями OFF_ROUTE и остановками (вердикт, контроль трассы, отчёт transitlab-eval)")
+	flag.StringVar(&in.plan, "plan", "", "JSON плана domain.Plan для базового контроля, если -detected не задан")
+	flag.StringVar(&in.detectedOut, "detected-out", "", "путь для сохранения результата базового контроля или воспроизведения в ядре")
+	flag.StringVar(&in.out, "out", "", "путь к JSON-отчёту")
 	useEngine := flag.Bool("engine", false, "воспроизвести поток в ядре (engine) в порядке приёма и сравнить с отсортированным эталоном")
 	threshold := flag.Float64("threshold", 100, "порог схода базового контроля, м")
 	hold := flag.Int("hold", 15, "минимальная длительность схода базового контроля, с")
-	minIoU := flag.Float64("min-iou", qa.DefaultMinIoU, "минимальное IoU для сопоставления")
+	minIoU := flag.Float64("min-iou", qa.DefaultMinIoU, "основной порог IoU сопоставления сходов")
+	reportIoU := flag.String("report-iou", "0.3,0.5", "пороги IoU сводки через запятую")
 	trips := flag.Int("trips", 0, "число рейсов для нормировки ложных срабатываний; 0 - по истине")
 	minDuration := flag.Float64("min-duration", 0, "минимальная длительность истинного схода, с: более короткий пропуск не считается FN")
-	out := flag.String("out", "", "путь к JSON-отчёту")
 	flag.Parse()
-	cfg := qa.Config{MinIoU: *minIoU, Trips: *trips, MinDurationS: *minDuration}
-	if err := run(*truthPath, *observedPath, *detectedPath, *planPath, *detectedOut, *threshold, *hold, *useEngine, cfg, *out); err != nil {
+	taus, err := parseIoU(*reportIoU)
+	if err != nil {
+		log.Fatal(err)
+	}
+	cfg := qa.Config{MinIoU: *minIoU, ReportIoU: taus, Trips: *trips, MinDurationS: *minDuration}
+	if err := run(in, *threshold, *hold, *useEngine, cfg); err != nil {
 		log.Fatal(err)
 	}
 }
 
-// run читает входные файлы, получает обнаружения из файла или базового
-// контроля трассы, выполняет оценку, печатает сводку и сохраняет отчёт.
-func run(truthPath, observedPath, detectedPath, planPath, detectedOut string, threshold float64, hold int, useEngine bool, cfg qa.Config, out string) error {
-	if truthPath == "" || observedPath == "" {
-		return fmt.Errorf("flags -truth and -observed are required")
+// parseIoU разбирает список порогов IoU через запятую; каждый порог в (0, 1].
+func parseIoU(s string) ([]float64, error) {
+	var out []float64
+	for _, part := range strings.Split(s, ",") {
+		if part = strings.TrimSpace(part); part == "" {
+			continue
+		}
+		v, err := strconv.ParseFloat(part, 64)
+		if err != nil || v <= 0 || v > 1 {
+			return nil, fmt.Errorf("flag -report-iou: %q is not a threshold in (0, 1]", part)
+		}
+		out = append(out, v)
 	}
-	if detectedPath == "" && planPath == "" {
-		return fmt.Errorf("either -detected or -plan is required")
+	return out, nil
+}
+
+// truthStopsPath возвращает путь истины остановок: явный путь, файл
+// truth_stops.json рядом с truth, если он существует, или пусто (none или
+// файла нет).
+func truthStopsPath(explicit, truth string) string {
+	switch explicit {
+	case "none":
+		return ""
+	case "":
+		p := filepath.Join(filepath.Dir(truth), "truth_stops.json")
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+		return ""
 	}
-	tf, err := os.Open(truthPath)
+	return explicit
+}
+
+// run читает входные файлы, получает обнаружения из файла, базового
+// контроля или воспроизведения в ядре, выполняет оценку сходов и
+// остановок, печатает сводку и сохраняет отчёт.
+func run(in inputs, threshold float64, hold int, useEngine bool, cfg qa.Config) error {
+	if in.truth == "" || in.observed == "" {
+		return errors.New("flags -truth and -observed are required")
+	}
+	if in.detected == "" && in.plan == "" {
+		return errors.New("either -detected or -plan is required")
+	}
+	tf, err := os.Open(in.truth)
 	if err != nil {
 		return err
 	}
@@ -57,7 +119,7 @@ func run(truthPath, observedPath, detectedPath, planPath, detectedOut string, th
 	if err != nil {
 		return err
 	}
-	of, err := os.Open(observedPath)
+	of, err := os.Open(in.observed)
 	if err != nil {
 		return err
 	}
@@ -66,22 +128,24 @@ func run(truthPath, observedPath, detectedPath, planPath, detectedOut string, th
 	if err != nil {
 		return err
 	}
+	stopCfg := qa.DefaultStopConfig()
 	var raw []byte
-	if detectedPath != "" {
-		if raw, err = os.ReadFile(detectedPath); err != nil {
+	if in.detected != "" {
+		if raw, err = os.ReadFile(in.detected); err != nil {
 			return err
 		}
 	} else {
-		pb, err := os.ReadFile(planPath)
+		pb, err := os.ReadFile(in.plan)
 		if err != nil {
 			return err
 		}
 		var plan domain.Plan
 		if err := json.Unmarshal(pb, &plan); err != nil {
-			return fmt.Errorf("%s: %w", planPath, err)
+			return fmt.Errorf("%s: %w", in.plan, err)
 		}
 		pol := domain.DefaultPolicy("sim-qa", threshold)
 		pol.TraceHoldS = hold
+		stopCfg = qa.StopConfig{EarlyToleranceS: pol.EarlyToleranceS, LateToleranceS: pol.LateToleranceS}
 		var doc any
 		if useEngine {
 			got, err := replay(plan, rows, pol, replayReceived)
@@ -100,8 +164,8 @@ func run(truthPath, observedPath, detectedPath, planPath, detectedOut string, th
 		if raw, err = json.MarshalIndent(doc, "", "  "); err != nil {
 			return err
 		}
-		if detectedOut != "" {
-			if err := os.WriteFile(detectedOut, raw, 0o644); err != nil {
+		if in.detectedOut != "" {
+			if err := os.WriteFile(in.detectedOut, raw, 0o644); err != nil {
 				return err
 			}
 		}
@@ -110,16 +174,43 @@ func run(truthPath, observedPath, detectedPath, planPath, detectedOut string, th
 	if err != nil {
 		return err
 	}
-	rep := qa.Evaluate(truth, dets, qa.ObservedTimes(rows), cfg)
-	printReport(rep)
-	if out != "" {
-		b, err := json.MarshalIndent(rep, "", "  ")
+	rep := report{Deviations: qa.Evaluate(truth, dets, qa.ObservedTimes(rows), cfg)}
+	printReport(rep.Deviations)
+	if p := truthStopsPath(in.truthStops, in.truth); p != "" {
+		sr, err := evaluateStops(p, raw, stopCfg)
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(out, append(b, '\n'), 0o644)
+		rep.Stops = &sr
+		printStops(sr)
 	}
-	return nil
+	if in.out == "" {
+		return nil
+	}
+	b, err := json.MarshalIndent(rep, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(in.out, append(b, '\n'), 0o644)
+}
+
+// evaluateStops читает истину остановок из path и результаты проверки из
+// документа raw и сравнивает их с допусками cfg.
+func evaluateStops(path string, raw []byte, cfg qa.StopConfig) (qa.StopReport, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return qa.StopReport{}, err
+	}
+	defer f.Close()
+	truth, err := qa.ReadTruthStops(f)
+	if err != nil {
+		return qa.StopReport{}, err
+	}
+	visits, err := qa.ParseStopVisits(bytes.NewReader(raw))
+	if err != nil {
+		return qa.StopReport{}, err
+	}
+	return qa.EvaluateStops(truth, visits, cfg), nil
 }
 
 // printReplay печатает сводку воспроизведения в ядре: пачки, приём,
@@ -146,13 +237,30 @@ func num(p *float64, prec int) string {
 	return fmt.Sprintf("%.*f", prec, *p)
 }
 
-// printReport печатает сводку оценки и разбивки.
+// ci форматирует доверительный интервал; nil печатается как n/a.
+func ci(p *[2]float64) string {
+	if p == nil {
+		return "n/a"
+	}
+	return fmt.Sprintf("[%.3f, %.3f]", p[0], p[1])
+}
+
+// printReport печатает сводку оценки сходов при каждом пороге IoU и
+// разбивки основного порога.
 func printReport(r qa.Report) {
 	m := r.Overall
 	fmt.Printf("trips %d, detections %d, truth deviations %d (observable %d, unobservable %d, short unmatched %d)\n", r.Trips, r.Detections, m.Truth, m.Observable, m.Unobservable, m.Short)
-	fmt.Printf("TP %d FP %d FN %d | precision %s recall %s F1 %s | FP/100 trips %s | split %d merged %d | FP reasons %v\n",
-		m.TP, m.FP, m.FN, num(m.Precision, 3), num(m.Recall, 3), num(m.F1, 3), num(r.FPPer100Trips, 2), r.SplitDetections, r.MergedTruths, r.FPByReason)
-	fmt.Printf("MAE start %s s, end %s s, max distance %s m\n", num(m.StartMAES, 1), num(m.EndMAES, 1), num(m.MaxDistMAEM, 1))
+	for _, th := range r.Thresholds {
+		t := th.Overall
+		fmt.Printf("IoU >= %.2f: TP %d FP %d FN %d | precision %s recall %s F1 %s | FP/100 trips %s, trips with FP %d | split %d merged %d | FP reasons %v\n",
+			th.MinIoU, t.TP, t.FP, t.FN, num(t.Precision, 3), num(t.Recall, 3), num(t.F1, 3), num(th.FPPer100Trips, 2), th.TripsWithFP,
+			th.SplitDetections, th.MergedTruths, th.FPByReason)
+		fmt.Printf("  MAE start %s s, end %s s, duration %s s, max distance %s m\n", num(t.StartMAES, 1), num(t.EndMAES, 1), num(t.DurationMAES, 1), num(t.MaxDistMAEM, 1))
+	}
+	if r.CI95 != nil {
+		fmt.Printf("bootstrap by trips at IoU >= %.2f (%d reps, seed %d): precision %s recall %s F1 %s\n", r.MinIoU, r.CI95.Reps, r.CI95.Seed,
+			ci(r.CI95.Precision), ci(r.CI95.Recall), ci(r.CI95.F1))
+	}
 	for _, group := range []struct {
 		name string
 		s    []qa.Stratum
@@ -162,4 +270,19 @@ func printReport(r qa.Report) {
 				group.name, s.Bin, s.Truth, s.Observable, s.Unobservable, s.Short, s.TP, s.FP, s.FN, num(s.Precision, 3), num(s.Recall, 3), num(s.F1, 3))
 		}
 	}
+}
+
+// printStops печатает сводку оценки остановок: все вхождения, КП,
+// начальные остановки и прибытия.
+func printStops(r qa.StopReport) {
+	for _, g := range []struct {
+		name string
+		m    qa.StopMetrics
+	}{{"stops", r.All}, {"checkpoints", r.Checkpoints}, {"origins", r.Origins}, {"arrivals", r.Arrivals}} {
+		m := g.m
+		fmt.Printf("%-11s %4d (with result %d, undecided %d): status accuracy %s (decided %s), visit precision %s recall %s, timing n %d mean %s s MAE %s s p95 %s s max %s s\n",
+			g.name, m.Stops, m.WithRecord, m.Undecided, num(m.StatusAccuracy, 3), num(m.DecidedAccuracy, 3), num(m.VisitPrecision, 3), num(m.VisitRecall, 3),
+			m.TimingN, num(m.TimingMeanS, 1), num(m.TimingMAES, 1), num(m.TimingP95AbsS, 1), num(m.TimingMaxAbsS, 1))
+	}
+	fmt.Printf("stop status mismatches %d, confusion %v\n", len(r.Mismatches), r.Confusion)
 }

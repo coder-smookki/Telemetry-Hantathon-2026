@@ -32,11 +32,13 @@ func main() {
 
 // run разбирает аргументы args (флаги допускаются до и после команды),
 // подключается к базе по -database-url или envURL, выполняет команду и
-// печатает результат в stdout, ошибки - в stderr. Возвращает код выхода.
+// печатает результат в stdout, ошибки - в stderr. Строка подключения из
+// окружения не служит значением флага по умолчанию, поэтому справка и
+// ошибка разбора флагов не печатают пароль. Возвращает код выхода.
 func run(args []string, envURL string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("transitlab-migrate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	dbURL := fs.String("database-url", envURL, "строка подключения PostgreSQL (по умолчанию DATABASE_URL)")
+	dbURL := fs.String("database-url", "", "строка подключения PostgreSQL; пусто - переменная окружения DATABASE_URL")
 	steps := fs.Int("steps", 1, "число откатываемых миграций для down")
 	timeout := fs.Duration("timeout", 2*time.Minute, "предельное время выполнения команды")
 	fs.Usage = func() {
@@ -69,6 +71,9 @@ func run(args []string, envURL string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "transitlab-migrate: unknown command %q\n", command)
 		fs.Usage()
 		return 2
+	}
+	if *dbURL == "" {
+		*dbURL = envURL
 	}
 	if *dbURL == "" {
 		fmt.Fprintln(stderr, "transitlab-migrate: set -database-url or DATABASE_URL")
