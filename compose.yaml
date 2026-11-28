@@ -1,21 +1,53 @@
 name: transitlab
 
+# Локальный демонстрационный стенд и проверки CI. База и ключи API стенда
+# (docker/demo-keys.json) - только локальные значения: у базы нет порта на
+# хосте, API слушает 127.0.0.1. Профиль test запускает NATS с
+# аутентификацией (deploy/nats/nats.conf); пароли берутся из окружения или
+# из .env (не в git и не в образах Docker): TRANSITLAB_NATS_ADMIN_PASSWORD,
+# TRANSITLAB_NATS_API_PASSWORD и TRANSITLAB_NATS_INGEST_PASSWORD.
+
 x-database-url: &database-url postgres://transitlab:transitlab@db:5432/transitlab?sslmode=disable
 
 x-app-build: &app-build
   context: .
   target: runtime
 
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+
+x-app: &app
+  <<: *hardening
+  image: transitlab:local
+  build: *app-build
+  read_only: true
+  tmpfs:
+    - /tmp
+  mem_limit: 512m
+  cpus: 1
+  pids_limit: 128
+
 services:
   db:
+    <<: *hardening
     image: postgis/postgis:18-3.6@sha256:4a43e3c3e5d55b9208240fc71db543b79c638766280c625a425bd0a2390989c4
     platform: linux/amd64
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    read_only: true
     environment:
       POSTGRES_DB: transitlab
       POSTGRES_USER: transitlab
       POSTGRES_PASSWORD: transitlab
     volumes:
       - db-data:/var/lib/postgresql
+    tmpfs:
+      - /var/run/postgresql
+      - /tmp
+    mem_limit: 1g
+    cpus: 2
+    pids_limit: 512
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U transitlab -d transitlab"]
       interval: 2s
@@ -24,8 +56,7 @@ services:
       start_period: 30s
 
   migrate:
-    image: transitlab:local
-    build: *app-build
+    <<: *app
     command: ["transitlab-migrate", "up"]
     environment:
       DATABASE_URL: *database-url
@@ -34,15 +65,13 @@ services:
         condition: service_healthy
 
   plan:
-    image: transitlab:local
-    build: *app-build
+    <<: *app
     command: ["transitlab-e2e", "builtin-plan", "-vehicles", "4", "-round-trips", "2", "-out", "/work/plan.json"]
     volumes:
       - work:/work
 
   api:
-    image: transitlab:local
-    build: *app-build
+    <<: *app
     command:
       - transitlab-api
       - -listen
@@ -60,6 +89,9 @@ services:
       - ./docker/demo-keys.json:/etc/transitlab/keys.json:ro
     ports:
       - "127.0.0.1:8080:8080"
+    mem_limit: 1g
+    cpus: 2
+    pids_limit: 256
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
       interval: 2s
@@ -72,8 +104,7 @@ services:
         condition: service_completed_successfully
 
   feed:
-    image: transitlab:local
-    build: *app-build
+    <<: *app
     command:
       - transitlab-e2e
       - sim
@@ -81,6 +112,8 @@ services:
       - http://api:8080
       - -key
       - local-dispatcher-demo-key
+      - -ingest-key
+      - local-ingest-demo-key
       - -plan
       - /work/plan.json
       - -scenario
@@ -94,9 +127,25 @@ services:
         condition: service_healthy
 
   nats:
+    <<: *hardening
     profiles: ["test"]
     image: nats:2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e
-    command: ["-n", "transitlab-test", "-p", "4222", "-m", "8222", "-js"]
+    entrypoint: ["/bin/sh", "/etc/nats/run.sh"]
+    command: ["-n", "transitlab-test"]
+    read_only: true
+    environment:
+      TRANSITLAB_NATS_ADMIN_PASSWORD: ${TRANSITLAB_NATS_ADMIN_PASSWORD:-}
+      TRANSITLAB_NATS_API_PASSWORD: ${TRANSITLAB_NATS_API_PASSWORD:-}
+      TRANSITLAB_NATS_INGEST_PASSWORD: ${TRANSITLAB_NATS_INGEST_PASSWORD:-}
+    volumes:
+      - ./deploy/nats/nats.conf:/etc/nats/nats.conf:ro
+      - ./deploy/nats/run.sh:/etc/nats/run.sh:ro
+    tmpfs:
+      - /data
+      - /tmp
+    mem_limit: 512m
+    cpus: 1
+    pids_limit: 128
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
       interval: 2s
@@ -104,6 +153,7 @@ services:
       retries: 30
 
   integration:
+    <<: *hardening
     profiles: ["test"]
     build:
       context: .
@@ -125,6 +175,13 @@ services:
     environment:
       DATABASE_URL: *database-url
       NATS_URL: nats://nats:4222
+      NATS_USER: transitlab-admin
+      NATS_PASSWORD: ${TRANSITLAB_NATS_ADMIN_PASSWORD:-}
+      TRANSITLAB_NATS_API_PASSWORD: ${TRANSITLAB_NATS_API_PASSWORD:-}
+      TRANSITLAB_NATS_INGEST_PASSWORD: ${TRANSITLAB_NATS_INGEST_PASSWORD:-}
+    mem_limit: 6g
+    cpus: 4
+    pids_limit: 4096
     depends_on:
       db:
         condition: service_healthy

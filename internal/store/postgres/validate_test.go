@@ -103,8 +103,14 @@ func TestValidateVerdict(t *testing.T) {
 func TestObservationArgsNullsAndFlags(t *testing.T) {
 	o := validObservation()
 	args := observationArgs(o)
-	if len(args) != 19 {
-		t.Fatalf("got %d args, want 19", len(args))
+	if len(args) != 21 {
+		t.Fatalf("got %d args, want 21", len(args))
+	}
+	if kind, ok := args[19].(string); !ok || kind != "" {
+		t.Errorf("empty source kind must map to an empty string, got %#v", args[19])
+	}
+	if odo, ok := args[20].(*float64); !ok || odo != nil {
+		t.Errorf("nil odometer must map to nil, got %#v", args[20])
 	}
 	if et, ok := args[7].(*time.Time); !ok || et != nil {
 		t.Errorf("zero event_time must map to a nil *time.Time, got %#v", args[7])

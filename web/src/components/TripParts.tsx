@@ -1,11 +1,14 @@
 /**
- * Части карточки рейса: панель решения с критериями A, B, C, таблица
- * остановок (план, факт, отклонение, статус), таблица событий
- * (нарушения, разрывы, качество GPS, стоянки), полнота данных и история
- * ревизий с причинами пересмотра.
+ * Части карточки рейса: панель решения с критериями A, B, C и ручным
+ * решением диспетчера, таблица остановок (план, факт, отклонение, статус,
+ * подтверждение Bluetooth-маяком, пробег по одометру), таблица событий
+ * (нарушения, разрывы, качество ГЛОНАСС/GPS, стоянки), полнота данных и
+ * история ревизий с причинами пересмотра и ручными решениями (кто, когда,
+ * почему).
  */
 import { useState } from 'react';
 import type { ControlEvent, StopVisit, TripCard, Verdict } from '../api/types';
+import { beaconConfirmed } from '../domain/evidence';
 import { formatDateTime, formatDelta, formatDistance, formatDuration, formatTime, plural } from '../domain/format';
 import {
   CRITERIA,
@@ -13,6 +16,7 @@ import {
   eventDuration,
   eventKind,
   explainVerdict,
+  manualView,
   parseChangeReason,
   reasonText,
   resultView,
@@ -20,6 +24,7 @@ import {
   statusView,
   stopStatusView,
   triView,
+  verdictResultView,
   type CriterionKey,
 } from '../domain/verdict';
 import { Icon } from './Icon';
@@ -28,7 +33,7 @@ import { Chip, Empty, Tag } from './ui';
 /** Панель решения: итог, статус, объяснение, критерии и причины. */
 export function VerdictPanel({ card }: { card: TripCard }) {
   const v = card.verdict;
-  const result = resultView(v.result, v.lifecycle);
+  const result = verdictResultView(v);
   const criteria: [CriterionKey, Verdict['criterion_a']][] = [
     ['A', v.criterion_a],
     ['B', v.criterion_b],
@@ -45,6 +50,18 @@ export function VerdictPanel({ card }: { card: TripCard }) {
           </p>
         </div>
       </div>
+      {v.manual ? (
+        <div className="manual" aria-label="Ручное решение диспетчера">
+          <p className="manual__head">
+            <Tag tone={manualView(v.manual).tone}>{manualView(v.manual).label}</Tag>
+            <span>
+              {v.manual.decided_by || 'диспетчер'}, {formatDateTime(v.manual.decided_at)}
+            </span>
+          </p>
+          <p className="manual__reason">Причина: «{v.manual.reason}»</p>
+          <p className="manual__auto">Автоматическое решение: {v.auto_result ? resultView(v.auto_result, v.lifecycle).label : 'не передано сервером'}</p>
+        </div>
+      ) : null}
       <ul className="verdict__explain">
         {explainVerdict(v).map((line) => (
           <li key={line}>{line}</li>
@@ -108,16 +125,38 @@ export function VerdictPanel({ card }: { card: TripCard }) {
   );
 }
 
-/** Таблица остановок рейса: план, факт, отклонение, статус и расстояние. */
-export function StopsTable({ stops }: { stops: StopVisit[] }) {
+/** Пробег по одометру от предыдущей остановки рядом с длиной трассы по плану, например "9,0 км (план 6,0 км, +50 %)". */
+export function odometerText(s: Pick<StopVisit, 'leg_odometer_m' | 'leg_route_m'>): string {
+  if (typeof s.leg_odometer_m !== 'number') {
+    return 'нет данных';
+  }
+  const odo = formatDistance(s.leg_odometer_m);
+  if (typeof s.leg_route_m !== 'number' || s.leg_route_m <= 0) {
+    return odo;
+  }
+  const diff = Math.round(((s.leg_odometer_m - s.leg_route_m) / s.leg_route_m) * 100);
+  const sign = diff > 0 ? '+' : diff < 0 ? '-' : '';
+  return `${odo} (план ${formatDistance(s.leg_route_m)}, ${sign}${String(Math.abs(diff))} %)`;
+}
+
+/**
+ * Таблица остановок рейса: план, факт, отклонение, статус и расстояние;
+ * посещение, подтверждённое Bluetooth-маяком, отмечено значком; колонка
+ * одометра появляется, когда сервер передаёт пробег между остановками.
+ * detourSeqs - остановки, перед которыми сервер нашёл объезд по одометру.
+ */
+export function StopsTable({ stops, detourSeqs = [] }: { stops: StopVisit[]; detourSeqs?: number[] }) {
   if (stops.length === 0) {
     return <Empty title="Остановок нет" text="В варианте маршрута не заданы остановки." />;
   }
   const visited = stops.filter((s) => s.actual_time).length;
+  const beacons = stops.filter(beaconConfirmed).length;
+  const odometer = stops.some((s) => typeof s.leg_odometer_m === 'number');
   return (
     <>
       <p className="muted">
-        Посещено {visited} из {stops.length}. КП - контрольный пункт.
+        Посещено {visited} из {stops.length}
+        {beacons > 0 ? `, из них Bluetooth-маяком подтверждено ${String(beacons)}` : ''}. КП - контрольный пункт.
       </p>
       <div className="table-wrap">
         <table className="table table--stops">
@@ -131,11 +170,12 @@ export function StopsTable({ stops }: { stops: StopVisit[] }) {
               <th scope="col">Отклонение</th>
               <th scope="col">Статус</th>
               <th scope="col">Ближе всего</th>
+              {odometer ? <th scope="col">Одометр от предыдущей</th> : null}
             </tr>
           </thead>
           <tbody>
             {stops.map((s) => (
-              <tr key={`${s.seq}-${s.stop_id}`}>
+              <tr key={`${String(s.seq)}-${s.stop_id}`} className={detourSeqs.includes(s.seq) ? 'row--warn' : undefined}>
                 <td className="num">{String(s.seq).padStart(2, '0')}</td>
                 <th scope="row">
                   {s.name || s.stop_id}
@@ -146,12 +186,26 @@ export function StopsTable({ stops }: { stops: StopVisit[] }) {
                   ) : null}
                 </th>
                 <td>{formatTime(s.planned_time)}</td>
-                <td>{formatTime(s.actual_time)}</td>
+                <td>
+                  {formatTime(s.actual_time)}
+                  {beaconConfirmed(s) ? (
+                    <span className="beacon" title={s.beacon_id ? `Маяк ${s.beacon_id}` : 'Bluetooth-маяк остановки'}>
+                      <Icon name="bluetooth" size={14} />
+                      маяк{s.beacon_time ? ` ${formatTime(s.beacon_time)}` : ''}
+                    </span>
+                  ) : null}
+                </td>
                 <td>{formatDelta(s.delta_s)}</td>
                 <td>
                   <Chip view={stopStatusView(s.status)} size="sm" />
                 </td>
                 <td>{formatDistance(s.min_distance_m)}</td>
+                {odometer ? (
+                  <td>
+                    {odometerText(s)}
+                    {detourSeqs.includes(s.seq) ? <span className="cell-sub cell-sub--fail">объезд по одометру</span> : null}
+                  </td>
+                ) : null}
               </tr>
             ))}
           </tbody>
@@ -259,23 +313,31 @@ export function RevisionHistory({ items, current }: { items: Verdict[]; current:
     const older = ordered[i + 1];
     return older !== undefined && older.result !== r.result;
   }).length;
+  const manual = ordered.filter((r) => r.manual).length;
   return (
     <>
       <p className="muted">
-        Всего ревизий: {ordered.length}, итог менялся {resultChanges} {plural(resultChanges, 'раз', 'раза', 'раз')}.
+        Всего ревизий: {ordered.length}, итог менялся {resultChanges} {plural(resultChanges, 'раз', 'раза', 'раз')}
+        {manual > 0 ? `, ручных решений: ${String(manual)}` : ''}.
       </p>
       <ol className="revisions" aria-label="Ревизии решения, сначала новые">
         {shown.map((r) => {
           const reason = parseChangeReason(r.change_reason);
           return (
-            <li key={r.revision} className={`revisions__item ${r.revision === current ? 'revisions__item--current' : ''}`}>
+            <li key={r.revision} className={`revisions__item ${r.revision === current ? 'revisions__item--current' : ''} ${r.manual ? 'revisions__item--manual' : ''}`}>
               <div className="revisions__head">
                 <span className="revisions__num">Ревизия {r.revision}</span>
                 {r.revision === current ? <Tag>текущая</Tag> : null}
-                <Chip view={resultView(r.result, r.lifecycle)} size="sm" />
+                <Chip view={verdictResultView(r)} size="sm" />
                 <Chip view={statusView(r.status)} size="sm" />
               </div>
               <p className="revisions__time">{formatDateTime(r.evaluated_at)}</p>
+              {r.manual ? (
+                <p className="revisions__manual">
+                  <strong>Ручное решение:</strong> {r.manual.decided_by || 'диспетчер'}, {formatDateTime(r.manual.decided_at)}. Причина: «{r.manual.reason}»
+                  {r.auto_result ? `. Автоматически: ${resultView(r.auto_result, r.lifecycle).label}` : ''}
+                </p>
+              ) : null}
               {reason.triggers.length > 0 ? <p className="revisions__trigger">Повод: {reason.triggers.join(', ')}</p> : null}
               {reason.changes.length > 0 ? (
                 <ul className="revisions__changes">

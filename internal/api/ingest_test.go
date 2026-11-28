@@ -31,7 +31,7 @@ func TestIngestFormats(t *testing.T) {
 		wantPayload []string
 	}{
 		{
-			name: "json array", key: keyIngest, query: "?source_id=gw-1", contentType: "application/json; charset=utf-8",
+			name: "json array", key: keyEngineer, query: "?source_id=gw-1", contentType: "application/json; charset=utf-8",
 			body:       `[ {"vehicle_id": "D1", "timestamp": "2025-01-01T10:00:00Z", "latitude": 61.2, "longitude": 60.1}, {"vehicle_id":"D2"} ]`,
 			wantSource: "gw-1", wantFormat: FormatPointJSON,
 			wantPayload: []string{`{"vehicle_id":"D1","timestamp":"2025-01-01T10:00:00Z","latitude":61.2,"longitude":60.1}`, `{"vehicle_id":"D2"}`},
@@ -43,7 +43,7 @@ func TestIngestFormats(t *testing.T) {
 			wantPayload: []string{`{"vehicle_id":"D1"}`, `{"vehicle_id":"D2","source_seq":7}`},
 		},
 		{
-			name: "ctrl csv by dispatcher", key: keyDispatcher, query: "?source_id=ctrl-rzv", contentType: "text/csv",
+			name: "ctrl csv by engineer", key: keyEngineer, query: "?source_id=ctrl-rzv", contentType: "text/csv",
 			body: csvBody, wantSource: "ctrl-rzv", wantFormat: FormatCtrlCSVRow,
 			wantPayload: []string{
 				"DeviceCode,Longitude,Latitude,Speed,Course,DeviceTime\nD1,60.1,61.2,30,90,2025-01-01 10:00:00\n",
@@ -101,24 +101,24 @@ func TestIngestRejects(t *testing.T) {
 		wantStatus  int
 		wantCode    string
 	}{
-		{"syntax", keyIngest, "?source_id=s", MediaJSON, `[{"vehicle_id":}]`, 400, CodeInvalidJSON},
-		{"not array", keyIngest, "?source_id=s", MediaJSON, `{"vehicle_id":"D1"}`, 400, CodeInvalidJSON},
-		{"element not object", keyIngest, "?source_id=s", MediaJSON, `[{"vehicle_id":"D1"}, 5]`, 400, CodeInvalidJSON},
-		{"unterminated", keyIngest, "?source_id=s", MediaJSON, `[{"vehicle_id":"D1"}`, 400, CodeInvalidJSON},
-		{"trailing data", keyIngest, "?source_id=s", MediaJSON, `[{"vehicle_id":"D1"}] [1]`, 400, CodeInvalidJSON},
-		{"empty array", keyIngest, "?source_id=s", MediaJSON, `[]`, 400, CodeEmptyBatch},
-		{"empty body", keyIngest, "?source_id=s", MediaJSON, ``, 400, CodeInvalidJSON},
-		{"ndjson bad line", keyIngest, "?source_id=s", MediaNDJSON, "{\"a\":1}\n{oops\n", 400, CodeInvalidJSON},
-		{"ndjson array line", keyIngest, "?source_id=s", MediaNDJSON, "[1,2]\n", 400, CodeInvalidJSON},
-		{"csv missing column", keyIngest, "?source_id=s", MediaCSV, "DeviceCode,Longitude,Latitude\nD1,1,2\n", 400, CodeMissingColumn},
-		{"csv field count", keyIngest, "?source_id=s", MediaCSV, header + "D1,1,2\n", 400, CodeInvalidCSV},
-		{"csv bare quote", keyIngest, "?source_id=s", MediaCSV, header + "D1,1,2,3,4,\"x\"y\n", 400, CodeInvalidCSV},
-		{"csv empty", keyIngest, "?source_id=s", MediaCSV, "", 400, CodeEmptyBatch},
-		{"csv header only", keyIngest, "?source_id=s", MediaCSV, header, 400, CodeEmptyBatch},
-		{"no content type", keyIngest, "?source_id=s", "", `[]`, 415, CodeUnsupportedMedia},
-		{"xml", keyIngest, "?source_id=s", "application/xml", `<a/>`, 415, CodeUnsupportedMedia},
-		{"missing source", keyIngest, "", MediaJSON, `[{"vehicle_id":"D1"}]`, 400, CodeMissingSource},
-		{"invalid source", keyIngest, "?source_id=a%20b", MediaJSON, `[{"vehicle_id":"D1"}]`, 400, CodeInvalidParameter},
+		{"syntax", keyEngineer, "?source_id=s", MediaJSON, `[{"vehicle_id":}]`, 400, CodeInvalidJSON},
+		{"not array", keyEngineer, "?source_id=s", MediaJSON, `{"vehicle_id":"D1"}`, 400, CodeInvalidJSON},
+		{"element not object", keyEngineer, "?source_id=s", MediaJSON, `[{"vehicle_id":"D1"}, 5]`, 400, CodeInvalidJSON},
+		{"unterminated", keyEngineer, "?source_id=s", MediaJSON, `[{"vehicle_id":"D1"}`, 400, CodeInvalidJSON},
+		{"trailing data", keyEngineer, "?source_id=s", MediaJSON, `[{"vehicle_id":"D1"}] [1]`, 400, CodeInvalidJSON},
+		{"empty array", keyEngineer, "?source_id=s", MediaJSON, `[]`, 400, CodeEmptyBatch},
+		{"empty body", keyEngineer, "?source_id=s", MediaJSON, ``, 400, CodeInvalidJSON},
+		{"ndjson bad line", keyEngineer, "?source_id=s", MediaNDJSON, "{\"a\":1}\n{oops\n", 400, CodeInvalidJSON},
+		{"ndjson array line", keyEngineer, "?source_id=s", MediaNDJSON, "[1,2]\n", 400, CodeInvalidJSON},
+		{"csv missing column", keyEngineer, "?source_id=s", MediaCSV, "DeviceCode,Longitude,Latitude\nD1,1,2\n", 400, CodeMissingColumn},
+		{"csv field count", keyEngineer, "?source_id=s", MediaCSV, header + "D1,1,2\n", 400, CodeInvalidCSV},
+		{"csv bare quote", keyEngineer, "?source_id=s", MediaCSV, header + "D1,1,2,3,4,\"x\"y\n", 400, CodeInvalidCSV},
+		{"csv empty", keyEngineer, "?source_id=s", MediaCSV, "", 400, CodeEmptyBatch},
+		{"csv header only", keyEngineer, "?source_id=s", MediaCSV, header, 400, CodeEmptyBatch},
+		{"no content type", keyEngineer, "?source_id=s", "", `[]`, 415, CodeUnsupportedMedia},
+		{"xml", keyEngineer, "?source_id=s", "application/xml", `<a/>`, 415, CodeUnsupportedMedia},
+		{"missing source", keyEngineer, "", MediaJSON, `[{"vehicle_id":"D1"}]`, 400, CodeMissingSource},
+		{"invalid source", keyEngineer, "?source_id=a%20b", MediaJSON, `[{"vehicle_id":"D1"}]`, 400, CodeInvalidParameter},
 		{"foreign source", keyIngestSrc, "?source_id=other", MediaJSON, `[{"vehicle_id":"D1"}]`, 403, CodeSourceForbidden},
 	}
 	for _, c := range cases {
@@ -161,7 +161,7 @@ func TestIngestLimits(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			eng := newFakeEngine()
 			h := newTestAPI(t, eng, c.mutate)
-			rec := do(t, h, http.MethodPost, "/api/v1/telemetry?source_id=s", keyIngest, c.contentType, c.body)
+			rec := do(t, h, http.MethodPost, "/api/v1/telemetry?source_id=s", keyEngineer, c.contentType, c.body)
 			if rec.Code != http.StatusRequestEntityTooLarge {
 				t.Fatalf("status = %d: %s", rec.Code, rec.Body)
 			}
@@ -181,7 +181,7 @@ func TestIngestEngineFailure(t *testing.T) {
 	eng := newFakeEngine()
 	eng.ingestErr = errors.New("ledger unavailable")
 	h := newTestAPI(t, eng, nil)
-	rec := do(t, h, http.MethodPost, "/api/v1/telemetry?source_id=s", keyIngest, MediaJSON, `[{"vehicle_id":"D1"}]`)
+	rec := do(t, h, http.MethodPost, "/api/v1/telemetry?source_id=s", keyEngineer, MediaJSON, `[{"vehicle_id":"D1"}]`)
 	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
 		t.Fatalf("status = %d headers = %v", rec.Code, rec.Header())
 	}
@@ -210,7 +210,7 @@ func TestIngestRecordTooLarge(t *testing.T) {
 		{"csv row", MediaCSV, csvHead + "\"D1\",\"60.1\",\"61.2\",\"30\",\"90\",\"" + pad + "\"\n", "row 1"},
 	}
 	for _, c := range cases {
-		rec := do(t, h, http.MethodPost, "/api/v1/telemetry?source_id=gw-1", keyIngest, c.media, c.body)
+		rec := do(t, h, http.MethodPost, "/api/v1/telemetry?source_id=gw-1", keyEngineer, c.media, c.body)
 		if rec.Code != http.StatusRequestEntityTooLarge {
 			t.Fatalf("%s: status %d: %s", c.name, rec.Code, rec.Body)
 		}
@@ -221,7 +221,7 @@ func TestIngestRecordTooLarge(t *testing.T) {
 	if len(eng.ingested) != 0 {
 		t.Fatalf("oversize batches reached the engine: %d", len(eng.ingested))
 	}
-	if rec := do(t, h, http.MethodPost, "/api/v1/telemetry?source_id=gw-1", keyIngest, MediaJSON, "["+small+"]"); rec.Code != http.StatusAccepted {
+	if rec := do(t, h, http.MethodPost, "/api/v1/telemetry?source_id=gw-1", keyEngineer, MediaJSON, "["+small+"]"); rec.Code != http.StatusAccepted {
 		t.Fatalf("record under the limit: status %d: %s", rec.Code, rec.Body)
 	}
 }

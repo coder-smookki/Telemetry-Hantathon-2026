@@ -124,17 +124,18 @@ func TestSpeedSuspectAboveVehicleMax(t *testing.T) {
 }
 
 // TestQualityVersionNamesRuleSet проверяет, что наблюдения, разобранные по
-// правилам с COORD_INVALID для (0, 0) и SPEED_SUSPECT, несут версию правил
-// q2, а не q1 прежних правил: по сохранённой истории видно, какими
-// правилами получены признаки.
+// правилам с COORD_INVALID для (0, 0), SPEED_SUSPECT и признаками точности
+// и пробега альтернативных источников, несут версию правил q3, а не q2
+// прежних правил: по сохранённой истории видно, какими правилами получены
+// признаки.
 func TestQualityVersionNamesRuleSet(t *testing.T) {
 	pol := domain.DefaultPolicy("p", 100)
 	null := Normalize(RawPoint{DeviceID: "B", Lat: "0", Lon: "0", SpeedKmh: "120", TimeRaw: "2026-01-01T10:00:00Z", TimeIsUTC: true}, "t", "s", nil, time.Time{}, pol)
 	if !null.HasFlag(domain.FlagCoordInvalid) || !null.HasFlag(domain.FlagSpeedSuspect) {
-		t.Fatalf("q2 rules not applied: %+v", null)
+		t.Fatalf("q2 rules not applied in q3: %+v", null)
 	}
-	if null.QualityVersion != "q2" || QualityVersion != "q2" {
-		t.Fatalf("quality version %q, want q2", null.QualityVersion)
+	if null.QualityVersion != "q3" || QualityVersion != "q3" {
+		t.Fatalf("quality version %q, want q3", null.QualityVersion)
 	}
 }
 

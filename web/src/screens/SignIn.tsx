@@ -1,11 +1,13 @@
 /**
  * Вход по ключу доступа. Ключ проверяется запросом первой страницы
  * рейсов: 401 - ключ неизвестен, 403 - роль без права чтения (например,
- * ingest), нет ответа - нет сети. Значение ключа никуда, кроме заголовка
- * запроса, не передаётся и в сообщениях не показывается.
+ * ingest), нет ответа - нет сети. Затем определяется роль ключа
+ * (диспетчер, руководитель, инженер данных). Значение ключа никуда, кроме
+ * заголовка запроса, не передаётся и в сообщениях не показывается.
  */
 import { useId, useState, type SyntheticEvent } from 'react';
 import { ApiClient, ApiError, verifyKey } from '../api/client';
+import { detectRole, type UiRole } from '../auth/role';
 import { Icon } from '../components/Icon';
 import { Logo } from '../components/Logo';
 
@@ -16,7 +18,7 @@ function signInError(err: unknown): string {
       case 'unauthenticated':
         return 'Ключ не принят: сервер его не знает. Проверьте, что ключ скопирован полностью.';
       case 'forbidden':
-        return 'Ключ принят, но его роль не даёт права просматривать рейсы. Нужна роль viewer или dispatcher.';
+        return 'Ключ принят, но его роль не даёт права просматривать рейсы. Нужен ключ диспетчера, руководителя или инженера данных.';
       case 'offline':
         return 'Сервер недоступен: нет сети или сервис не запущен.';
       default:
@@ -27,7 +29,7 @@ function signInError(err: unknown): string {
 }
 
 /** Экран входа; onSignIn вызывается с проверенным ключом и признаком запоминания. */
-export function SignIn({ onSignIn }: { onSignIn: (key: string, remember: boolean) => void }) {
+export function SignIn({ onSignIn }: { onSignIn: (key: string, remember: boolean, role: UiRole) => void }) {
   const [key, setKey] = useState('');
   const [remember, setRemember] = useState(false);
   const [reveal, setReveal] = useState(false);
@@ -46,16 +48,19 @@ export function SignIn({ onSignIn }: { onSignIn: (key: string, remember: boolean
     }
     setBusy(true);
     setError(null);
-    verifyKey(new ApiClient(value)).then(
-      () => {
-        setBusy(false);
-        onSignIn(value, remember);
-      },
-      (err: unknown) => {
-        setBusy(false);
-        setError(signInError(err));
-      },
-    );
+    const client = new ApiClient(value);
+    verifyKey(client)
+      .then(() => detectRole(client))
+      .then(
+        (role) => {
+          setBusy(false);
+          onSignIn(value, remember, role);
+        },
+        (err: unknown) => {
+          setBusy(false);
+          setError(signInError(err));
+        },
+      );
   };
 
   return (
@@ -64,7 +69,7 @@ export function SignIn({ onSignIn }: { onSignIn: (key: string, remember: boolean
         <Logo />
         <h1 className="signin__title">Вход в Transit Lab</h1>
         <p className="signin__hint" id={hintId}>
-          Ключ доступа выдаёт администратор. Ключ определяет роль и организацию: диспетчер и контролёр видят рейсы, решения и live-карту своего парка.
+          Ключ доступа выдаёт администратор. Ключ определяет роль и организацию: диспетчер видит рейсы, live-карту и принимает ручные решения, руководитель смотрит сводку, инженер данных пересчитывает решения.
         </p>
         <label className="field__label" htmlFor={keyId}>
           Ключ доступа
@@ -102,7 +107,7 @@ export function SignIn({ onSignIn }: { onSignIn: (key: string, remember: boolean
               setRemember(e.target.checked);
             }}
           />
-          <span>Запомнить на этом устройстве (для табло и постоянного рабочего места)</span>
+          <span>Запомнить на этом устройстве (для большого экрана диспетчерской и постоянного рабочего места)</span>
         </label>
         {error ? (
           <p className="signin__error" id={errorId} role="alert">

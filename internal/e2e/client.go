@@ -30,11 +30,20 @@ var ErrNotFound = errors.New("e2e: not found")
 // INGEST_UNAVAILABLE.
 const maxRetries = 5
 
-// StatusError - ответ API с неуспешным HTTP-статусом: код статуса и тело
-// ответа (JSON {code, message}).
+// Повторы после ответа 429 (предел частоты запросов ключа): наибольшее
+// число повторов одного запроса и наибольшая пауза между ними; пауза
+// берётся из Retry-After ответа (без заголовка - 1 с).
+const (
+	maxRateRetries = 120
+	maxRateWait    = 10 * time.Second
+)
+
+// StatusError - ответ API с неуспешным HTTP-статусом: код статуса, тело
+// ответа (JSON {code, message}) и пауза Retry-After (0 - заголовка нет).
 type StatusError struct {
-	Status int
-	Body   string
+	Status     int
+	Body       string
+	RetryAfter time.Duration
 }
 
 // Error возвращает статус и тело ответа.
@@ -43,11 +52,15 @@ func (e *StatusError) Error() string {
 }
 
 // Client - клиент HTTP API Transit Lab: базовый адрес сервиса, ключ доступа
-// (заголовок X-API-Key) и HTTP-клиент.
+// (заголовок X-API-Key), ключ приёма телематики IngestKey (роль ingest или
+// engineer; пусто - Key) и HTTP-клиент. Роль диспетчера не передаёт
+// телематику, поэтому сценарий с приёмом и завершением рейсов задаёт оба
+// ключа.
 type Client struct {
-	BaseURL string
-	Key     string
-	HTTP    *http.Client
+	BaseURL   string
+	Key       string
+	IngestKey string
+	HTTP      *http.Client
 }
 
 // NewClient возвращает клиент сервиса baseURL с ключом key и HTTP-клиентом
@@ -63,8 +76,12 @@ func NewClient(baseURL, key string) *Client {
 func (c *Client) Ingest(ctx context.Context, sourceID, contentType string, body []byte) (ports.IngestResult, error) {
 	var res ports.IngestResult
 	path := "/api/v1/telemetry?source_id=" + url.QueryEscape(sourceID)
+	key := c.IngestKey
+	if key == "" {
+		key = c.Key
+	}
 	for attempt := 0; ; attempt++ {
-		err := c.do(ctx, http.MethodPost, path, contentType, body, &res)
+		err := c.doKey(ctx, key, http.MethodPost, path, contentType, body, &res)
 		var se *StatusError
 		if errors.As(err, &se) && se.Status == http.StatusServiceUnavailable && attempt < maxRetries {
 			select {
@@ -132,15 +149,103 @@ func (c *Client) Revisions(ctx context.Context, tripID string) ([]domain.Verdict
 	return list.Items, nil
 }
 
-// do выполняет запрос method к path с телом body и декодирует JSON-ответ в
-// out. Ошибка ErrNotFound - ответ 404; *StatusError - другой неуспешный
-// статус.
+// Decide принимает ручное решение по рейсу tripID (ключ диспетчера) и
+// возвращает карточку новой ревизии.
+func (c *Client) Decide(ctx context.Context, tripID string, result domain.Tri, reason string) (api.TripView, error) {
+	body, err := json.Marshal(api.DecisionRequest{Result: result, Reason: reason})
+	if err != nil {
+		return api.TripView{}, err
+	}
+	var v api.TripView
+	err = c.do(ctx, http.MethodPost, "/api/v1/trips/"+url.PathEscape(tripID)+"/decision", api.MediaJSON, body, &v)
+	return v, err
+}
+
+// RevokeDecision снимает ручное решение рейса tripID и возвращает карточку
+// новой ревизии.
+func (c *Client) RevokeDecision(ctx context.Context, tripID string) (api.TripView, error) {
+	var v api.TripView
+	err := c.do(ctx, http.MethodDelete, "/api/v1/trips/"+url.PathEscape(tripID)+"/decision", "", nil, &v)
+	return v, err
+}
+
+// RecomputeTrip пересчитывает рейс tripID по сохранённой истории (ключ
+// инженера IngestKey или Key).
+func (c *Client) RecomputeTrip(ctx context.Context, tripID string) (api.TripRecomputeResult, error) {
+	var res api.TripRecomputeResult
+	err := c.doKey(ctx, c.engineerKey(), http.MethodPost, "/api/v1/trips/"+url.PathEscape(tripID)+"/recompute", "", nil, &res)
+	return res, err
+}
+
+// RecomputeRange пересчитывает рейсы, окна которых пересекают [from, to]
+// (ключ инженера IngestKey или Key).
+func (c *Client) RecomputeRange(ctx context.Context, from, to time.Time) (api.RangeRecomputeResult, error) {
+	body, err := json.Marshal(api.RecomputeRequest{From: from, To: to})
+	if err != nil {
+		return api.RangeRecomputeResult{}, err
+	}
+	var res api.RangeRecomputeResult
+	err = c.doKey(ctx, c.engineerKey(), http.MethodPost, "/api/v1/recompute", api.MediaJSON, body, &res)
+	return res, err
+}
+
+// Audit возвращает первую страницу журнала аудита (до 1000 записей).
+func (c *Client) Audit(ctx context.Context) ([]ports.AuditRecord, error) {
+	var page api.AuditPage
+	err := c.do(ctx, http.MethodGet, "/api/v1/audit?limit=1000", "", nil, &page)
+	return page.Items, err
+}
+
+// Summary возвращает сводку рейсов за дату date (пусто - текущая).
+func (c *Client) Summary(ctx context.Context, date string) (ports.DaySummary, error) {
+	var sum ports.DaySummary
+	err := c.do(ctx, http.MethodGet, "/api/v1/summary?date="+url.QueryEscape(date), "", nil, &sum)
+	return sum, err
+}
+
+// engineerKey возвращает ключ для операций инженера: IngestKey, если он
+// задан, иначе Key.
+func (c *Client) engineerKey() string {
+	if c.IngestKey != "" {
+		return c.IngestKey
+	}
+	return c.Key
+}
+
+// do выполняет запрос method к path с телом body ключом Key и декодирует
+// JSON-ответ в out (см. doKey).
 func (c *Client) do(ctx context.Context, method, path, contentType string, body []byte, out any) error {
+	return c.doKey(ctx, c.Key, method, path, contentType, body, out)
+}
+
+// doKey выполняет запрос method к path с телом body и ключом key и
+// декодирует JSON-ответ в out. Ответ 429 RATE_LIMITED повторяется до
+// maxRateRetries раз с паузой Retry-After (не больше maxRateWait), как
+// должен вести себя любой клиент API. Ошибка ErrNotFound - ответ 404;
+// *StatusError - другой неуспешный статус.
+func (c *Client) doKey(ctx context.Context, key, method, path, contentType string, body []byte, out any) error {
+	for attempt := 0; ; attempt++ {
+		err := c.once(ctx, key, method, path, contentType, body, out)
+		var se *StatusError
+		if !errors.As(err, &se) || se.Status != http.StatusTooManyRequests || attempt >= maxRateRetries {
+			return err
+		}
+		wait := min(max(se.RetryAfter, time.Second), maxRateWait)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+}
+
+// once выполняет один запрос doKey без повторов.
+func (c *Client) once(ctx context.Context, key, method, path, contentType string, body []byte, out any) error {
 	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
-	req.Header.Set(api.HeaderAPIKey, c.Key)
+	req.Header.Set(api.HeaderAPIKey, key)
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
@@ -157,7 +262,11 @@ func (c *Client) do(ctx context.Context, method, path, contentType string, body 
 	case resp.StatusCode == http.StatusNotFound:
 		return fmt.Errorf("%w: %s %s", ErrNotFound, method, path)
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
-		return &StatusError{Status: resp.StatusCode, Body: string(raw)}
+		se := &StatusError{Status: resp.StatusCode, Body: string(raw)}
+		if sec, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && sec > 0 {
+			se.RetryAfter = time.Duration(sec) * time.Second
+		}
+		return se
 	}
 	if out == nil {
 		return nil

@@ -1,11 +1,13 @@
 /**
- * Состояние потока изменений: live-положения ТС, сводки рейсов, курсор и
- * состояние соединения. Чистый редьюсер применяет сообщения WebSocket по
- * протоколу api/openapi.yaml: снимок заменяет всё состояние, дельты
- * применяются только с версией больше известной, сообщение resumed
- * сдвигает курсор. Версии на клиенте поэтому никогда не убывают.
+ * Состояние потока изменений: live-положения ТС, сводки рейсов, курсор,
+ * состояние соединения и уведомления диспетчера. Чистый редьюсер
+ * применяет сообщения WebSocket по протоколу api/openapi.yaml: снимок
+ * заменяет всё состояние, дельты применяются только с версией больше
+ * известной, сообщение resumed сдвигает курсор. Версии на клиенте поэтому
+ * никогда не убывают; уведомления выводятся из той же дельты.
  */
 import type { LivePosition, StreamMessage, TripDelta, TripSummary } from '../api/types';
+import { mergeNotices, noticesFor, type AppNotice } from './notify';
 
 /** Состояние соединения с потоком изменений. */
 export type ConnectionState = 'idle' | 'connecting' | 'open' | 'reconnecting' | 'offline' | 'denied';
@@ -23,12 +25,15 @@ export interface LiveState {
   disconnectedAt: number | null;
   resyncCount: number;
   incompleteTrips: string[];
+  notices: AppNotice[];
+  noticesReadAt: number;
 }
 
-/** Действие редьюсера: сообщение потока, смена состояния соединения или сброс. */
+/** Действие редьюсера: сообщение потока, смена состояния соединения, прочтение уведомлений или сброс. */
 export type LiveAction =
   | { type: 'message'; message: StreamMessage; receivedAt: number }
   | { type: 'connection'; state: ConnectionState; at: number }
+  | { type: 'notices-read'; at: number }
   | { type: 'reset' };
 
 /** Начальное состояние без данных. */
@@ -44,6 +49,8 @@ export const initialLiveState: LiveState = {
   disconnectedAt: null,
   resyncCount: 0,
   incompleteTrips: [],
+  notices: [],
+  noticesReadAt: 0,
 };
 
 /** Сводка рейса с изменяемыми полями из дельты d; плановые поля сохраняются. */
@@ -74,8 +81,13 @@ export function liveReducer(s: LiveState, a: LiveAction): LiveState {
         connection: a.state,
         disconnectedAt: a.state === 'open' ? null : (s.disconnectedAt ?? (s.hasSnapshot ? a.at : null)),
       };
-    case 'message':
-      return applyMessage(s, a.message, a.receivedAt);
+    case 'notices-read':
+      return { ...s, noticesReadAt: Math.max(s.noticesReadAt, a.at) };
+    case 'message': {
+      const next = applyMessage(s, a.message, a.receivedAt);
+      const notices = mergeNotices(next.notices, noticesFor(s, a.message, a.receivedAt));
+      return notices === next.notices ? next : { ...next, notices };
+    }
   }
 }
 

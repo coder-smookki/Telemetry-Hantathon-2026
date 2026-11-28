@@ -1,40 +1,72 @@
 name: transitlab
 
+# PostgreSQL/PostGIS и NATS JetStream для надёжного конвейера
+# (transitlab-ingest и transitlab-api -ingest-mode bus на хосте). Учётные
+# данные берутся только из окружения или из deploy/.env (не в git и не в
+# образах Docker): TRANSITLAB_PG_PASSWORD, TRANSITLAB_NATS_ADMIN_PASSWORD,
+# TRANSITLAB_NATS_API_PASSWORD и TRANSITLAB_NATS_INGEST_PASSWORD (значения
+# начинаются с буквы, например p$(openssl rand -hex 24)). Сервисы
+# подключаются с NATS_USER=transitlab-api или transitlab-ingest и
+# NATS_PASSWORD, никогда с учётными данными внутри NATS_URL. Порты
+# привязаны только к 127.0.0.1.
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  read_only: true
+  restart: unless-stopped
+
 services:
   postgres:
+    <<: *hardening
     image: ${TRANSITLAB_POSTGIS_IMAGE:-postgis/postgis:18-3.6@sha256:4a43e3c3e5d55b9208240fc71db543b79c638766280c625a425bd0a2390989c4}
     platform: ${TRANSITLAB_POSTGIS_PLATFORM:-linux/amd64}
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
     environment:
       POSTGRES_DB: transitlab
       POSTGRES_USER: transitlab
-      POSTGRES_PASSWORD: ${TRANSITLAB_PG_PASSWORD:-transitlab}
+      POSTGRES_PASSWORD: ${TRANSITLAB_PG_PASSWORD:?set TRANSITLAB_PG_PASSWORD}
     ports:
       - "127.0.0.1:${TRANSITLAB_PG_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql
+    tmpfs:
+      - /var/run/postgresql
+      - /tmp
+    pids_limit: 512
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U transitlab -d transitlab"]
       interval: 5s
       timeout: 5s
       retries: 24
       start_period: 30s
-    restart: unless-stopped
 
   nats:
+    <<: *hardening
     image: nats:2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e
-    command: ["-n", "transitlab", "-p", "4222", "-m", "8222", "-js", "-sd", "/data"]
+    entrypoint: ["/bin/sh", "/etc/nats/run.sh"]
+    command: ["-n", "transitlab"]
+    environment:
+      TRANSITLAB_NATS_ADMIN_PASSWORD: ${TRANSITLAB_NATS_ADMIN_PASSWORD:?set TRANSITLAB_NATS_ADMIN_PASSWORD}
+      TRANSITLAB_NATS_API_PASSWORD: ${TRANSITLAB_NATS_API_PASSWORD:?set TRANSITLAB_NATS_API_PASSWORD}
+      TRANSITLAB_NATS_INGEST_PASSWORD: ${TRANSITLAB_NATS_INGEST_PASSWORD:?set TRANSITLAB_NATS_INGEST_PASSWORD}
     ports:
       - "127.0.0.1:${TRANSITLAB_NATS_PORT:-4222}:4222"
       - "127.0.0.1:${TRANSITLAB_NATS_MONITOR_PORT:-8222}:8222"
     volumes:
+      - ./nats/nats.conf:/etc/nats/nats.conf:ro
+      - ./nats/run.sh:/etc/nats/run.sh:ro
       - natsdata:/data
+    tmpfs:
+      - /tmp
+    pids_limit: 256
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
       interval: 5s
       timeout: 3s
       retries: 12
       start_period: 5s
-    restart: unless-stopped
 
 volumes:
   pgdata:

@@ -59,7 +59,7 @@ func (h *harness) stored() []domain.Observation {
 // все уникальные точки.
 func TestL01CurrentOldCurrent(t *testing.T) {
 	h := newHarness(t)
-	sub, err := h.eng.Subscribe(t.Context())
+	sub, err := h.eng.Subscribe(t.Context(), tenant)
 	if err != nil {
 		t.Fatal(err)
 	}

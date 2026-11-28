@@ -28,6 +28,7 @@ const (
 	ruleTool          = "tool-mention"
 	ruleReadme        = "readme"
 	ruleGoComment     = "go-comment"
+	ruleConfComment   = "config-comment"
 	ruleGoParse       = "go-parse"
 	ruleRead          = "read-error"
 )
@@ -152,6 +153,7 @@ var contentRules = []contentRule{
 	{id: ruleSecret, pattern: regexp.MustCompile(`\b(AKIA|ASIA)[0-9A-Z]{16}\b`), describe: fixed("ключ доступа AWS")},
 	{id: ruleSecret, pattern: regexp.MustCompile(`(?i)pass(?:word|wd)(=[^\s"'&;,$=]+|["']?\s*[:=]\s*("[^"\s$]+"|'[^'\s$]+'))`), describe: fixed("пароль в присваивании"), textOnly: true, skipTests: true},
 	{id: ruleCustomer, pattern: regexp.MustCompile(`\b[0-9]{4}MK([0-9]|\b)`), describe: fixed("код бортового устройства из данных заказчика")},
+	{id: ruleCustomer, pattern: routeCodePattern(), describe: fixed("код маршрута из данных заказчика")},
 	{id: ruleDash, pattern: regexp.MustCompile(`[\x{2013}\x{2014}\x{2190}\x{2192}]`), describe: describeRune, textOnly: true},
 	{id: ruleTool, pattern: toolPattern(), describe: describeTool},
 }
@@ -170,6 +172,13 @@ func describeRune(match []byte) string {
 // describeTool поясняет найденное упоминание стороннего инструмента.
 func describeTool(match []byte) string {
 	return "упоминание стороннего инструмента или атрибуции: " + strings.ToLower(string(match))
+}
+
+// routeCodePattern собирает шаблон кода маршрута заказчика без учёта
+// регистра и с любым разделителем; код собран из частей, чтобы проверка не
+// находила его в собственном исходном тексте.
+func routeCodePattern() *regexp.Regexp {
+	return regexp.MustCompile(`(?i)\b` + joined("rz", "v") + `[-_ ]?` + joined("28", "39") + `\b`)
 }
 
 // toolPattern собирает шаблон поиска терминов toolTerms без учёта регистра.
@@ -377,6 +386,61 @@ func checkContent(rel string, data []byte) []Finding {
 	if strings.HasSuffix(rel, ".go") && !binary {
 		out = append(out, checkGoComments(rel, data)...)
 	}
+	if isConfigFile(rel) && !binary {
+		out = append(out, checkConfigComments(rel, data)...)
+	}
+	return out
+}
+
+// isConfigFile сообщает, что файл rel - файл настройки с комментариями
+// "#": Dockerfile, YAML, conf, сценарий оболочки, .dockerignore,
+// .gitignore.
+func isConfigFile(rel string) bool {
+	base := strings.ToLower(path.Base(rel))
+	switch {
+	case base == "dockerfile" || strings.HasPrefix(base, "dockerfile.") || base == ".dockerignore" || base == ".gitignore":
+		return true
+	}
+	switch path.Ext(base) {
+	case ".yaml", ".yml", ".conf", ".sh":
+		return true
+	}
+	return false
+}
+
+// checkConfigComments проверяет язык комментариев файла настройки:
+// каждый блок подряд идущих строк-комментариев "#" с латинскими буквами
+// должен содержать кириллицу (правило проекта: комментарии на русском).
+// Строка #! и директива "# syntax=" в первой строке не проверяются.
+func checkConfigComments(rel string, data []byte) []Finding {
+	var out []Finding
+	lines := strings.Split(string(data), "\n")
+	start, latin, cyrillic := 0, false, false
+	flush := func() {
+		if start > 0 && latin && !cyrillic {
+			out = append(out, Finding{Rule: ruleConfComment, Path: rel, Line: start, Message: "комментарий не на русском"})
+		}
+		start, latin, cyrillic = 0, false, false
+	}
+	for i, l := range lines {
+		t := strings.TrimSpace(l)
+		if !strings.HasPrefix(t, "#") || (i == 0 && (strings.HasPrefix(t, "#!") || strings.HasPrefix(t, "# syntax="))) {
+			flush()
+			continue
+		}
+		if start == 0 {
+			start = i + 1
+		}
+		for _, c := range t {
+			switch {
+			case c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z':
+				latin = true
+			case c >= 0x0400 && c <= 0x04ff:
+				cyrillic = true
+			}
+		}
+	}
+	flush()
 	return out
 }
 

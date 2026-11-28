@@ -15,14 +15,17 @@ import (
 	"transitlab/internal/ports"
 )
 
-// storeSet - хранилища ядра: Ledger, Observations и Revisions (nil -
-// хранилища памяти ядра), проверка готовности Ready (nil - всегда готов),
-// закрытие Close, вид Kind для журнала и признак Persistent - история
-// переживает перезапуск процесса.
+// storeSet - хранилища ядра: Ledger, Observations, Revisions, Zones, Audit
+// и Beacons (nil - хранилища памяти ядра), проверка готовности Ready (nil -
+// всегда готов), закрытие Close, вид Kind для журнала и признак Persistent -
+// история переживает перезапуск процесса.
 type storeSet struct {
 	Ledger       ports.Ledger
 	Observations ports.ObservationStore
 	Revisions    ports.RevisionStore
+	Zones        ports.ZoneStore
+	Audit        ports.AuditLog
+	Beacons      ports.BeaconStore
 	Ready        func(context.Context) error
 	Close        func()
 	Kind         string
@@ -61,6 +64,13 @@ func run(ctx context.Context, cfg config, logger *slog.Logger, ready chan<- stri
 	if err != nil {
 		return err
 	}
+	apiOpts, err := apiOptions(cfg, keys)
+	if err != nil {
+		return err
+	}
+	if w := keysFileWarning(cfg.KeysPath, keys); w != "" {
+		logger.Warn(w, "keys", cfg.KeysPath)
+	}
 	pol, err := buildPolicy(cfg.PolicyID, cfg.ThresholdM, cfg.HoldS, cfg.FinalizeGraceS)
 	if err != nil {
 		return err
@@ -86,6 +96,7 @@ func run(ctx context.Context, cfg config, logger *slog.Logger, ready chan<- stri
 	eng, err := engine.New(engine.Config{
 		TenantID: cfg.TenantID, Plan: plan, Policy: pol, Sources: sources, DevicePatterns: devices,
 		Ledger: stores.Ledger, Observations: stores.Observations, Revisions: stores.Revisions,
+		Zones: stores.Zones, Audit: stores.Audit, Beacons: stores.Beacons,
 		KinematicMarginS: cfg.KinematicMarginS,
 	})
 	if err != nil {
@@ -124,7 +135,8 @@ func run(ctx context.Context, cfg config, logger *slog.Logger, ready chan<- stri
 	}
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	defer cancelBase()
-	handler := withWeb(api.New(served, api.Options{Keys: keys, Ready: readyCheck, BaseContext: baseCtx, Logger: logger}), web)
+	apiOpts.Ready, apiOpts.BaseContext, apiOpts.Logger = readyCheck, baseCtx, logger
+	handler := withWeb(api.New(served, apiOpts), web)
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return err
@@ -140,7 +152,8 @@ func run(ctx context.Context, cfg config, logger *slog.Logger, ready chan<- stri
 	}()
 	logger.Info("transitlab-api started", "listen", ln.Addr().String(), "plan", plan.PlanVersion, "trips", len(plan.Trips),
 		"store", stores.Kind, "ingest_mode", cmp.Or(cfg.IngestMode, ingestModeEngine), "web", web != nil,
-		"threshold_m", pol.TraceThresholdM, "hold_s", pol.TraceHoldS, "keys", len(keys))
+		"threshold_m", pol.TraceThresholdM, "hold_s", pol.TraceHoldS, "keys", len(keys),
+		"rate_limit", apiOpts.RateLimit, "allowed_origins", len(apiOpts.AllowedOrigins))
 	if ready != nil {
 		ready <- ln.Addr().String()
 	}

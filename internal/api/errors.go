@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"transitlab/internal/ports"
 )
@@ -21,8 +22,14 @@ const (
 	CodeUnauthenticated   = "UNAUTHENTICATED"
 	CodeForbidden         = "FORBIDDEN"
 	CodeSourceForbidden   = "SOURCE_FORBIDDEN"
+	CodeDeviceForbidden   = "DEVICE_FORBIDDEN"
+	CodeOriginForbidden   = "ORIGIN_FORBIDDEN"
+	CodeRateLimited       = "RATE_LIMITED"
 	CodeNotFound          = "NOT_FOUND"
 	CodeTripNotFound      = "TRIP_NOT_FOUND"
+	CodeTripNotEvaluated  = "TRIP_NOT_EVALUATED"
+	CodeDecisionNotFound  = "DECISION_NOT_FOUND"
+	CodeZoneNotFound      = "ZONE_NOT_FOUND"
 	CodeVehicleNotFound   = "VEHICLE_NOT_FOUND"
 	CodeMethodNotAllowed  = "METHOD_NOT_ALLOWED"
 	CodeInvalidJSON       = "INVALID_JSON"
@@ -103,4 +110,24 @@ func (s *server) engineError(w http.ResponseWriter, op string, err error) {
 	}
 	s.log.Error("api: engine call failed", "op", op, "error", err)
 	writeError(w, http.StatusInternalServerError, CodeInternal, "internal error")
+}
+
+// opError отвечает на ошибку операции роли op (ручное решение, пересчёт,
+// зоны, сводка, аудит): ports.ErrNotFound - 404 с кодом notFound,
+// ports.ErrNoDecision - 404 DECISION_NOT_FOUND, ports.ErrInvalid - 400
+// INVALID_PARAMETER с описанием нарушения, ports.ErrNotEvaluated - 409
+// TRIP_NOT_EVALUATED; прочие ошибки - как engineError.
+func (s *server) opError(w http.ResponseWriter, op string, err error, notFound string) {
+	switch {
+	case errors.Is(err, ports.ErrNotFound):
+		writeError(w, http.StatusNotFound, notFound, "not found")
+	case errors.Is(err, ports.ErrNoDecision):
+		writeError(w, http.StatusNotFound, CodeDecisionNotFound, "trip has no manual decision")
+	case errors.Is(err, ports.ErrInvalid):
+		writeError(w, http.StatusBadRequest, CodeInvalidParameter, strings.TrimPrefix(err.Error(), ports.ErrInvalid.Error()+": "))
+	case errors.Is(err, ports.ErrNotEvaluated):
+		writeError(w, http.StatusConflict, CodeTripNotEvaluated, "trip has no evaluated revision yet")
+	default:
+		s.engineError(w, op, err)
+	}
 }

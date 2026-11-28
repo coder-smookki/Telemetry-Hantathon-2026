@@ -22,8 +22,13 @@ import (
 // q2 (относительно q1): координаты (0, 0) получают COORD_INVALID и не
 // используются как положение; скорость выше Policy.VehicleMaxKmh (но не выше
 // жёсткого предела SpeedHardMaxKmh) получает SPEED_SUSPECT, координаты при
-// этом используются.
-const QualityVersion = "q2"
+// этом используются. q3 (относительно q2): point-json читает accuracy_m,
+// odometer_m и source_kind (gnss, dead_reckoning, wifi); отрицательная или
+// нечисловая точность получает ACCURACY_INVALID, такой же пробег -
+// ODOMETER_INVALID; эти поля входят в канонический вид точки, поэтому у
+// точки с ними другие fingerprint и SHA-256 содержимого, чем у той же точки
+// по правилам q2 (точка без новых полей сохраняет прежние).
+const QualityVersion = "q3"
 
 // ErrMissingColumn возвращается, если в заголовке CSV нет обязательной колонки.
 var ErrMissingColumn = errors.New("telemetry: missing required CSV column")

@@ -52,7 +52,11 @@ func asTenant(msgs []ports.RawMessage) []ports.RawMessage {
 // разбора, а уведомления помечены арендатором владельца.
 func TestTenantInVerdictAndNotifications(t *testing.T) {
 	h := newTenantHarness(t, 0)
-	sub, err := h.eng.Subscribe(t.Context())
+	sub, err := h.eng.Subscribe(t.Context(), tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign, err := h.eng.Subscribe(t.Context(), otherTenant)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +76,7 @@ func TestTenantInVerdictAndNotifications(t *testing.T) {
 		t.Fatalf("summaries %+v %v", sum, err)
 	}
 	seen := map[string]bool{}
-	for _, n := range drain(sub) {
+	for _, n := range append(drain(sub), drain(foreign)...) {
 		switch n.Kind {
 		case NotifyPositionDelta:
 			p := n.Payload.(ports.LivePosition)
@@ -89,6 +93,9 @@ func TestTenantInVerdictAndNotifications(t *testing.T) {
 	}
 	if !seen["pos/"+tenant] || !seen["pos/"+otherTenant] || !seen["trip/"+tenant] || seen["trip/"+otherTenant] {
 		t.Fatalf("notification tenants: %v", seen)
+	}
+	for _, n := range drain(sub) {
+		t.Fatalf("late notification %+v", n)
 	}
 	mine, _ := h.eng.Review(context.Background(), tenant)
 	theirs, _ := h.eng.Review(context.Background(), otherTenant)
@@ -165,11 +172,11 @@ func TestStampLegacyRevision(t *testing.T) {
 // DroppedNotifications.
 func TestNotificationSeq(t *testing.T) {
 	h := newTenantHarness(t, 4)
-	fast, err := h.eng.Subscribe(t.Context())
+	fast, err := h.eng.Subscribe(t.Context(), tenant)
 	if err != nil {
 		t.Fatal(err)
 	}
-	slow, err := h.eng.Subscribe(t.Context())
+	slow, err := h.eng.Subscribe(t.Context(), tenant)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,8 +194,8 @@ func TestNotificationSeq(t *testing.T) {
 		}
 		kinds[n.Kind] = true
 	}
-	if !kinds[NotifyPositionDelta] || !kinds[NotifyTripRevised] || h.eng.LastSeq() != uint64(len(fastSeen)) {
-		t.Fatalf("kinds %v last seq %d seen %d", kinds, h.eng.LastSeq(), len(fastSeen))
+	if !kinds[NotifyPositionDelta] || !kinds[NotifyTripRevised] || h.eng.LastSeq(tenant) != uint64(len(fastSeen)) {
+		t.Fatalf("kinds %v last seq %d seen %d", kinds, h.eng.LastSeq(tenant), len(fastSeen))
 	}
 	got := drain(slow)
 	if len(got) != 4 || got[3].Seq != 4 || h.eng.DroppedNotifications() != int64(len(fastSeen)-4) {
@@ -201,6 +208,33 @@ func TestNotificationSeq(t *testing.T) {
 	}
 }
 
+// TestNotificationSeqPerTenant проверяет изоляцию потоков уведомлений
+// арендаторов: всплеск уведомлений другого арендатора не занимает канал
+// подписчика с малой ёмкостью, не учитывается как его потеря и не
+// сдвигает номера, поэтому первое уведомление своего арендатора приходит с
+// Seq = 1 без пропуска.
+func TestNotificationSeqPerTenant(t *testing.T) {
+	h := newTenantHarness(t, 2)
+	mine, err := h.eng.Subscribe(t.Context(), tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pts := drive(t1Start, straightFwd, randomDts(75, 64), 30*time.Second)
+	msgs := tripMessages(pts, "T1", true)
+	foreign := asTenant(msgs[:30])
+	for i, m := range foreign {
+		h.ingest([]ports.RawMessage{m}, pts[i].t.Add(time.Second))
+	}
+	if got := drain(mine); len(got) != 0 || h.eng.DroppedNotifications() != 0 || h.eng.LastSeq(tenant) != 0 || h.eng.LastSeq(otherTenant) == 0 {
+		t.Fatalf("foreign burst reached the subscriber: %d notes, dropped %d, seq %d/%d", len(got), h.eng.DroppedNotifications(), h.eng.LastSeq(tenant), h.eng.LastSeq(otherTenant))
+	}
+	h.ingest(msgs[:1], pts[0].t.Add(time.Second))
+	got := drain(mine)
+	if len(got) == 0 || got[0].Seq != 1 || got[0].TenantID != tenant {
+		t.Fatalf("own notifications after the foreign burst: %+v", got)
+	}
+}
+
 // TestStaleNotification проверяет переход в Stale: Advance после
 // StaleAfterS без приёма публикует position.delta со Stale = true и новой
 // версией один раз; приём любого разобранного сообщения (здесь повтор)
@@ -208,7 +242,7 @@ func TestNotificationSeq(t *testing.T) {
 // моментом в прошлом признак не снимает.
 func TestStaleNotification(t *testing.T) {
 	h := newTenantHarness(t, 0)
-	sub, err := h.eng.Subscribe(t.Context())
+	sub, err := h.eng.Subscribe(t.Context(), tenant)
 	if err != nil {
 		t.Fatal(err)
 	}

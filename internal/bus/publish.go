@@ -58,11 +58,17 @@ type PublishResult struct {
 	Duplicates int `json:"duplicates"`
 }
 
-// Publisher публикует пачки сырой телематики в поток сырья. Безопасен для
-// конкурентного использования.
+// publishReserveBytes - запас на служебную часть протокола сверх оценки
+// заголовков при проверке размера сообщения перед публикацией.
+const publishReserveBytes = 256
+
+// Publisher публикует пачки сырой телематики в поток сырья. limit
+// возвращает предел сообщения сервера в байтах (0 - неизвестен). Безопасен
+// для конкурентного использования.
 type Publisher struct {
 	js       jetstream.JetStream
 	classify Classifier
+	limit    func() int64
 }
 
 // NewPublisher возвращает публикатор поверх js; classify выбирает полосу
@@ -71,7 +77,7 @@ func NewPublisher(js jetstream.JetStream, classify Classifier) *Publisher {
 	if classify == nil {
 		classify = ClassifyByEventTime(DefaultLateAfter)
 	}
-	return &Publisher{js: js, classify: classify}
+	return &Publisher{js: js, classify: classify, limit: func() int64 { return maxPayload(js) }}
 }
 
 // ClassifyByEventTime возвращает классификатор: точка point-json с полем
@@ -108,7 +114,10 @@ func ClassifyByEventTime(lateAfter time.Duration) Classifier {
 // Ошибка означает, что хотя бы одно сообщение могло не сохраниться: пачку
 // нужно отклонить источнику (503) и повторить целиком; повтор безопасен,
 // брокер и журнал базы устраняют дубли. ErrMessage - сообщение без
-// арендатора, источника или формата.
+// арендатора, источника или формата. Ошибка, оборачивающая
+// ports.ErrRecordTooLarge, - сообщение с заголовками больше предела
+// сообщения сервера: она возвращается до публикации любого сообщения
+// пачки, повтор не поможет (API отвечает 413, а не 503).
 func (p *Publisher) Publish(ctx context.Context, msgs []ports.RawMessage, receivedAt time.Time) (PublishResult, error) {
 	var res PublishResult
 	if receivedAt.IsZero() {
@@ -116,12 +125,19 @@ func (p *Publisher) Publish(ctx context.Context, msgs []ports.RawMessage, receiv
 	}
 	out := make([]*nats.Msg, len(msgs))
 	ids := make([]string, len(msgs))
+	var limit int64
+	if p.limit != nil {
+		limit = p.limit()
+	}
 	for i, m := range msgs {
 		nm, err := p.message(m, receivedAt)
 		if err != nil {
 			return res, fmt.Errorf("message %d: %w", i, err)
 		}
 		out[i], ids[i] = nm, MessageID(m)
+		if size := messageBytes(nm, ids[i]); limit > 0 && size > limit {
+			return res, fmt.Errorf("%w: message %d: %d bytes with headers exceed the broker limit of %d bytes", ports.ErrRecordTooLarge, i, size, limit)
+		}
 	}
 	for start := 0; start < len(out); start += publishChunk {
 		end := min(start+publishChunk, len(out))
@@ -160,6 +176,13 @@ func (p *Publisher) Ingest(ctx context.Context, msgs []ports.RawMessage, receive
 	res, err := p.Publish(ctx, msgs, receivedAt)
 	out := ports.IngestResult{Accepted: res.Published, Duplicates: res.Duplicates, LiveAdvanced: []string{}, Revised: []string{}}
 	return out, err
+}
+
+// messageBytes оценивает сверху размер сообщения nm в протоколе NATS вместе
+// с заголовком Nats-Msg-Id = id и запасом publishReserveBytes: так
+// проверяется предел сообщения сервера до публикации.
+func messageBytes(nm *nats.Msg, id string) int64 {
+	return int64(len(nm.Data) + headerBytes(nm.Header) + len(jetstream.MsgIDHeader) + len(id) + 4 + publishReserveBytes)
 }
 
 // MessageID возвращает идентификатор сообщения для Nats-Msg-Id: SHA-256 в

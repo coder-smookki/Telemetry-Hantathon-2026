@@ -1,9 +1,10 @@
 /**
- * Сквозная проверка веб-клиента против настоящего transitlab-api с
- * синтетическим планом и потоком симулятора (сценарий two-deviations:
- * рейс SYN-V1-01F получает два подтверждённых схода и окончательный
- * незачёт, остальные три рейса зачтены). Тайлы OpenStreetMap в проверке
- * подменяются пустым изображением, чтобы не нагружать сервер тайлов.
+ * Сквозная проверка веб-клиента диспетчера против настоящего
+ * transitlab-api с синтетическим планом и потоком симулятора (сценарий
+ * two-deviations: рейс SYN-V1-01F получает два подтверждённых схода и
+ * окончательный незачёт, остальные три рейса зачтены). Тайлы
+ * OpenStreetMap в проверке подменяются пустым изображением, чтобы не
+ * нагружать сервер тайлов.
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -64,8 +65,9 @@ test('sign-in rejects unknown keys and keys without read access', async ({ page 
 
 test('overview shows live counters, vehicles and trips that need attention', async ({ page }) => {
   const errors = trackErrors(page);
-  await signIn(page, env('E2E_VIEWER_KEY'));
+  await signIn(page, env('E2E_DISPATCHER_KEY'));
   await expect(page.getByRole('heading', { level: 1, name: 'Город в движении' })).toBeVisible();
+  await expect(page.getByTestId('role-badge')).toHaveText('Диспетчер');
   await expect(page.locator('.freshness__label')).toHaveText('В реальном времени');
   const metrics = page.getByRole('group', { name: 'Сводка' });
   await expect(metrics.locator('.metric').filter({ hasText: 'Завершено' }).locator('.metric__value')).toHaveText('4');
@@ -85,7 +87,8 @@ test('overview shows live counters, vehicles and trips that need attention', asy
 
 test('trip list filters by state and the trip card explains the verdict', async ({ page }) => {
   const errors = trackErrors(page);
-  await signIn(page, env('E2E_VIEWER_KEY'));
+  await signIn(page, env('E2E_DISPATCHER_KEY'));
+  await expect(page.getByTestId('role-badge')).toHaveText('Диспетчер');
   await page.getByRole('navigation', { name: 'Основная навигация' }).getByRole('link', { name: 'Рейсы' }).click();
   await page.getByRole('button', { name: 'Завершены' }).click();
   const rows = page.locator('table.table--trips tbody tr');
@@ -123,7 +126,7 @@ test('trip list filters by state and the trip card explains the verdict', async 
 
 test('live position update arrives over the WebSocket stream', async ({ page, request }) => {
   const errors = trackErrors(page);
-  await signIn(page, env('E2E_VIEWER_KEY'));
+  await signIn(page, env('E2E_DISPATCHER_KEY'));
   const row = page.getByTestId('vehicle-SYN-V1');
   await expect(row).toBeVisible();
   const plan = JSON.parse(readFileSync(join(env('E2E_WORK_DIR'), 'plan.json'), 'utf8')) as { patterns: { shape: { lat: number; lon: number }[] }[] };
@@ -133,7 +136,7 @@ test('live position update arrives over the WebSocket stream', async ({ page, re
   }
   const at = new Date(Math.floor(Date.now() / 1000) * 1000);
   const res = await request.post(`${env('E2E_API_URL')}/api/v1/telemetry?source_id=sim`, {
-    headers: { 'X-API-Key': env('E2E_DISPATCHER_KEY') },
+    headers: { 'X-API-Key': env('E2E_INGEST_KEY') },
     data: [{ vehicle_id: 'SYN-V1', timestamp: at.toISOString(), latitude: origin.lat, longitude: origin.lon, speed_kmh: 20, course: 90 }],
   });
   expect(res.status()).toBe(202);
@@ -143,12 +146,13 @@ test('live position update arrives over the WebSocket stream', async ({ page, re
   expect(errors).toEqual([]);
 });
 
-test('wallboard is read-only with large counters', async ({ page }) => {
+test('overview opens full screen, read-only with large counters', async ({ page }) => {
   const errors = trackErrors(page);
-  await signIn(page, env('E2E_VIEWER_KEY'));
+  await signIn(page, env('E2E_DISPATCHER_KEY'));
   await expect(page.locator('.freshness__label')).toHaveText('В реальном времени');
-  await page.goto('/#/board');
-  const board = page.getByRole('main', { name: 'Табло диспетчерской' });
+  await expect(page.getByRole('navigation', { name: 'Основная навигация' }).getByRole('link', { name: 'Табло' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Во весь экран' }).click();
+  const board = page.getByRole('main', { name: 'Обзор во весь экран' });
   await expect(board).toBeVisible();
   await expect(board.locator('.board__metric--fail .board__value')).toHaveText('1');
   await expect(board.locator('.board__row')).toContainText(['SYN-V1-01F']);
@@ -160,7 +164,7 @@ test('wallboard is read-only with large counters', async ({ page }) => {
 
 test('offline state is shown and cleared, keyboard reaches the content', async ({ page, context }) => {
   const errors = trackErrors(page);
-  await signIn(page, env('E2E_VIEWER_KEY'));
+  await signIn(page, env('E2E_DISPATCHER_KEY'));
   await expect(page.locator('.freshness__label')).toHaveText('В реальном времени');
   await context.setOffline(true);
   await expect(page.locator('.freshness__label')).toHaveText('Нет сети');

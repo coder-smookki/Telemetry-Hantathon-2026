@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Transit Lab API
-  version: 1.1.0
+  version: 1.3.0
   summary: Telemetry ingest, trip verdicts with revisions, live fleet and change stream.
   description: |
     HTTP and WebSocket API over the Transit Lab engine. A trip verdict is
@@ -13,14 +13,34 @@ info:
     available through /api/v1/trips/{tripId}/revisions.
 
     Access is deny-by-default. Every /api/v1 request carries an API key in
-    the X-API-Key header. Roles: `viewer` reads trips, vehicles, link
-    outages and the change stream; `dispatcher` additionally ingests
-    telemetry (file import), finalizes trips by planned time and reads the
-    review queue; `ingest` only posts telemetry. The tenant of all data is
+    the X-API-Key header. Roles (customer decisions of 28.11.2026):
+    `dispatcher` (the controller is the same role) reads trips, vehicles,
+    link outages and the change stream, makes manual decisions («ручной
+    зачёт»), manages ГЛОНАСС/GPS interference zones, finalizes trips by
+    planned time and reads the summary and the audit log; `manager`
+    (transport company manager and administration representative; the old
+    name `viewer` is an alias) reads trips, vehicles, the stream and the
+    summary without any intervention; `engineer` (data engineer and
+    administrator) reads, reloads late history through the telemetry
+    endpoint, recomputes trips from stored history, reads the review queue
+    and the audit log; `ingest` only posts telemetry and beacon visits of
+    the source its key is bound to. GET /api/v1/me tells a client the
+    role and permissions of its key. The tenant of all data is
     taken from the key, never from the request: lists, trip cards,
     revisions, vehicles, outages, the review queue and every WebSocket
     message contain only data of the key's tenant, and a trip or vehicle of
     another tenant is reported as not found. Health probes need no key.
+
+    Security controls: the keys file may store a key as `sha256:<hex>` of
+    its value, and keys are compared in constant time; a source-bound
+    `ingest` key lists the devices registered to its source (`devices`,
+    exact ids, prefixes ending with `*`, or `*` for every device) and a
+    record of any other device rejects the whole batch with
+    DEVICE_FORBIDDEN; every key has a request rate limit (429
+    RATE_LIMITED with Retry-After); browser requests from another origin
+    are refused with ORIGIN_FORBIDDEN unless the origin is configured, in
+    which case CORS headers are sent; refused authorizations of a known key
+    are written to the audit log as `access.denied` (never the key value).
 
     Errors always have the body `{"code": "...", "message": "..."}`; the
     codes are listed in the Error schema.
@@ -38,6 +58,12 @@ tags:
   - name: trips
   - name: vehicles
   - name: review
+  - name: decisions
+  - name: recompute
+  - name: summary
+  - name: zones
+  - name: audit
+  - name: auth
   - name: stream
   - name: health
 paths:
@@ -73,16 +99,29 @@ paths:
       operationId: ingestTelemetry
       summary: Ingest a batch of telemetry points
       description: |
-        Roles: `ingest`, `dispatcher`. The batch is checked structurally and
+        Roles: `ingest` (only its bound source) and `engineer` (history
+        reload: late points keep their original event times, the engine
+        recomputes the affected trips and the reload is written to the audit
+        log). The batch is checked structurally and
         rejected as a whole (400 / 413 / 415) before the engine is called;
         field-level validation is done by the engine, which counts
         unparseable records in `rejected` and keeps invalid fields as
         quality flags. Each JSON element or CSV row becomes one engine
-        message (`point-json` or `ctrl-csv-row` with the source header).
+        message (`point-json`, `beacon-json` or `ctrl-csv-row` with the
+        source header). A JSON record with a `beacon_id` member is a beacon
+        visit unless the `format` parameter says otherwise.
         Delivery is at-least-once: repeating a batch is safe, duplicates are
         counted in `duplicates`, the same event id with another payload in
         `conflicts`. A 503 means the batch was not accepted and must be
-        retried.
+        retried. Beacon visits are accepted in both ingest modes: with the
+        ingest worker (bus mode) they are stored by the worker like points.
+
+        Limits: the body is at most 4 MiB by default and holds at most
+        10,000 beacon visits; at most 4 batches of one key and 16 batches of
+        the whole service are processed at once (over the limit: 429
+        RATE_LIMITED or 503 INGEST_UNAVAILABLE with Retry-After, before the
+        body is read); besides the request itself, every full 64 KiB of the
+        body costs one more token of the key's request rate.
       parameters:
         - name: source_id
           in: query
@@ -91,13 +130,21 @@ paths:
             Source identifier. Required when the key is not bound to a
             source; a key bound to a source accepts only its own source_id.
           schema: { $ref: "#/components/schemas/Identifier" }
+        - name: format
+          in: query
+          required: false
+          description: Format of every JSON record; without it a record with `beacon_id` is `beacon-json`, other records `point-json`. Not allowed with text/csv.
+          schema: { type: string, enum: [point-json, beacon-json] }
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: array
-              items: { $ref: "#/components/schemas/PointInput" }
+              items:
+                oneOf:
+                  - $ref: "#/components/schemas/PointInput"
+                  - $ref: "#/components/schemas/BeaconInput"
           application/x-ndjson:
             schema:
               type: string
@@ -122,6 +169,8 @@ paths:
           $ref: "#/components/responses/Unauthenticated"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
         "415":
@@ -134,7 +183,7 @@ paths:
       operationId: listTrips
       summary: List trip summaries
       description: |
-        Roles: `viewer`, `dispatcher`. Ordered by planned_start, then
+        Roles: `dispatcher`, `manager` (alias `viewer`), `engineer`. Ordered by planned_start, then
         trip_id. Keyset pagination: pass `next_cursor` of the previous page
         as `cursor`. Filter values may be comma-separated or repeated.
       parameters:
@@ -174,6 +223,8 @@ paths:
           $ref: "#/components/responses/Unauthenticated"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/Internal"
         "503":
@@ -184,7 +235,7 @@ paths:
       operationId: getTrip
       summary: Trip card by the latest verdict revision
       description: |
-        Roles: `viewer`, `dispatcher`. Vehicle, lifecycle, verdict, revision,
+        Roles: `dispatcher`, `manager` (alias `viewer`), `engineer`. Vehicle, lifecycle, verdict, revision,
         evaluated_at, input watermark, coverage, reason codes and the last
         observation by event time and by receive time (spec 4.3, p. 107);
         `verdict` holds the full revision with criteria, stops, violations
@@ -203,6 +254,8 @@ paths:
           $ref: "#/components/responses/Unauthenticated"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
@@ -214,7 +267,7 @@ paths:
       tags: [trips]
       operationId: listTripRevisions
       summary: All verdict revisions of a trip
-      description: Roles `viewer`, `dispatcher`. Ascending by revision; previous revisions are never modified. Only revisions of the key's tenant are returned; a trip of another tenant is reported as not found.
+      description: Roles `dispatcher`, `manager` (alias `viewer`), `engineer`. Ascending by revision; previous revisions are never modified. Only revisions of the key's tenant are returned; a trip of another tenant is reported as not found.
       parameters:
         - $ref: "#/components/parameters/TripId"
       responses:
@@ -227,6 +280,8 @@ paths:
           $ref: "#/components/responses/Unauthenticated"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
@@ -265,6 +320,8 @@ paths:
           $ref: "#/components/responses/Unauthenticated"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "409":
           $ref: "#/components/responses/NotSupported"
         "413":
@@ -278,7 +335,7 @@ paths:
       tags: [vehicles]
       operationId: listVehicles
       summary: Live positions of the key tenant's fleet
-      description: Roles `viewer`, `dispatcher`. Ordered by device_id. The live position only moves forward by event time.
+      description: Roles `dispatcher`, `manager` (alias `viewer`), `engineer`. Ordered by device_id. The live position only moves forward by event time.
       responses:
         "200":
           description: Fleet live positions
@@ -289,6 +346,8 @@ paths:
           $ref: "#/components/responses/Unauthenticated"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/Internal"
         "503":
@@ -298,7 +357,7 @@ paths:
       tags: [vehicles]
       operationId: getVehicleLive
       summary: Live position of one vehicle
-      description: Roles `viewer`, `dispatcher`. Vehicles of other tenants are reported as not found.
+      description: Roles `dispatcher`, `manager` (alias `viewer`), `engineer`. Vehicles of other tenants are reported as not found.
       parameters:
         - name: deviceId
           in: path
@@ -314,6 +373,8 @@ paths:
           $ref: "#/components/responses/Unauthenticated"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
@@ -326,7 +387,7 @@ paths:
       operationId: listVehicleOutages
       summary: Link outages of one vehicle
       description: |
-        Roles `viewer`, `dispatcher`. LINK_OUTAGE intervals measured by
+        Roles `dispatcher`, `manager` (alias `viewer`), `engineer`. LINK_OUTAGE intervals measured by
         receive time: a pause between two received messages longer than the
         policy link_alert_s. They are facts about the connection and stay
         after late history fills the matching OBSERVATION_GAP of a trip.
@@ -350,6 +411,8 @@ paths:
           $ref: "#/components/responses/Unauthenticated"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
@@ -362,7 +425,7 @@ paths:
       operationId: listReviewQueue
       summary: Observations waiting for manual review
       description: |
-        Role `dispatcher` only. Observations of the key's tenant that were
+        Role `engineer` only. Observations of the key's tenant that were
         stored but not assigned to a trip (`UNASSIGNED`: outside planned
         trip windows, unconfirmed time zone, tenant without a plan) or that
         several trips claim (`AMBIGUOUS`, with `candidates`). They never
@@ -400,17 +463,390 @@ paths:
           $ref: "#/components/responses/Unauthenticated"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/Internal"
         "503":
           $ref: "#/components/responses/Timeout"
+  /api/v1/trips/{tripId}/decision:
+    post:
+      tags: [decisions]
+      operationId: decideTrip
+      summary: Manual decision of the dispatcher («ручной зачёт» or «ручной незачёт»)
+      parameters:
+        - $ref: "#/components/parameters/TripId"
+      description: |
+        Role `dispatcher` only. Creates a new revision whose `result` is the
+        dispatcher's decision (PASS or FAIL) with a required reason; the
+        automatic result is kept in `auto_result` and the decision in
+        `manual`, the automatic criteria, stops, violations and evidence
+        stay unchanged. The reason code MANUAL_CREDIT or MANUAL_FAIL is
+        added. `change_reason` is «ручной зачёт: <reason>» or «ручной
+        незачёт: <reason>». The decision is sticky: later automatic
+        recomputes (late data, finish, zones) keep `result` and update
+        `auto_result` and the criteria, and their `change_reason` notes
+        `auto X->Y` and `manual PASS kept`. Repeating the same decision
+        (same result, reason and key) returns the current revision without
+        a new one. Every decision is written to the audit log.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DecisionRequest" }
+      responses:
+        "200":
+          description: Trip card of the new revision
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TripView" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/NotEvaluated"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+    delete:
+      tags: [decisions]
+      operationId: revokeTripDecision
+      summary: Revoke the manual decision
+      parameters:
+        - $ref: "#/components/parameters/TripId"
+      description: |
+        Role `dispatcher` only. Creates a new revision with the automatic
+        result (`change_reason` «ручное решение отменено: ...»). A trip
+        without a manual decision is DECISION_NOT_FOUND. Written to the
+        audit log.
+      responses:
+        "200":
+          description: Trip card of the new revision
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TripView" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/trips/{tripId}/recompute:
+    post:
+      tags: [recompute]
+      operationId: recomputeTrip
+      summary: Recompute one trip from stored history
+      parameters:
+        - $ref: "#/components/parameters/TripId"
+      description: |
+        Role `engineer` only. Recomputes the trip from the full stored
+        history (observations, beacon visits, active interference zones). A
+        revision is created only when the decision changed; a manual
+        decision stays in force. A trip that has not run and has no data
+        gets no revision. Written to the audit log. Not supported in bus
+        ingest mode (409 NOT_SUPPORTED): there the ingest worker owns
+        recomputes.
+      responses:
+        "200":
+          description: Recompute result
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TripRecomputeResult" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/NotSupported"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/recompute:
+    post:
+      tags: [recompute]
+      operationId: recomputeRange
+      summary: Recompute all trips whose windows overlap a time range
+      description: |
+        Role `engineer` only. Typical use: late history of a device that
+        was offline (for example its SIM card ran out of money) is loaded
+        through POST /api/v1/telemetry with the original event times; the
+        engine recomputes the affected trips on ingest, and this call
+        recomputes the whole range again, for example after a rule or zone
+        change. `from` must be before `to`; the range is at most 31 days.
+        Written to the audit log. Not supported in bus ingest mode.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RecomputeRequest" }
+      responses:
+        "200":
+          description: Recomputed trips and trips with a new revision
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RangeRecomputeResult" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "409":
+          $ref: "#/components/responses/NotSupported"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/summary:
+    get:
+      tags: [summary]
+      operationId: daySummary
+      summary: Trip summary of a service date (view only)
+      description: |
+        Roles `manager` (alias `viewer`) and `dispatcher`. Counts by the
+        latest revision of every trip of the service date: trips, passed,
+        failed, unknown (including not started), scheduled (no revision),
+        provisional, final, confirmed deviations (OFF_ROUTE and
+        ODOMETER_DETOUR) and manual decisions in force; the same counts per
+        route number. The
+        administration representative uses the manager role.
+      parameters:
+        - name: date
+          in: query
+          required: false
+          schema: { type: string, format: date, example: "2026-11-28" }
+          description: Service date YYYY-MM-DD; default - the current date in the plan time zone.
+      responses:
+        "200":
+          description: Summary
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DaySummary" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/zones:
+    get:
+      tags: [zones]
+      operationId: listZones
+      summary: Interference zones and group spoofing suggestions
+      description: |
+        Role `dispatcher` only. `items` are the active ГЛОНАСС/GPS
+        interference zones of the key's tenant. `suggestions` are zones the
+        engine proposes after detecting group spoofing (several vehicles at
+        the same place at the same time far from their routes); they do
+        not affect verdicts until the dispatcher creates a zone.
+      responses:
+        "200":
+          description: Zones and suggestions
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneList" }
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+    post:
+      tags: [zones]
+      operationId: addZone
+      summary: Create an interference zone
+      description: |
+        Role `dispatcher` only. Satellite points inside the circle during
+        [from, to] are not evidence of position: the affected section is
+        evaluated like an observation gap (excluded points never make the
+        verdict stricter than missing points). When the gap or coverage rule
+        makes criterion C UNKNOWN, the reason is GNSS_INTERFERENCE, or
+        GNSS_GROUP_SPOOF for `kind: group_spoof`, instead of FAIL; the
+        silent part of a gap before or after the zone points stays
+        OBSERVATION_GAP. Stop visits can still be proved by beacons and
+        alternative positioning. Trips whose windows overlap the zone time
+        are recomputed at once; if that recompute does not finish, the zone
+        stays in force, the audit record says so and the trips are
+        recomputed on the next pass. The id, author and creation time are
+        set by the server. Repeating the same request (same key, kind,
+        center, radius, interval and reason) returns the stored zone with
+        201 and creates no second zone. At most 500 unexpired zones per
+        tenant; expired zones are kept for history and do not count.
+        Written to the audit log. Not supported in bus ingest mode.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ZoneRequest" }
+      responses:
+        "201":
+          description: Created zone and trips with a new revision
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneChange" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "409":
+          $ref: "#/components/responses/NotSupported"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/zones/{zoneId}:
+    delete:
+      tags: [zones]
+      operationId: removeZone
+      summary: Remove an interference zone
+      parameters:
+        - name: zoneId
+          in: path
+          required: true
+          schema: { $ref: "#/components/schemas/Identifier" }
+      description: |
+        Role `dispatcher` only. The zone stops applying, affected trips are
+        recomputed. Written to the audit log. A zone of another tenant is
+        reported as ZONE_NOT_FOUND.
+      responses:
+        "200":
+          description: Removed zone and trips with a new revision
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ZoneChange" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/NotSupported"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/audit:
+    get:
+      tags: [audit]
+      operationId: listAudit
+      summary: Audit log (who did what and when)
+      description: |
+        Roles `dispatcher` and `engineer`. Records of the key's tenant in
+        order of `seq` (`order=desc`: newest first, so the first page holds
+        the latest records): manual decisions and their revocation, zone
+        changes, recomputes and history reloads, each with the key name and
+        role, the time and the affected trip, zone or range. The log is
+        append-only.
+      parameters:
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+        - name: action
+          in: query
+          schema: { type: string, enum: [decision.set, decision.revoke, zone.add, zone.remove, recompute.trip, recompute.range, history.reload, access.denied] }
+        - name: trip_id
+          in: query
+          schema: { type: string }
+        - name: order
+          in: query
+          schema: { type: string, enum: [asc, desc], default: asc }
+          description: asc - oldest first; desc - newest first.
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, default: 100 }
+        - name: cursor
+          in: query
+          schema: { type: string }
+          description: Opaque cursor from `next_cursor`; valid only with the same filter and order.
+      responses:
+        "200":
+          description: One page of the audit log
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuditPage" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/me:
+    get:
+      tags: [auth]
+      operationId: whoAmI
+      summary: Role, tenant and permissions of the request key
+      description: |
+        Every role. No side effects: clients show only the actions the role
+        may perform (for example «Зачесть» for the dispatcher and
+        «Пересчитать» for the engineer). The key value is never returned.
+      responses:
+        "200":
+          description: Key description
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/KeyInfo" }
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
   /api/v1/ws:
     get:
       tags: [stream]
       operationId: changeStream
       summary: WebSocket change stream (snapshot, then deltas)
       description: |
-        Roles `viewer`, `dispatcher`. Upgrade to WebSocket. The key is taken
+        Roles `dispatcher`, `manager` (alias `viewer`), `engineer`. Upgrade to WebSocket. The key is taken
         from X-API-Key or, for browsers that cannot set headers, from the
         `api_key` query parameter. Server-to-client JSON text messages only;
         a client data message closes the connection.
@@ -450,6 +886,10 @@ paths:
         7. Close codes: 1013 (try again later) when the engine stream
            restarted, 1001 on shutdown, 1011 on internal errors. Reconnect
            with the latest cursor.
+        8. Open streams are limited per key (8 by default), per tenant (256)
+           and per service (1024): over the key or tenant limit the upgrade
+           gets 429 RATE_LIMITED, over the service limit 503
+           STREAM_UNAVAILABLE, both with Retry-After.
       security:
         - ApiKeyHeader: []
         - ApiKeyQuery: []
@@ -470,6 +910,8 @@ paths:
           $ref: "#/components/responses/Unauthenticated"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "503":
           $ref: "#/components/responses/StreamUnavailable"
 components:
@@ -478,7 +920,7 @@ components:
       type: apiKey
       in: header
       name: X-API-Key
-      description: API key mapped to a role (viewer, dispatcher, ingest) and a tenant.
+      description: API key mapped to a role (dispatcher, manager or its alias viewer, engineer, ingest), a tenant and, for ingest keys, a source.
     ApiKeyQuery:
       type: apiKey
       in: query
@@ -502,17 +944,25 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
     Forbidden:
-      description: Role is not allowed (FORBIDDEN) or the key is bound to another source (SOURCE_FORBIDDEN)
+      description: Role is not allowed (FORBIDDEN), the key is bound to another source (SOURCE_FORBIDDEN), a record belongs to a device not registered to the key's source (DEVICE_FORBIDDEN) or the browser origin is not allowed (ORIGIN_FORBIDDEN)
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
     NotFound:
-      description: Unknown trip or vehicle (TRIP_NOT_FOUND, VEHICLE_NOT_FOUND)
+      description: Unknown trip, vehicle, zone or manual decision (TRIP_NOT_FOUND, VEHICLE_NOT_FOUND, ZONE_NOT_FOUND, DECISION_NOT_FOUND)
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
     PayloadTooLarge:
-      description: Body, NDJSON line, single record (64 KiB by default) or record count over the limit (PAYLOAD_TOO_LARGE, RECORD_TOO_LARGE, TOO_MANY_RECORDS)
+      description: Body, NDJSON line, single record (64 KiB by default, or the broker message limit with headers in bus mode) or record count over the limit (PAYLOAD_TOO_LARGE, RECORD_TOO_LARGE, TOO_MANY_RECORDS)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    TooManyRequests:
+      description: The key exceeded its request rate, or too many requests without a valid key reached the service (RATE_LIMITED); retry after Retry-After seconds
+      headers:
+        Retry-After:
+          schema: { type: integer, minimum: 1 }
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
@@ -544,6 +994,11 @@ components:
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
+    NotEvaluated:
+      description: The trip has no evaluated revision yet (TRIP_NOT_EVALUATED)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
     NotSupported:
       description: The operation is not performed by the server in its ingest mode (NOT_SUPPORTED)
       content:
@@ -555,6 +1010,182 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
   schemas:
+    BeaconInput:
+      type: object
+      description: |
+        Stop visit proved by a Bluetooth beacon (engine message
+        `beacon-json`): the on-board device connected to the beacon of a
+        stop. It proves the fact and time of the visit, not the absence of
+        deviations between stops. The beacon is bound to a stop by
+        `beacon_id` of the plan stop; a beacon outside the plan goes to the
+        review queue.
+      required: [device_id, beacon_id, event_time]
+      properties:
+        device_id: { type: string }
+        beacon_id: { type: string }
+        event_time: { type: string, format: date-time, description: Connection time, ISO 8601 with offset. }
+    ManualDecision:
+      type: object
+      required: [trip_id, tenant_id, result, reason, decided_by, decided_at]
+      properties:
+        trip_id: { type: string }
+        tenant_id: { type: string }
+        result: { type: string, enum: [PASS, FAIL] }
+        reason: { type: string }
+        decided_by: { type: string, description: Name of the dispatcher key. }
+        decided_at: { type: string, format: date-time }
+    DecisionRequest:
+      type: object
+      required: [result, reason]
+      additionalProperties: false
+      properties:
+        result: { type: string, enum: [PASS, FAIL], description: PASS - «ручной зачёт», FAIL - «ручной незачёт». }
+        reason: { type: string, minLength: 1, maxLength: 500, description: Required reason, for example an accident or an agreed detour. Line breaks and tabs are allowed, other control characters are not. }
+    TripRecomputeResult:
+      type: object
+      required: [trip_id, revised, trip]
+      properties:
+        trip_id: { type: string }
+        revised: { type: boolean, description: A new revision was created. }
+        trip:
+          oneOf:
+            - $ref: "#/components/schemas/TripView"
+            - type: "null"
+    RecomputeRequest:
+      type: object
+      required: [from, to]
+      additionalProperties: false
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+    RangeRecomputeResult:
+      type: object
+      required: [from, to, trips, revised]
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        trips: { type: array, items: { type: string }, description: Trips whose windows overlap the range. }
+        revised: { type: array, items: { type: string }, description: Trips with a new revision. }
+    SummaryCounts:
+      type: object
+      required: [trips, passed, failed, unknown, scheduled, provisional, final, deviations, manual_decisions]
+      properties:
+        trips: { type: integer }
+        passed: { type: integer }
+        failed: { type: integer }
+        unknown: { type: integer, description: Result UNKNOWN, including trips without a revision. }
+        scheduled: { type: integer, description: Trips without a revision. }
+        provisional: { type: integer }
+        final: { type: integer }
+        deviations: { type: integer, description: Confirmed deviations from the route - OFF_ROUTE and ODOMETER_DETOUR violations (ROUTE_NOT_COMPLETED is not counted). }
+        manual_decisions: { type: integer, description: Latest revisions with a manual decision in force. }
+    RouteSummary:
+      allOf:
+        - $ref: "#/components/schemas/SummaryCounts"
+        - type: object
+          required: [route_number]
+          properties:
+            route_number: { type: string }
+    DaySummary:
+      allOf:
+        - $ref: "#/components/schemas/SummaryCounts"
+        - type: object
+          required: [tenant_id, date, routes, generated_at]
+          properties:
+            tenant_id: { type: string }
+            date: { type: string, format: date }
+            routes: { type: array, items: { $ref: "#/components/schemas/RouteSummary" } }
+            generated_at: { type: string, format: date-time }
+    InterferenceZone:
+      type: object
+      required: [id, tenant_id, kind, center, radius_m, from, to, reason, created_by, created_at]
+      properties:
+        id: { type: string }
+        tenant_id: { type: string }
+        kind: { $ref: "#/components/schemas/ZoneKind" }
+        center: { $ref: "#/components/schemas/LatLon" }
+        radius_m: { type: number }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        reason: { type: string, description: Dispatcher text; it does not change the zone kind. }
+        created_by: { type: string, description: Key name of the author; "auto" for a suggestion. }
+        created_at: { type: string, format: date-time }
+    ZoneKind:
+      type: string
+      enum: [interference, group_spoof]
+      description: |
+        interference - ГЛОНАСС/GPS interference marked by the dispatcher
+        (reason code GNSS_INTERFERENCE); group_spoof - a confirmed group
+        spoofing suggestion (reason code GNSS_GROUP_SPOOF).
+    ZoneRequest:
+      type: object
+      required: [center, radius_m, from, to, reason]
+      additionalProperties: false
+      properties:
+        kind: { $ref: "#/components/schemas/ZoneKind" }
+        center: { $ref: "#/components/schemas/LatLon" }
+        radius_m: { type: number, minimum: 10, maximum: 100000 }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time, description: After `from`, at most 31 days later. }
+        reason: { type: string, minLength: 1, maxLength: 500, description: Line breaks and tabs are allowed, other control characters are not. }
+    ZoneSuggestion:
+      type: object
+      required: [zone, devices, trip_ids, points]
+      properties:
+        zone: { $ref: "#/components/schemas/InterferenceZone" }
+        devices: { type: array, items: { type: string } }
+        trip_ids: { type: array, items: { type: string } }
+        points: { type: integer }
+        note: { type: string }
+    ZoneList:
+      type: object
+      required: [items, suggestions]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/InterferenceZone" } }
+        suggestions: { type: array, items: { $ref: "#/components/schemas/ZoneSuggestion" } }
+    ZoneChange:
+      type: object
+      required: [zone, revised]
+      properties:
+        zone: { $ref: "#/components/schemas/InterferenceZone" }
+        revised: { type: array, items: { type: string } }
+    AuditRecord:
+      type: object
+      required: [seq, tenant_id, at, actor, role, action]
+      properties:
+        seq: { type: integer }
+        tenant_id: { type: string }
+        at: { type: string, format: date-time }
+        actor: { type: string, description: Key name (or role and key fingerprint); never the key value. }
+        role: { type: string }
+        action: { type: string, enum: [decision.set, decision.revoke, zone.add, zone.remove, recompute.trip, recompute.range, history.reload, access.denied] }
+        trip_id: { type: string }
+        zone_id: { type: string }
+        source_id: { type: string }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        result: { type: string }
+        reason: { type: string }
+        revision: { type: integer }
+        revised: { type: array, items: { type: string } }
+        detail: { type: string }
+    AuditPage:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/AuditRecord" } }
+        next_cursor: { type: string, description: Absent on the last page. }
+    KeyInfo:
+      type: object
+      required: [role, tenant_id, name, permissions]
+      properties:
+        role: { type: string, enum: [dispatcher, manager, engineer, ingest] }
+        tenant_id: { type: string }
+        source_id: { type: string }
+        name: { type: string }
+        permissions:
+          type: array
+          items: { type: string, enum: [advance, audit, decide, ingest, read, recompute, review, self, summary, zones] }
     Error:
       type: object
       required: [code, message]
@@ -565,8 +1196,14 @@ components:
             - UNAUTHENTICATED
             - FORBIDDEN
             - SOURCE_FORBIDDEN
+            - DEVICE_FORBIDDEN
+            - ORIGIN_FORBIDDEN
+            - RATE_LIMITED
             - NOT_FOUND
             - TRIP_NOT_FOUND
+            - TRIP_NOT_EVALUATED
+            - DECISION_NOT_FOUND
+            - ZONE_NOT_FOUND
             - VEHICLE_NOT_FOUND
             - METHOD_NOT_ALLOWED
             - INVALID_JSON
@@ -615,6 +1252,18 @@ components:
         altitude_m: { type: [number, string, "null"], description: Without a datum the altitude is NOT_EVALUATED. }
         event_id: { type: [string, "null"], description: Stable source event id. }
         source_seq: { type: [integer, "null"] }
+        source_kind:
+          type: [string, "null"]
+          enum: [gnss, dead_reckoning, wifi, null]
+          description: |
+            Source of the position: gnss (ГЛОНАСС/GPS, default),
+            dead_reckoning (wheel rotation and inertial sensors from the last
+            trusted fix, for example a Yandex «Компас»-class device) or wifi
+            (Wi-Fi access point base). Alternative positions are evidence
+            only with a declared accuracy_m within the policy limit, and they
+            stay evidence inside GNSS interference zones.
+        accuracy_m: { type: [number, string, "null"], description: Declared horizontal error in metres. }
+        odometer_m: { type: [number, string, "null"], description: Cumulative vehicle odometer in metres; the distance between stops reveals detours (ODOMETER_DETOUR). }
     IngestResult:
       type: object
       required: [accepted, duplicates, conflicts, rejected, live_advanced, revised]
@@ -694,7 +1343,7 @@ components:
         id: { type: string }
         type:
           type: string
-          enum: [OFF_ROUTE, MISSED_STOP, STOP_EARLY, STOP_LATE, CHECKPOINT_MISSED, CHECKPOINT_EARLY, CHECKPOINT_LATE, OBSERVATION_GAP, LINK_OUTAGE, POSITION_SPIKE, SPEED_INVALID, SPEED_SUSPECT, GROSS_POSITION_ERROR, COORD_INVALID, LONG_DWELL]
+          enum: [OFF_ROUTE, MISSED_STOP, STOP_EARLY, STOP_LATE, CHECKPOINT_MISSED, CHECKPOINT_EARLY, CHECKPOINT_LATE, OBSERVATION_GAP, LINK_OUTAGE, POSITION_SPIKE, SPEED_INVALID, SPEED_SUSPECT, GROSS_POSITION_ERROR, COORD_INVALID, LONG_DWELL, GNSS_INTERFERENCE, LOW_ACCURACY, ODOMETER_DETOUR, ROUTE_NOT_COMPLETED]
         trip_id: { type: string }
         start: { $ref: "#/components/schemas/TimeBound" }
         end: { $ref: "#/components/schemas/TimeBound" }
@@ -723,6 +1372,7 @@ components:
         delta_s: { type: integer, description: Actual minus planned, seconds. }
         min_distance_m: { type: number }
         evidence: { type: array, items: { type: string } }
+        method: { type: string, enum: [radius, beacon], description: How the visit is proved; absent when not visited. }
     Coverage:
       type: object
       required: [total_points, usable_points, observed_s, unknown_s, gap_count, first_event_time, last_event_time, last_received_at]
@@ -760,7 +1410,10 @@ components:
         appears, disappears or moves (gap by start and end, dwell by
         start). GPS quality events alone, the input watermark and coverage
         numbers do not create a revision; every revision carries their
-        state at commit time.
+        state at commit time. With a manual decision of the dispatcher in
+        force, `result` is the decision, `manual` describes it and
+        `auto_result` keeps the automatic result; a change of either
+        creates a revision.
       required: [trip_id, tenant_id, pattern_id, plan_version, policy_id, policy_version, algorithm_version, revision, lifecycle, status, result, reason_codes, criterion_a, criterion_b, criterion_c, combined, stop_counts, stops, violations, gaps, dwells, quality_events, coverage, evidence_complete, input_revision, input_watermark, evaluated_at]
       properties:
         trip_id: { type: string }
@@ -793,6 +1446,8 @@ components:
         input_revision: { type: integer }
         input_watermark: { type: string, format: date-time }
         evaluated_at: { type: string, format: date-time }
+        manual: { $ref: "#/components/schemas/ManualDecision" }
+        auto_result: { $ref: "#/components/schemas/Tri" }
     TripView:
       type: object
       required: [trip_id, pattern_id, vehicle_id, lifecycle, status, result, revision, supersedes, evaluated_at, input_revision, input_watermark, coverage, reason_codes, last_event_time, last_received_at, verdict]

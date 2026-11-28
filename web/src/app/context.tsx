@@ -1,25 +1,29 @@
 /**
- * Контексты приложения: сессия (ключ доступа и клиент API) и live-данные
- * потока изменений. LiveProvider держит одно соединение WebSocket на всё
- * приложение, следит за состоянием сети и раз в секунду обновляет "сейчас"
- * для подписей "N с назад".
+ * Контексты приложения: сессия (ключ доступа, клиент API и права роли) и
+ * live-данные потока изменений. LiveProvider держит одно соединение
+ * WebSocket на всё приложение, следит за состоянием сети, раз в секунду
+ * обновляет "сейчас" для подписей "N с назад" и отмечает уведомления
+ * прочитанными.
  */
-import { createContext, useContext, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
 import { ApiClient } from '../api/client';
+import type { Capabilities } from '../auth/role';
 import { initialLiveState, liveReducer, type LiveState } from '../live/store';
 import { StreamConnection } from '../live/stream';
 
-/** Сессия: клиент API и выход. */
+/** Сессия: клиент API, права роли ключа и выход. */
 export interface Session {
   client: ApiClient;
+  caps: Capabilities;
   signOut: () => void;
 }
 
-/** Live-данные: состояние потока, признак сети и текущий момент (мс эпохи). */
+/** Live-данные: состояние потока, признак сети, текущий момент (мс эпохи) и отметка уведомлений прочитанными. */
 export interface Live {
   state: LiveState;
   online: boolean;
   now: number;
+  markNoticesRead: () => void;
 }
 
 const SessionContext = createContext<Session | null>(null);
@@ -112,6 +116,9 @@ export function LiveProvider({ client, children }: { client: ApiClient; children
       conn.current?.online();
     }
   }, [online]);
-  const value = useMemo(() => ({ state, online, now }), [state, online, now]);
+  const markNoticesRead = useCallback(() => {
+    dispatch({ type: 'notices-read', at: Date.now() });
+  }, []);
+  const value = useMemo(() => ({ state, online, now, markNoticesRead }), [state, online, now, markNoticesRead]);
   return <LiveContext.Provider value={value}>{children}</LiveContext.Provider>;
 }

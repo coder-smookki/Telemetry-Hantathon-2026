@@ -21,14 +21,17 @@ import (
 	"transitlab/internal/memstore"
 	"transitlab/internal/policy"
 	"transitlab/internal/ports"
+	"transitlab/internal/routecontrol"
 	"transitlab/internal/telemetry"
 )
 
 // Version - версия логики ядра; входит в AlgorithmVersion вердиктов вместе с
 // версиями контроля трассы и правил качества. Версия 2: кинематический
 // фильтр работает по истории устройства с запасом вокруг окна рейса,
-// вердикт несёт арендатора, ТС и доказательные события.
-const Version = "engine-2"
+// вердикт несёт арендатора, ТС и доказательные события. Версия 3: ручное
+// решение диспетчера накладывается на автоматический расчёт, зоны помех
+// ГЛОНАСС/GPS и посещения Bluetooth-маяков входят в расчёт рейса.
+const Version = "engine-3"
 
 // Виды уведомлений подписчикам.
 const (
@@ -47,7 +50,7 @@ const defaultMaxBurstS = 120.0
 // по умолчанию в единицах MaxBurstS (5 x 120 с = 600 с). Решение фильтра о
 // выбросе у границы окна зависит от длины соседних участков трека, а
 // объединение участков после снятия выброса передаёт эту зависимость
-// дальше. На выгрузке заказчика с артефактами GPS (case2) совпадение с
+// дальше. На выгрузке заказчика с артефактами ГЛОНАСС/GPS (case2) совпадение с
 // фильтром по всему потоку устройства требует запаса больше 240 с, 300 с
 // уже достаточно; 600 с дают двойной запас при ограниченной стоимости
 // пересчёта.
@@ -67,6 +70,10 @@ const outageLimit = 1000
 
 // ErrConfig возвращается New при недопустимой конфигурации плана или политики.
 var ErrConfig = errors.New("engine: invalid configuration")
+
+// errRejected - сообщение не разобрано и считается отклонённым (Rejected),
+// пачка продолжается.
+var errRejected = errors.New("engine: message rejected")
 
 // SourceConfig - настройки источника телематики. TenantID - арендатор
 // сообщений источника без собственного TenantID; Location - часовой пояс
@@ -89,7 +96,9 @@ type SourceConfig struct {
 // кинематический фильтр, секунды (0 - 5 x MaxBurstS, отрицательное - без
 // запаса). NotifyBuffer - ёмкость канала подписчика (0 - 1024).
 // ReviewLimit - наибольшее число наблюдений в очереди разбора одного
-// арендатора (0 - 10000).
+// арендатора (0 - 10000). Zones, Audit и Beacons - хранилища зон помех,
+// журнала аудита и посещений Bluetooth-маяков (nil - memstore); ручные
+// решения диспетчера хранятся в цепочке ревизий (Revisions).
 type Config struct {
 	TenantID         string
 	Plan             domain.Plan
@@ -99,6 +108,9 @@ type Config struct {
 	Ledger           ports.Ledger
 	Observations     ports.ObservationStore
 	Revisions        ports.RevisionStore
+	Zones            ports.ZoneStore
+	Audit            ports.AuditLog
+	Beacons          ports.BeaconStore
 	Clock            func() time.Time
 	MaxBurstS        float64
 	KinematicMarginS float64
@@ -113,21 +125,32 @@ type deviceKey struct {
 // dirtyMark - причины пересчёта рейса: data - новое наблюдение рейса, late
 // - наблюдение старше уже виденного водяного знака рейса, finish -
 // завершение по плановому времени, context - наблюдение того же
-// устройства в запасе окна рейса (контекст кинематического фильтра).
+// устройства в запасе окна рейса (контекст кинематического фильтра),
+// requested - пересчёт по запросу инженера, zone - изменение зон помех.
 type dirtyMark struct {
-	data, late, finish, context bool
+	data, late, finish, context, requested, zone bool
 }
 
 // merge возвращает объединение причин m и o.
 func (m dirtyMark) merge(o dirtyMark) dirtyMark {
-	return dirtyMark{data: m.data || o.data, late: m.late || o.late, finish: m.finish || o.finish, context: m.context || o.context}
+	return dirtyMark{
+		data: m.data || o.data, late: m.late || o.late, finish: m.finish || o.finish, context: m.context || o.context,
+		requested: m.requested || o.requested, zone: m.zone || o.zone,
+	}
 }
 
 // contextOnly сообщает, что рейс отмечен только наблюдением в запасе окна:
 // такая отметка не создаёт первую ревизию рейса, потому что без своих
 // наблюдений контекст фильтра на решение не влияет.
 func (m dirtyMark) contextOnly() bool {
-	return m.context && !m.data && !m.late && !m.finish
+	return m.context && !m.data && !m.late && !m.finish && !m.requested && !m.zone
+}
+
+// withoutOwnData сообщает, что рейс отмечен без новых данных и без
+// завершения (пересчёт по запросу, зона помех, контекст): такая отметка не
+// создаёт первую ревизию рейса без собственных наблюдений.
+func (m dirtyMark) withoutOwnData() bool {
+	return !m.data && !m.late && !m.finish
 }
 
 // Engine - реализация ports.Engine. Методы безопасны для конкурентного
@@ -147,9 +170,14 @@ type Engine struct {
 	trips     map[string]domain.TripInstance
 	order     []string
 
-	ledger ports.Ledger
-	store  ports.ObservationStore
-	revs   ports.RevisionStore
+	ledger  ports.Ledger
+	store   ports.ObservationStore
+	revs    ports.RevisionStore
+	zones   ports.ZoneStore
+	audit   ports.AuditLog
+	beacons ports.BeaconStore
+	loc     *time.Location
+	stopOf  map[string]string
 
 	mu        sync.Mutex
 	live      map[deviceKey]ports.LivePosition
@@ -163,14 +191,22 @@ type Engine struct {
 	outageSeq map[deviceKey]int
 	tripLocks map[string]*sync.Mutex
 
+	zoneCache  []domain.InterferenceZone
+	zoneLoaded bool
+	zoneGen    uint64
+
+	suggestMu    sync.Mutex
+	suggestAt    time.Time
+	suggestFound []routecontrol.SpoofSuggestion
+
 	reviewMu    sync.Mutex
 	review      map[string]*reviewQueue
 	reviewLimit int
 
 	subMu   sync.Mutex
-	subs    map[int]chan ports.Notification
+	subs    map[int]subscription
 	nextSub int
-	seq     uint64
+	seqs    map[string]uint64
 	dropped int64
 }
 
@@ -196,6 +232,11 @@ func New(cfg Config) (*Engine, error) {
 		ledger:      cfg.Ledger,
 		store:       cfg.Observations,
 		revs:        cfg.Revisions,
+		zones:       cfg.Zones,
+		audit:       cfg.Audit,
+		beacons:     cfg.Beacons,
+		loc:         planLocation(cfg.Plan.Timezone),
+		stopOf:      map[string]string{},
 		live:        map[deviceKey]ports.LivePosition{},
 		lastRecv:    map[deviceKey]time.Time{},
 		outages:     map[deviceKey][]domain.Event{},
@@ -207,7 +248,8 @@ func New(cfg Config) (*Engine, error) {
 		review:      map[string]*reviewQueue{},
 		reviewLimit: cfg.ReviewLimit,
 		tripLocks:   map[string]*sync.Mutex{},
-		subs:        map[int]chan ports.Notification{},
+		subs:        map[int]subscription{},
+		seqs:        map[string]uint64{},
 	}
 	e.idle = sync.NewCond(&e.mu)
 	if e.tenant == "" {
@@ -243,6 +285,15 @@ func New(cfg Config) (*Engine, error) {
 	if e.revs == nil {
 		e.revs = memstore.NewRevisions()
 	}
+	if e.zones == nil {
+		e.zones = memstore.NewZones()
+	}
+	if e.audit == nil {
+		e.audit = memstore.NewAudit()
+	}
+	if e.beacons == nil {
+		e.beacons = memstore.NewBeacons()
+	}
 	for _, p := range cfg.Plan.Patterns {
 		line, err := geo.NewPolyline(p.Shape)
 		if err != nil {
@@ -253,6 +304,11 @@ func New(cfg Config) (*Engine, error) {
 		}
 		e.patterns[p.PatternID] = p
 		e.lines[p.PatternID] = line
+		for _, st := range p.Stops {
+			if _, seen := e.stopOf[st.BeaconID]; st.BeaconID != "" && !seen {
+				e.stopOf[st.BeaconID] = st.StopID
+			}
+		}
 	}
 	for _, t := range cfg.Plan.Trips {
 		if _, ok := e.patterns[t.PatternID]; !ok {
@@ -304,6 +360,23 @@ func (e *Engine) Ingest(ctx context.Context, msgs []ports.RawMessage, receivedAt
 	for _, m := range msgs {
 		if err := ctx.Err(); err != nil {
 			return res, err
+		}
+		if m.Format == telemetry.FormatBeaconJSON {
+			outcome, ids, err := e.ingestBeacon(ctx, m, receivedAt)
+			switch {
+			case errors.Is(err, errRejected):
+				res.Rejected++
+			case err != nil:
+				return res, err
+			case outcome == ports.LedgerDuplicate:
+				res.Duplicates++
+			default:
+				res.Accepted++
+				for _, id := range ids {
+					marked[id], planTenant = true, true
+				}
+			}
+			continue
 		}
 		p, err := e.parse(m, receivedAt)
 		if err != nil {

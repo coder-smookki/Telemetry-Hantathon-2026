@@ -3,6 +3,7 @@ package api
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -11,15 +12,19 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"time"
 
 	"transitlab/internal/ports"
 )
 
 // Форматы сырых сообщений, передаваемых ядру (см. ports.RawMessage):
-// объект формата точки и строка CSV профиля CTRL-RZV вместе с заголовком.
+// объект формата точки, строка CSV профиля CTRL-RZV вместе с заголовком и
+// посещение остановки по Bluetooth-маяку {device_id, beacon_id,
+// event_time}.
 const (
 	FormatPointJSON  = "point-json"
 	FormatCtrlCSVRow = "ctrl-csv-row"
+	FormatBeaconJSON = "beacon-json"
 )
 
 // Типы содержимого тела POST /api/v1/telemetry.
@@ -36,16 +41,37 @@ const maxLineBytes = 1 << 20
 var ctrlColumns = []string{"DeviceCode", "Longitude", "Latitude", "Speed", "Course", "DeviceTime"}
 
 // handleIngest принимает пачку телематики: JSON-массив объектов формата
-// точки, NDJSON или CSV профиля CTRL-RZV с заголовком. Арендатор берётся из
-// ключа, source_id - из параметра запроса или из ключа. Структурно
-// некорректное тело отклоняется целиком (400, 413, 415) до вызова ядра;
-// проверку полей выполняет ядро. Успешный приём - 202 с ports.IngestResult;
-// ошибка ядра - 503 INGEST_UNAVAILABLE с Retry-After, пачка не принята.
+// точки или посещения маяка, NDJSON или CSV профиля CTRL-RZV с заголовком.
+// Арендатор берётся из ключа, source_id - из параметра запроса или из
+// ключа. Параметр format (point-json или beacon-json) задаёт формат всех
+// записей JSON; без него запись с полем beacon_id - посещение маяка, иначе
+// точка. Структурно некорректное тело отклоняется целиком (400, 413, 415)
+// до вызова ядра; проверку полей выполняет ядро. Запись устройства, не
+// зарегистрированного за источником ключа (Key.Devices), отклоняет всю
+// пачку до вызова ядра: 403 DEVICE_FORBIDDEN с номером записи и запись
+// отказа в журнале аудита. Успешный приём - 202 с ports.IngestResult;
+// запись больше предела транспорта (ports.ErrRecordTooLarge, режим
+// брокера) - 413 RECORD_TOO_LARGE без повтора; иная ошибка ядра - 503
+// INGEST_UNAVAILABLE с Retry-After, пачка не принята. Приём ключом
+// инженера - загрузка истории: она записывается в журнал аудита (источник
+// и итог приёма). До чтения тела занимается место в счётчиках пачек в
+// обработке (Options.MaxIngestPerKey и MaxIngest; сверх них - 429
+// RATE_LIMITED или 503 INGEST_UNAVAILABLE с Retry-After), после чтения ключ
+// расходует по маркеру частоты за каждые полные 64 КиБ тела; пачка больше
+// maxBeaconRecords посещений маяков - 413 TOO_MANY_RECORDS.
 func (s *server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	k, _ := keyFrom(r.Context())
 	sourceID, rerr := resolveSource(k, r.URL.Query().Get("source_id"))
 	if rerr != nil {
+		if rerr.code == CodeSourceForbidden {
+			s.denied(r, k, "key is bound to source "+k.SourceID)
+		}
 		writeRequestError(w, rerr)
+		return
+	}
+	forced := r.URL.Query().Get("format")
+	if forced != "" && forced != FormatPointJSON && forced != FormatBeaconJSON {
+		writeError(w, http.StatusBadRequest, CodeInvalidParameter, "format must be point-json or beacon-json")
 		return
 	}
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -53,7 +79,15 @@ func (s *server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnsupportedMediaType, CodeUnsupportedMedia, "Content-Type must be application/json, application/x-ndjson or text/csv")
 		return
 	}
-	body := http.MaxBytesReader(w, r.Body, s.opts.MaxBodyBytes)
+	release, scope := s.ingests.acquire(k.TenantID, keySlot(k))
+	if release == nil {
+		writeBusy(w, scope, CodeIngestUnavailable, "telemetry batches")
+		return
+	}
+	defer release()
+	counted := &countingReader{r: http.MaxBytesReader(w, r.Body, s.opts.MaxBodyBytes)}
+	defer s.chargeBody(r, counted)
+	body := io.Reader(counted)
 	var payloads [][]byte
 	format := FormatPointJSON
 	lim := recordLimits{maxRecords: s.opts.MaxRecords, maxBytes: s.opts.MaxRecordBytes}
@@ -63,6 +97,10 @@ func (s *server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	case MediaNDJSON, "application/ndjson", "application/jsonl":
 		payloads, rerr = readNDJSON(body, lim)
 	case MediaCSV:
+		if forced != "" {
+			writeError(w, http.StatusBadRequest, CodeInvalidParameter, "format applies to JSON bodies only")
+			return
+		}
 		format = FormatCtrlCSVRow
 		payloads, rerr = readCtrlCSV(body, lim)
 	default:
@@ -78,10 +116,31 @@ func (s *server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	msgs := make([]ports.RawMessage, len(payloads))
+	beacons := 0
 	for i, p := range payloads {
-		msgs[i] = ports.RawMessage{TenantID: k.TenantID, SourceID: sourceID, Format: format, Payload: p}
+		f := format
+		if format == FormatPointJSON {
+			f = jsonFormat(p, forced)
+		}
+		if f == FormatBeaconJSON {
+			if beacons++; beacons > maxBeaconRecords {
+				writeError(w, http.StatusRequestEntityTooLarge, CodeTooManyRecords, fmt.Sprintf("batch exceeds %d beacon visits", maxBeaconRecords))
+				return
+			}
+		}
+		if device, ok := recordDevice(f, p); ok && !k.allowsDevice(device) {
+			s.denied(r, k, "device is not registered to source "+sourceID)
+			writeError(w, http.StatusForbidden, CodeDeviceForbidden, fmt.Sprintf("record %d: device is not registered to source %s for this API key", i, sourceID))
+			return
+		}
+		msgs[i] = ports.RawMessage{TenantID: k.TenantID, SourceID: sourceID, Format: f, Payload: p}
 	}
 	res, err := s.engine.Ingest(r.Context(), msgs, s.opts.Now().UTC())
+	if errors.Is(err, ports.ErrRecordTooLarge) {
+		s.log.Warn("api: record over the transport limit", "tenant", k.TenantID, "source", sourceID, "records", len(msgs), "error", err)
+		writeError(w, http.StatusRequestEntityTooLarge, CodeRecordTooLarge, strings.TrimPrefix(err.Error(), ports.ErrRecordTooLarge.Error()+": "))
+		return
+	}
 	if err != nil {
 		s.log.Error("api: ingest failed", "tenant", k.TenantID, "source", sourceID, "records", len(msgs), "error", err)
 		w.Header().Set("Retry-After", "1")
@@ -94,7 +153,106 @@ func (s *server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	if res.Revised == nil {
 		res.Revised = []string{}
 	}
+	if k.Role.canonical() == RoleEngineer {
+		a := actor(k)
+		rec := ports.AuditRecord{TenantID: k.TenantID, Actor: a.ID, Role: a.Role, Action: ports.AuditHistoryReload, SourceID: sourceID, Revised: res.Revised, Detail: reloadDetail(media, len(msgs), res)}
+		actx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), auditWriteTimeout)
+		if _, err := s.engine.RecordAudit(actx, rec); err != nil {
+			s.log.Error("api: audit of history reload failed", "tenant", k.TenantID, "source", sourceID, "error", err)
+		}
+		cancel()
+	}
 	writeJSON(w, http.StatusAccepted, res)
+}
+
+// auditWriteTimeout - срок записи аудита после принятого изменения: запись
+// идёт с контекстом, который не отменяется вместе с запросом.
+const auditWriteTimeout = 5 * time.Second
+
+// countingReader считает байты, прочитанные из r.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// chargeBody списывает с ведра частоты ключа запроса по маркеру за каждые
+// полные ingestTokenBytes прочитанного тела.
+func (s *server) chargeBody(r *http.Request, body *countingReader) {
+	if d, ok := digestFrom(r.Context()); ok {
+		s.limits.charge(d, float64(body.n/ingestTokenBytes))
+	}
+}
+
+// jsonFormat возвращает формат записи JSON p: forced, если задан, иначе
+// beacon-json для объекта с полем beacon_id и point-json для остальных.
+func jsonFormat(p []byte, forced string) string {
+	if forced != "" {
+		return forced
+	}
+	var probe struct {
+		BeaconID json.RawMessage `json:"beacon_id"`
+	}
+	if json.Unmarshal(p, &probe) == nil && probe.BeaconID != nil {
+		return FormatBeaconJSON
+	}
+	return FormatPointJSON
+}
+
+// recordDevice возвращает идентификатор устройства записи p формата
+// format так же, как его прочитает ядро: vehicle_id точки point-json и
+// device_id посещения beacon-json (разбор encoding/json, пробелы по краям
+// отбрасываются), DeviceCode строки CSV профиля CTRL-RZV (последняя
+// колонка с этим именем в заголовке, пробелы по краям отбрасываются).
+// Второе значение false, если устройство прочитать нельзя: такую запись
+// ядро отклоняет при разборе, поэтому она не может попасть в данные
+// устройства.
+func recordDevice(format string, p []byte) (string, bool) {
+	switch format {
+	case FormatPointJSON:
+		var w struct {
+			VehicleID string `json:"vehicle_id"`
+		}
+		if json.Unmarshal(p, &w) != nil {
+			return "", false
+		}
+		d := strings.TrimSpace(w.VehicleID)
+		return d, d != ""
+	case FormatBeaconJSON:
+		var w struct {
+			DeviceID string `json:"device_id"`
+		}
+		if json.Unmarshal(p, &w) != nil {
+			return "", false
+		}
+		d := strings.TrimSpace(w.DeviceID)
+		return d, d != ""
+	case FormatCtrlCSVRow:
+		cr := csv.NewReader(bytes.NewReader(bytes.TrimPrefix(p, []byte("\ufeff"))))
+		cr.TrimLeadingSpace = true
+		cr.FieldsPerRecord = -1
+		recs, err := cr.ReadAll()
+		if err != nil || len(recs) != 2 {
+			return "", false
+		}
+		col := -1
+		for i, h := range recs[0] {
+			if strings.TrimSpace(h) == "DeviceCode" {
+				col = i
+			}
+		}
+		if col < 0 || col >= len(recs[1]) {
+			return "", false
+		}
+		d := strings.TrimSpace(recs[1][col])
+		return d, d != ""
+	}
+	return "", false
 }
 
 // resolveSource выбирает source_id пачки: ключ, закреплённый за источником,

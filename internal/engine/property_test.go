@@ -82,7 +82,7 @@ func eventfulDay(seed uint64, withIDs bool) ([]point, []ports.RawMessage) {
 // решение, не создаёт ревизию, а событие trip.revised несёт номер ревизии.
 func TestNoRevisionOnWatermarkOnly(t *testing.T) {
 	h := newHarness(t)
-	sub, err := h.eng.Subscribe(t.Context())
+	sub, err := h.eng.Subscribe(t.Context(), tenant)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -133,7 +133,11 @@ func newEnv(t *testing.T, fleet busload.Fleet) *env {
 
 func (e *env) connect() (*nats.Conn, jetstream.JetStream) {
 	e.t.Helper()
-	nc, err := nats.Connect(natsURL)
+	auth, err := bus.AuthOptions(natsURL, os.Getenv)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	nc, err := nats.Connect(natsURL, auth...)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -734,5 +738,53 @@ func TestRelayFanOutDedup(t *testing.T) {
 	}
 	if n := e.count("SELECT count(*) FROM outbox WHERE published_at IS NULL"); n != 0 {
 		t.Fatalf("unpublished outbox rows: %d", n)
+	}
+}
+
+// TestBeaconVisitReachesTripInBusMode проверяет посещение маяка в режиме
+// брокера: сообщение beacon-json не уходит в мёртвые письма, посещение
+// сохраняется в beacon_visits, остановка рейса получает способ посещения
+// "beacon" без спутниковых точек; повторная публикация того же посещения
+// не создаёт вторую строку.
+func TestBeaconVisitReachesTripInBusMode(t *testing.T) {
+	fleet := pastFleet(1, 0)
+	e := newEnv(t, fleet)
+	plan := fleet.Plan()
+	plan.Patterns[0].Stops[2].BeaconID = "BCN-IT-3"
+	raw, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.planPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trip := plan.Trips[0]
+	at := trip.PlannedStart.Add(time.Duration(*plan.Patterns[0].Stops[2].PlannedOffsetS) * time.Second)
+	msg := ports.RawMessage{TenantID: itTenant, SourceID: itSource, Format: "beacon-json",
+		Payload: []byte(fmt.Sprintf(`{"device_id":%q,"beacon_id":"BCN-IT-3","event_time":%q}`, trip.VehicleID, at.Format(time.RFC3339)))}
+	w := e.start(hooks{}, nil)
+	e.publishRaw([]ports.RawMessage{msg}, time.Now().UTC())
+	e.waitIdle(60 * time.Second)
+	e.publishRaw([]ports.RawMessage{msg}, time.Now().UTC().Add(time.Second))
+	e.waitIdle(60 * time.Second)
+	if err := w.stop(t); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.count("SELECT count(*) FROM beacon_visits WHERE beacon_id = 'BCN-IT-3'"); n != 1 {
+		t.Fatalf("beacon visits stored = %d, want 1", n)
+	}
+	nc, js := e.connect()
+	defer nc.Close()
+	if stream, err := js.Stream(context.Background(), e.topo.DeadStream); err == nil {
+		if info, err := stream.Info(context.Background()); err != nil || info.State.Msgs != 0 {
+			t.Fatalf("dead letters = %+v, %v; want none", info.State, err)
+		}
+	}
+	v, ok, err := e.st.Latest(context.Background(), itTenant, trip.TripID)
+	if err != nil || !ok || len(v.Stops) < 3 {
+		t.Fatalf("latest revision of %s: ok=%v err=%v stops=%d", trip.TripID, ok, err, len(v.Stops))
+	}
+	if s := v.Stops[2]; s.Method != domain.VisitByBeacon || s.ActualTime == nil || !s.ActualTime.Equal(at) {
+		t.Fatalf("stop 3 = %+v", s)
 	}
 }

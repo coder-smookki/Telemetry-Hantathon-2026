@@ -83,8 +83,8 @@ func TestOpenAPICoversRoutes(t *testing.T) {
 		t.Error("security scheme ApiKeyHeader is missing")
 	}
 	codes := []string{
-		CodeUnauthenticated, CodeForbidden, CodeSourceForbidden, CodeNotFound, CodeTripNotFound,
-		CodeVehicleNotFound, CodeMethodNotAllowed, CodeInvalidJSON, CodeInvalidCSV, CodeMissingColumn,
+		CodeUnauthenticated, CodeForbidden, CodeSourceForbidden, CodeDeviceForbidden, CodeOriginForbidden, CodeRateLimited, CodeNotFound, CodeTripNotFound,
+		CodeTripNotEvaluated, CodeDecisionNotFound, CodeZoneNotFound, CodeVehicleNotFound, CodeMethodNotAllowed, CodeInvalidJSON, CodeInvalidCSV, CodeMissingColumn,
 		CodeEmptyBatch, CodeMissingSource, CodeInvalidParameter, CodeInvalidCursor, CodePayloadTooLarge,
 		CodeTooManyRecords, CodeRecordTooLarge, CodeUnsupportedMedia, CodeTimeout, CodeIngestUnavailable, CodeStreamUnavailable, CodeNotSupported,
 		CodeNotReady, CodeInternal,
@@ -101,6 +101,7 @@ func TestOpenAPICoversRoutes(t *testing.T) {
 		domain.EventCheckpointMissed, domain.EventCheckpointEarly, domain.EventCheckpointLate,
 		domain.EventObservationGap, domain.EventLinkOutage, domain.EventPositionSpike, domain.EventSpeedInvalid,
 		domain.EventSpeedSuspect, domain.EventGrossPosition, domain.EventCoordInvalid, domain.EventLongDwell,
+		domain.EventGNSSInterference, domain.EventLowAccuracy, domain.EventOdometerDetour, domain.EventRouteIncomplete,
 	} {
 		events = append(events, string(e))
 	}

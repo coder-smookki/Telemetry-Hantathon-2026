@@ -41,7 +41,7 @@ func openStores(ctx context.Context, cfg config, logger *slog.Logger) (storeSet,
 	}
 	st := postgres.New(pool)
 	return storeSet{
-		Ledger: st, Observations: st, Revisions: st,
+		Ledger: st, Observations: st, Revisions: st, Zones: st, Audit: st, Beacons: st,
 		Ready:      func(ctx context.Context) error { return pool.Ping(ctx) },
 		Close:      pool.Close,
 		Kind:       "postgres",

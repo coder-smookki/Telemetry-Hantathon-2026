@@ -16,11 +16,21 @@ import (
 	"transitlab/internal/sim"
 )
 
-// Ключи доступа испытательного сервера и его арендатор.
+// Ключи доступа испытательного сервера и его арендатор: диспетчер,
+// руководитель (прежнее имя роли viewer) и инженер данных.
 const (
 	StandDispatcherKey = "e2e-dispatcher-key-0001"
 	StandViewerKey     = "e2e-viewer-key-000000001"
+	StandEngineerKey   = "e2e-engineer-key-0000001"
 	StandTenant        = engine.DefaultTenant
+)
+
+// Предел частоты запросов ключа испытательного сервера: стенд проигрывает
+// часы телематики за секунды, поэтому предел выше предела службы по
+// умолчанию (api.DefaultRateLimit), но ограничение остаётся включённым.
+const (
+	standRateLimit = 20_000.0
+	standRateBurst = 40_000
 )
 
 // ManualClock - часы испытательного стенда. Доставка выставляет их на
@@ -52,8 +62,8 @@ func (c *ManualClock) Set(t time.Time) {
 }
 
 // Stand - испытательный сервер в процессе: ядро и обработчик API на
-// httptest.Server с часами Clock и ключами StandDispatcherKey и
-// StandViewerKey. Close останавливает сервер.
+// httptest.Server с часами Clock и ключами StandDispatcherKey,
+// StandViewerKey и StandEngineerKey. Close останавливает сервер.
 type Stand struct {
 	Server *httptest.Server
 	Engine *engine.Engine
@@ -72,10 +82,12 @@ func NewStand(p domain.Plan, pol domain.Policy, clock *ManualClock, sources map[
 	ctx, cancel := context.WithCancel(context.Background())
 	h := api.New(eng, api.Options{
 		Keys: map[string]api.Key{
-			StandDispatcherKey: {Role: api.RoleDispatcher, TenantID: StandTenant},
+			StandDispatcherKey: {Role: api.RoleDispatcher, TenantID: StandTenant, Name: "e2e-dispatcher"},
 			StandViewerKey:     {Role: api.RoleViewer, TenantID: StandTenant},
+			StandEngineerKey:   {Role: api.RoleEngineer, TenantID: StandTenant, Name: "e2e-engineer"},
 		},
 		Now: clock.Now, BaseContext: ctx, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		RateLimit: standRateLimit, RateBurst: standRateBurst,
 	})
 	return &Stand{Server: httptest.NewServer(h), Engine: eng, Clock: clock, cancel: cancel}, nil
 }
@@ -91,8 +103,13 @@ func (s *Stand) AdvanceAt(t time.Time) time.Time {
 	return s.Clock.Now()
 }
 
-// Client возвращает клиент сервера стенда с ключом диспетчера.
-func (s *Stand) Client() *Client { return NewClient(s.Server.URL, StandDispatcherKey) }
+// Client возвращает клиент сервера стенда: телематику передаёт ключом
+// инженера (роль с правом приёма), остальные запросы - ключом диспетчера.
+func (s *Stand) Client() *Client {
+	c := NewClient(s.Server.URL, StandDispatcherKey)
+	c.IngestKey = StandEngineerKey
+	return c
+}
 
 // Close останавливает сервер стенда и подписки API.
 func (s *Stand) Close() {
