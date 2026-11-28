@@ -117,7 +117,7 @@ func TestStreamIntoAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	const key = "ingest-key-0123456789"
-	h := api.New(eng, api.Options{Keys: map[string]api.Key{key: {Role: api.RoleIngest, TenantID: "sim-tenant", SourceID: "sim"}}, Now: clock})
+	h := api.New(eng, api.Options{Keys: map[string]api.Key{key: {Role: api.RoleIngest, TenantID: "sim-tenant", SourceID: "sim", Devices: []string{"SYN-V*"}}}, Now: clock})
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 	dir := t.TempDir()

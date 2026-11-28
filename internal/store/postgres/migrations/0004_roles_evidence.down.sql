@@ -1,0 +1,10 @@
+DROP TABLE audit_log;
+DROP TABLE beacon_visits;
+DROP TABLE interference_zones;
+DROP INDEX verdict_revisions_manual_idx;
+ALTER TABLE verdict_revisions DROP CONSTRAINT verdict_revisions_manual;
+ALTER TABLE verdict_revisions DROP COLUMN decided_by;
+ALTER TABLE verdict_revisions DROP COLUMN auto_result;
+ALTER TABLE verdict_revisions DROP COLUMN manual_result;
+ALTER TABLE observations DROP COLUMN odometer_m;
+ALTER TABLE observations DROP COLUMN source_kind;

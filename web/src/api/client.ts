@@ -4,10 +4,10 @@
  * машинным кодом из тела {code, message}. Отсутствие сети - ApiError с
  * видом "offline", чтобы интерфейс показал отдельное состояние.
  */
-import type { ApiErrorBody, LatLon, RevisionList, RoutePattern, Track, TripCard, TripPage, VehicleList } from './types';
+import type { ApiErrorBody, AuditPage, AuditRecord, LatLon, ManualResult, RevisionList, RoutePattern, ServerDaySummary, Track, TripCard, TripPage, RangeRecomputeResult, TripRecomputeResult, VehicleList, WhoAmI, ZoneChange, ZoneInput, ZoneList, ZoneSuggestion } from './types';
 
 /** Вид ошибки для выбора состояния экрана. */
-export type ApiErrorKind = 'unauthenticated' | 'forbidden' | 'not-found' | 'offline' | 'unavailable' | 'bad-request' | 'server';
+export type ApiErrorKind = 'unauthenticated' | 'forbidden' | 'not-found' | 'conflict' | 'offline' | 'unavailable' | 'rate-limited' | 'bad-request' | 'server';
 
 /** Ошибка вызова API: вид, HTTP-статус (0 без ответа), код и сообщение сервера. */
 export class ApiError extends Error {
@@ -35,6 +35,12 @@ export function kindForStatus(status: number): ApiErrorKind {
   if (status === 404) {
     return 'not-found';
   }
+  if (status === 409) {
+    return 'conflict';
+  }
+  if (status === 429) {
+    return 'rate-limited';
+  }
   if (status === 503) {
     return 'unavailable';
   }
@@ -56,10 +62,14 @@ export function errorMessage(err: unknown): string {
       return 'У этого ключа нет прав на просмотр рейсов и ТС.';
     case 'not-found':
       return 'Запрошенные данные не найдены.';
+    case 'conflict':
+      return 'Состояние на сервере уже изменилось. Обновите данные и повторите.';
     case 'offline':
       return 'Нет связи с сервером. Проверьте подключение к сети.';
     case 'unavailable':
       return 'Сервер временно не отвечает. Повторите позже.';
+    case 'rate-limited':
+      return 'Слишком много запросов с этим ключом. Повторите через несколько секунд.';
     case 'bad-request':
       return `Сервер отклонил запрос (${err.code}).`;
     default:
@@ -99,14 +109,34 @@ export class ApiClient {
   }
 
   /** Выполняет GET path и возвращает JSON ответа; ошибки - ApiError. */
-  async get<T>(path: string, signal?: AbortSignal): Promise<T> {
+  get<T>(path: string, signal?: AbortSignal): Promise<T> {
+    return this.request<T>('GET', path, undefined, signal);
+  }
+
+  /** Выполняет POST path с телом body в JSON; ответ без тела даёт null. */
+  post<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+    return this.request<T>('POST', path, body, signal);
+  }
+
+  /** Выполняет DELETE path; ответ без тела даёт null. */
+  delete<T>(path: string, signal?: AbortSignal): Promise<T> {
+    return this.request<T>('DELETE', path, undefined, signal);
+  }
+
+  /** Запрос method к path с необязательным телом body в JSON; ошибки - ApiError. */
+  private async request<T>(method: 'GET' | 'POST' | 'DELETE', path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+    const headers: Record<string, string> = { 'X-API-Key': this.apiKey, Accept: 'application/json' };
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
     let res: Response;
     try {
       res = await this.fetcher(`${this.baseUrl}${path}`, {
-        method: 'GET',
-        headers: { 'X-API-Key': this.apiKey, Accept: 'application/json' },
+        method,
+        headers,
         cache: 'no-store',
         signal,
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       });
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -115,13 +145,17 @@ export class ApiClient {
       throw new ApiError('offline', 0, 'NETWORK', 'network request failed');
     }
     if (!res.ok) {
-      const body = await res.json().then(
+      const errBody = await res.json().then(
         (b: unknown) => (typeof b === 'object' && b !== null ? (b as Partial<ApiErrorBody>) : {}),
         (): Partial<ApiErrorBody> => ({}),
       );
-      throw new ApiError(kindForStatus(res.status), res.status, body.code ?? `HTTP_${res.status}`, body.message ?? res.statusText);
+      throw new ApiError(kindForStatus(res.status), res.status, errBody.code ?? `HTTP_${res.status}`, errBody.message ?? res.statusText);
     }
-    return (await res.json()) as T;
+    if (res.status === 204) {
+      return null as T;
+    }
+    const text = await res.text();
+    return (text.trim() === '' ? null : JSON.parse(text)) as T;
   }
 
   /** Страница списка рейсов по фильтру f после курсора cursor. */
@@ -168,6 +202,59 @@ export class ApiClient {
     return this.get<Track>(`/api/v1/trips/${encodeURIComponent(tripId)}/track`, signal);
   }
 
+  /** Роль, арендатор, имя и права ключа (GET /api/v1/me). */
+  me(signal?: AbortSignal): Promise<WhoAmI> {
+    return this.get<WhoAmI>('/api/v1/me', signal);
+  }
+
+  /** Ручное решение диспетчера result с причиной reason: новая ревизия рейса. */
+  decide(tripId: string, result: ManualResult, reason: string, signal?: AbortSignal): Promise<unknown> {
+    return this.post<unknown>(`/api/v1/trips/${encodeURIComponent(tripId)}/decision`, { result, reason }, signal);
+  }
+
+  /** Отмена ручного решения: рейс возвращается к автоматическому итогу. */
+  revokeDecision(tripId: string, signal?: AbortSignal): Promise<unknown> {
+    return this.delete<unknown>(`/api/v1/trips/${encodeURIComponent(tripId)}/decision`, signal);
+  }
+
+  /** Пересчёт решения рейса по всей истории наблюдений (инженер данных). */
+  recomputeTrip(tripId: string, signal?: AbortSignal): Promise<TripRecomputeResult | null> {
+    return this.post<TripRecomputeResult | null>(`/api/v1/trips/${encodeURIComponent(tripId)}/recompute`, undefined, signal);
+  }
+
+  /** Пересчёт решений рейсов в интервале [from, to] (инженер данных), например после загрузки поздней истории. */
+  recomputeRange(from: string, to: string, signal?: AbortSignal): Promise<RangeRecomputeResult | null> {
+    return this.post<RangeRecomputeResult | null>('/api/v1/recompute', { from, to }, signal);
+  }
+
+  /** Сводка за дату date (ГГГГ-ММ-ДД) по последним ревизиям рейсов. */
+  summary(date: string, signal?: AbortSignal): Promise<ServerDaySummary> {
+    return this.get<ServerDaySummary>(`/api/v1/summary?date=${encodeURIComponent(date)}`, signal);
+  }
+
+  /** Зоны помех ГЛОНАСС/GPS арендатора ключа и предложения системы (групповая подмена). */
+  async zones(signal?: AbortSignal): Promise<ZoneList> {
+    const body = await this.get<unknown>('/api/v1/zones', signal);
+    const suggestions = typeof body === 'object' && body !== null && 'suggestions' in body && Array.isArray(body.suggestions) ? (body.suggestions as ZoneSuggestion[]) : [];
+    return { items: listItems(body), suggestions };
+  }
+
+  /** Создаёт зону помех; ответ - зона и пересчитанные рейсы. */
+  createZone(input: ZoneInput, signal?: AbortSignal): Promise<ZoneChange | null> {
+    return this.post<ZoneChange | null>('/api/v1/zones', input, signal);
+  }
+
+  /** Удаляет зону помех id. */
+  async deleteZone(id: string, signal?: AbortSignal): Promise<void> {
+    await this.delete<unknown>(`/api/v1/zones/${encodeURIComponent(id)}`, signal);
+  }
+
+  /** Последние limit записей журнала действий, от новых к старым (order=desc). */
+  async audit(limit = 200, signal?: AbortSignal): Promise<AuditRecord[]> {
+    const page = await this.get<AuditPage>(`/api/v1/audit?order=desc&limit=${String(limit)}`, signal);
+    return page.items;
+  }
+
   /** Адрес потока изменений WebSocket с ключом в параметре api_key и курсором cursor. */
   streamUrl(location: { protocol: string; host: string }, cursor?: string): string {
     const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -192,4 +279,46 @@ export function validLatLon(p: LatLon | null | undefined): p is LatLon {
   }
   const ok = Number.isFinite(p.lat) && Number.isFinite(p.lon) && Math.abs(p.lat) <= 90 && Math.abs(p.lon) <= 180;
   return ok && !(p.lat === 0 && p.lon === 0);
+}
+
+/** Элементы списка из ответа: массив или объект с полем items; иначе пустой список. */
+export function listItems<T>(body: unknown): T[] {
+  if (Array.isArray(body)) {
+    return body as T[];
+  }
+  if (typeof body === 'object' && body !== null && 'items' in body && Array.isArray(body.items)) {
+    return body.items as T[];
+  }
+  return [];
+}
+
+/**
+ * Сообщение для человека об ошибке действия (решение, пересчёт, зона) по
+ * коду ошибки сервера: 409 сервер отдаёт только с кодами NOT_SUPPORTED
+ * (режим, в котором пересчёты и зоны выполняет рабочий процесс приёма) и
+ * TRIP_NOT_EVALUATED (у рейса ещё нет оценки); отклонённые параметры -
+ * русский текст без сообщения сервера.
+ */
+export function actionErrorMessage(err: unknown): string {
+  if (err instanceof ApiError) {
+    switch (err.code) {
+      case 'NOT_SUPPORTED':
+        return 'В этом режиме сервера пересчёты и зоны помех выполняет рабочий процесс приёма данных: действие здесь недоступно.';
+      case 'TRIP_NOT_EVALUATED':
+        return 'У рейса ещё нет оценки: ручное решение можно принять после первого расчёта.';
+      case 'INVALID_PARAMETER':
+        return 'Сервер не принял данные формы: проверьте причину (до 500 символов, без служебных символов) и остальные поля.';
+    }
+    switch (err.kind) {
+      case 'forbidden':
+        return 'Роль вашего ключа не позволяет выполнить это действие.';
+      case 'bad-request':
+        return 'Сервер не принял запрос: проверьте поля формы и повторите.';
+      case 'conflict':
+        return 'Сервер не может выполнить действие в текущем состоянии рейса. Обновите карточку и повторите.';
+      default:
+        return errorMessage(err);
+    }
+  }
+  return errorMessage(err);
 }

@@ -71,21 +71,46 @@ func returnedFast(pts []domain.Observation, prev, next int, gapS, vmaxMps float6
 	return path/total > vmaxMps
 }
 
+// qualityMarks - наблюдения окна рейса, исключённые контролем трассы, по
+// идентификатору события: отлёт с невозможным возвратом, грубая ошибка
+// положения, спутниковая точка в зоне помех (значение - код причины зоны) и
+// альтернативная точка с недостаточной точностью или с кругом погрешности,
+// пересекающим порог схода.
+type qualityMarks struct {
+	excursion map[string]bool
+	gross     map[string]bool
+	zoned     map[string]string
+	imprecise map[string]bool
+	ambiguous map[string]bool
+}
+
 // qualityEvents строит события качества GPS по наблюдениям окна рейса
 // (в порядке времени измерения): по одному событию на каждый эпизод одного
 // вида нарушения - выброс положения (кинематический или отлёт с невозможным
 // возвратом), грубая ошибка положения, невалидные координаты, невалидная и
-// подозрительная скорость. Эпизод - наблюдения с нарушением, между которыми
-// не больше mergeS секунд (чередование выбросов с нормальными точками даёт
-// одно событие); доказательства - только наблюдения с нарушением. Границы
-// события - соседние наблюдения без нарушения. События не влияют на
-// критерий C и итог рейса.
-func qualityEvents(tripID string, line *geo.Polyline, window []domain.Observation, excursion, gross map[string]bool, mergeS float64, ids eventIDs) []domain.Event {
+// подозрительная скорость, точка в зоне помех или групповой подмены
+// ГЛОНАСС/GPS, альтернативная точка с недостаточной точностью или с кругом
+// погрешности, пересекающим порог схода. Эпизод -
+// наблюдения с нарушением, между которыми не больше mergeS секунд
+// (чередование выбросов с нормальными точками даёт одно событие);
+// доказательства - только наблюдения с нарушением. Границы события -
+// соседние наблюдения без нарушения. События не влияют на критерий C и итог
+// рейса.
+func qualityEvents(tripID string, line *geo.Polyline, window []domain.Observation, m qualityMarks, mergeS float64, ids eventIDs) []domain.Event {
+	excursion := m.excursion
 	kinds := []qualityKind{
 		{domain.EventPositionSpike, "spike", func(o domain.Observation) bool {
 			return o.HasFlag(domain.FlagPositionSpike) || excursion[o.EventID]
 		}, ""},
-		{domain.EventGrossPosition, "gross", func(o domain.Observation) bool { return gross[o.EventID] }, "дальше предела грубой ошибки от трассы"},
+		{domain.EventGrossPosition, "gross", func(o domain.Observation) bool { return m.gross[o.EventID] }, "дальше предела грубой ошибки от трассы"},
+		{domain.EventGNSSInterference, "zone", func(o domain.Observation) bool { return m.zoned[o.EventID] == domain.ReasonGNSSInterference },
+			"точка в зоне помех ГЛОНАСС/GPS не используется как доказательство"},
+		{domain.EventGNSSInterference, "spoof", func(o domain.Observation) bool { return m.zoned[o.EventID] == domain.ReasonGNSSGroupSpoof },
+			"точка в зоне групповой подмены ГЛОНАСС/GPS не используется как доказательство"},
+		{domain.EventLowAccuracy, "accuracy", func(o domain.Observation) bool { return m.imprecise[o.EventID] },
+			"точность альтернативного источника не передана или хуже предела, точка не используется"},
+		{domain.EventLowAccuracy, "ambiguous", func(o domain.Observation) bool { return m.ambiguous[o.EventID] },
+			"круг погрешности альтернативной точки пересекает порог схода: точка не доказывает ни сход, ни движение по трассе"},
 		{domain.EventCoordInvalid, "coord", func(o domain.Observation) bool { return o.HasFlag(domain.FlagCoordInvalid) }, "невалидные координаты"},
 		{domain.EventSpeedInvalid, "speed", func(o domain.Observation) bool { return o.HasFlag(domain.FlagSpeedInvalid) }, "невалидная скорость, координаты используются"},
 		{domain.EventSpeedSuspect, "speed-suspect", func(o domain.Observation) bool { return o.HasFlag(domain.FlagSpeedSuspect) }, "скорость выше правдоподобной для автобуса"},

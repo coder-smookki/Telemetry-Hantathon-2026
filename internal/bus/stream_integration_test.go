@@ -31,7 +31,11 @@ func TestMain(m *testing.M) {
 
 func connectIT(t *testing.T) jetstream.JetStream {
 	t.Helper()
-	nc, err := nats.Connect(natsURL)
+	auth, err := AuthOptions(natsURL, os.Getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nc, err := nats.Connect(natsURL, auth...)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,13 +1,21 @@
 # syntax=docker/dockerfile:1
 
-ARG GO_VERSION=1.27.4
-ARG ALPINE_VERSION=3.24
-ARG NODE_VERSION=22.23.4
+# Базовые образы закреплены по дайджесту (индекс для всех архитектур):
+# тег и дайджест меняются вместе.
+ARG NODE_IMAGE=node:22.23.4-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d
+ARG GO_IMAGE=golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34
+ARG ALPINE_IMAGE=alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+ARG GOVULNCHECK_VERSION=v1.9.0
 
-FROM node:${NODE_VERSION}-bookworm-slim AS web
+FROM ${NODE_IMAGE} AS web-deps
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json web/.npmrc ./
 RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts
+
+FROM web-deps AS npm-audit
+RUN npm audit --audit-level=high && touch /tmp/npm-audit.ok
+
+FROM web-deps AS web
 COPY api/openapi.yaml /src/api/openapi.yaml
 COPY web/ ./
 RUN set -eu; \
@@ -18,11 +26,20 @@ RUN set -eu; \
     npm test; \
     npm run build
 
-FROM golang:${GO_VERSION}-bookworm AS base
+FROM ${GO_IMAGE} AS base
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
+
+FROM base AS audit
+ARG GOVULNCHECK_VERSION
+COPY --from=npm-audit /tmp/npm-audit.ok /tmp/npm-audit.ok
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    set -eu; \
+    go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" ./...; \
+    go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" -tags postgres ./...
 
 FROM base AS check
 RUN --mount=type=cache,target=/go/pkg/mod \
@@ -70,7 +87,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 FROM scratch AS dist
 COPY --from=dist-build /dist/*.tar.gz /
 
-FROM alpine:${ALPINE_VERSION} AS runtime
+FROM ${ALPINE_IMAGE} AS runtime
 RUN addgroup -S transitlab \
  && adduser -S -G transitlab -h /home/transitlab transitlab \
  && mkdir -p /work \

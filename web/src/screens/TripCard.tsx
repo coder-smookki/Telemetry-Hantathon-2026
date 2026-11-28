@@ -1,20 +1,25 @@
 /**
- * Карточка рейса: решение с критериями A, B, C и статусом (предварительный
- * или окончательный), карта доказательств, таблица остановок, нарушения,
- * разрывы данных, события качества GPS, длительные стоянки, полнота и
- * история ревизий. Когда поток сообщает о новой ревизии рейса, карточка и
- * история перечитываются без мигания экрана.
+ * Карточка рейса: быстрые действия по роли (ручной зачёт и незачёт с
+ * причиной, отмена, пересчёт, проверка доказательств, связь с водителем),
+ * решение с критериями A, B, C и статусом (предварительный или
+ * окончательный), карта доказательств, таблица остановок с маяками и
+ * одометром, нарушения, разрывы данных, события качества ГЛОНАСС/GPS,
+ * длительные стоянки, полнота и история ревизий. Когда поток сообщает о
+ * новой ревизии рейса или действие изменило решение, карточка и история
+ * перечитываются без мигания экрана.
  */
+import { useCallback } from 'react';
 import type { TripCard } from '../api/types';
 import { useLive, useSession } from '../app/context';
 import { formatRoute } from '../app/router';
 import { useAsync } from '../app/useAsync';
 import { EvidenceMap } from '../components/EvidenceMap';
 import { Icon } from '../components/Icon';
+import { TripActionsBar } from '../components/TripActions';
 import { CoverageFacts, EventsTable, RevisionHistory, StopsTable, VerdictPanel } from '../components/TripParts';
 import { Card, Chip, ErrorState, Loading, PageHeader } from '../components/ui';
 import { formatWindow, timeZoneLabel } from '../domain/format';
-import { lifecycleView, resultView, statusView } from '../domain/verdict';
+import { lifecycleView, statusView, verdictResultView } from '../domain/verdict';
 
 /** Экран карточки рейса tripId. */
 export function TripCardScreen({ tripId }: { tripId: string }) {
@@ -24,6 +29,12 @@ export function TripCardScreen({ tripId }: { tripId: string }) {
   const card = useAsync(`trip:${tripId}`, (signal) => client.trip(tripId, signal), String(liveRevision));
   const revisions = useAsync(`revisions:${tripId}`, (signal) => client.revisions(tripId, signal), String(liveRevision));
   const summary = state.trips[tripId];
+  const reloadCard = card.reload;
+  const reloadRevisions = revisions.reload;
+  const changed = useCallback(() => {
+    reloadCard();
+    reloadRevisions();
+  }, [reloadCard, reloadRevisions]);
   const back = (
     <a className="back-link" href={formatRoute({ name: 'trips', query: { lifecycle: '', result: '', status: '', q: '' } })}>
       <Icon name="back" size={18} />
@@ -55,6 +66,7 @@ export function TripCardScreen({ tripId }: { tripId: string }) {
   const plannedWindow = summary ? formatWindow(summary.planned_start, summary.planned_end) : '';
   const violations = (v.violations ?? []).filter((e) => e.type !== 'OFF_ROUTE');
   const deviations = (v.violations ?? []).filter((e) => e.type === 'OFF_ROUTE');
+  const detourSeqs = (v.violations ?? []).filter((e) => (e.type as string) === 'ODOMETER_DETOUR' && e.stop_seq !== undefined).map((e) => e.stop_seq ?? 0);
   const stale = card.refreshing || liveRevision > c.revision;
 
   return (
@@ -67,10 +79,11 @@ export function TripCardScreen({ tripId }: { tripId: string }) {
           <div className="cell-chips" aria-label="Состояние рейса">
             <Chip view={lifecycleView(c.lifecycle)} />
             <Chip view={statusView(c.status)} />
-            <Chip view={resultView(c.result, c.lifecycle)} />
+            <Chip view={verdictResultView(v)} />
           </div>
         }
       />
+      <TripActionsBar card={c} onChanged={changed} />
       <p className="sr-only" aria-live="polite">
         {stale ? 'Получена новая ревизия решения, обновляем карточку' : `Показана ревизия ${c.revision}`}
       </p>
@@ -93,29 +106,33 @@ export function TripCardScreen({ tripId }: { tripId: string }) {
           </Card>
         </div>
         <div className="trip-grid__main">
-          <Card title="Карта доказательств" titleId="evidence-title">
+          <Card title="Карта доказательств" titleId="evidence-title" id="evidence">
             <EvidenceMap tripId={c.trip_id} verdict={v} />
           </Card>
           <Card title="Сходы с маршрута" titleId="deviations-title">
             <EventsTable events={deviations} empty="Сходов с маршрута не обнаружено." caption="Сходы с маршрута" />
           </Card>
           {violations.length > 0 ? (
-            <Card title="Нарушения по остановкам и КП" titleId="violations-title">
-              <EventsTable events={violations} empty="" caption="Нарушения по остановкам и контрольным пунктам" />
+            <Card title="Нарушения по остановкам, КП и пробегу" titleId="violations-title">
+              <EventsTable events={violations} empty="" caption="Нарушения по остановкам, контрольным пунктам и пробегу по одометру" />
             </Card>
           ) : null}
           <Card title="Остановки и контрольные пункты" titleId="stops-title">
-            <StopsTable stops={v.stops ?? []} />
+            <StopsTable stops={v.stops ?? []} detourSeqs={detourSeqs} />
           </Card>
-          <Card title="Разрывы данных и качество GPS" titleId="quality-title">
+          <Card title="Разрывы данных и качество ГЛОНАСС/GPS" titleId="quality-title">
             <h3 className="subhead">Разрывы наблюдений</h3>
             <EventsTable
               events={v.gaps ?? []}
               empty={c.coverage.gap_count > 0 ? `Разрывов: ${c.coverage.gap_count}; подробности сервер пока не передаёт.` : 'Разрывов не зафиксировано.'}
               caption="Разрывы наблюдений"
             />
-            <h3 className="subhead">События качества GPS</h3>
-            <EventsTable events={v.quality_events ?? []} empty="Выбросов координат и недостоверной скорости не зафиксировано." caption="События качества GPS" />
+            <h3 className="subhead">События качества ГЛОНАСС/GPS</h3>
+            <EventsTable
+              events={v.quality_events ?? []}
+              empty="Выбросов координат, помех, подмены и недостоверной скорости не зафиксировано."
+              caption="События качества ГЛОНАСС/GPS"
+            />
             <h3 className="subhead">Полнота данных</h3>
             <CoverageFacts card={c} />
           </Card>

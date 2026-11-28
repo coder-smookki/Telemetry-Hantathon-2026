@@ -72,14 +72,16 @@ func (e *wsEnv) dial(t *testing.T, key, cursor string) (*websocket.Conn, *http.R
 	return c, resp, err
 }
 
-// waitSeq ждёт, пока концентратор обработает n уведомлений текущей эпохи.
+// waitSeq ждёт, пока концентратор арендатора t1 обработает n уведомлений
+// текущей эпохи.
 func (e *wsEnv) waitSeq(t *testing.T, n uint64) {
 	t.Helper()
+	th := e.srv.hub.forTenant("t1")
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		e.srv.hub.mu.Lock()
-		seq := e.srv.hub.seq
-		e.srv.hub.mu.Unlock()
+		th.mu.Lock()
+		seq := th.seq
+		th.mu.Unlock()
 		if seq >= n {
 			return
 		}
@@ -285,7 +287,7 @@ func TestWSAuth(t *testing.T) {
 	}{
 		{"", http.StatusUnauthorized},
 		{"unknown-key-0000000000", http.StatusUnauthorized},
-		{keyIngest, http.StatusForbidden},
+		{keyIngestSrc, http.StatusForbidden},
 	}
 	for _, c := range cases {
 		_, resp, err := env.dial(t, c.key, "")
@@ -369,9 +371,10 @@ func TestHubOverflowAndJournal(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer h.detach(sub)
+	th := sub.owner
 	start := att.cursor
-	h.publish(ports.Notification{Kind: KindPositionDelta, DeviceID: "D1", Version: 1})
-	h.publish(ports.Notification{Kind: KindTripRevised, TripID: "T1", Version: 1})
+	th.publish(ports.Notification{Kind: KindPositionDelta, DeviceID: "D1", Version: 1})
+	th.publish(ports.Notification{Kind: KindTripRevised, TripID: "T1", Version: 1})
 	if overflow, closed := h.state(sub); !overflow || closed {
 		t.Fatalf("overflow = %v closed = %v", overflow, closed)
 	}
@@ -384,18 +387,18 @@ func TestHubOverflowAndJournal(t *testing.T) {
 	if !ok || len(sub.queue) != 0 || cursor != formatCursor(sub.epoch, 2) {
 		t.Fatalf("resync = %q %v queue = %d", cursor, ok, len(sub.queue))
 	}
-	h.publish(ports.Notification{Kind: KindPositionDelta, DeviceID: "D2", Version: 1})
-	h.publish(ports.Notification{Kind: KindPositionDelta, DeviceID: "D1", Version: 2})
-	h.mu.Lock()
-	devices, trips, known := h.changesSinceLocked(start, "t1")
-	h.mu.Unlock()
+	th.publish(ports.Notification{Kind: KindPositionDelta, DeviceID: "D2", Version: 1})
+	th.publish(ports.Notification{Kind: KindPositionDelta, DeviceID: "D1", Version: 2})
+	th.mu.Lock()
+	devices, trips, known := th.changesSinceLocked(start, "t1")
+	th.mu.Unlock()
 	if !known || !cmp.Equal(devices, []string{"D1", "D2"}) || !cmp.Equal(trips, []string{"T1"}) {
 		t.Fatalf("changes = %v %v %v", devices, trips, known)
 	}
-	h.publish(ports.Notification{Kind: KindPositionDelta, DeviceID: "D3", Version: 1})
-	h.mu.Lock()
-	_, _, known = h.changesSinceLocked(start, "t1")
-	h.mu.Unlock()
+	th.publish(ports.Notification{Kind: KindPositionDelta, DeviceID: "D3", Version: 1})
+	th.mu.Lock()
+	_, _, known = th.changesSinceLocked(start, "t1")
+	th.mu.Unlock()
 	if known {
 		t.Fatal("cursor older than the journal must be unknown")
 	}

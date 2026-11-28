@@ -50,4 +50,21 @@ describe('session store', () => {
     }).not.toThrow();
     expect(s.load()).toBeNull();
   });
+
+  it('remembers the detected role next to the key and forgets it on sign-out', () => {
+    const session = memory();
+    const local = memory();
+    const s = createSessionStore(session, local);
+    s.save('key-1', true);
+    s.saveRole('dispatcher');
+    expect(local.data.get('transitlab.role')).toBe('dispatcher');
+    expect(s.loadRole()).toBe('dispatcher');
+    s.save('key-2', false);
+    expect(s.loadRole()).toBeNull();
+    s.saveRole('manager');
+    expect(session.data.get('transitlab.role')).toBe('manager');
+    s.clear();
+    expect(s.loadRole()).toBeNull();
+    expect(session.data.size + local.data.size).toBe(0);
+  });
 });

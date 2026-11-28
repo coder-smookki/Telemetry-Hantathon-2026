@@ -6,13 +6,21 @@ import (
 	"transitlab/internal/ports"
 )
 
-// Subscribe реализует ports.Engine: регистрирует подписчика и возвращает
-// буферизованный канал уведомлений, который закрывается после отмены ctx.
-// Медленный подписчик не блокирует ядро: при переполнении канала
+// subscription - подписчик уведомлений одного арендатора: арендатор и
+// буферизованный канал.
+type subscription struct {
+	tenant string
+	ch     chan ports.Notification
+}
+
+// Subscribe реализует ports.Engine: регистрирует подписчика уведомлений
+// арендатора tenantID и возвращает буферизованный канал, который
+// закрывается после отмены ctx. Уведомления других арендаторов в канал не
+// попадают. Медленный подписчик не блокирует ядро: при переполнении канала
 // уведомление не доставляется и учитывается в DroppedNotifications, а
-// подписчик видит пропуск в Seq следующего уведомления и восстанавливает
-// состояние по снимку (Trips, Fleet).
-func (e *Engine) Subscribe(ctx context.Context) (<-chan ports.Notification, error) {
+// подписчик видит пропуск в Seq следующего уведомления своего арендатора и
+// восстанавливает состояние по снимку (Trips, Fleet).
+func (e *Engine) Subscribe(ctx context.Context, tenantID string) (<-chan ports.Notification, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -20,7 +28,7 @@ func (e *Engine) Subscribe(ctx context.Context) (<-chan ports.Notification, erro
 	e.subMu.Lock()
 	id := e.nextSub
 	e.nextSub++
-	e.subs[id] = ch
+	e.subs[id] = subscription{tenant: tenantID, ch: ch}
 	e.subMu.Unlock()
 	go func() {
 		<-ctx.Done()
@@ -32,10 +40,13 @@ func (e *Engine) Subscribe(ctx context.Context) (<-chan ports.Notification, erro
 	return ch, nil
 }
 
-// publish присваивает уведомлениям следующие номера Seq ядра и рассылает их
-// всем подписчикам в переданном порядке без блокировки. Номер растёт на 1 с
-// каждым уведомлением независимо от числа подписчиков, поэтому подписчик,
-// которому не доставлено уведомление, видит пропуск номера.
+// publish присваивает уведомлениям следующие номера Seq их арендатора
+// (уведомление без арендатора относится к арендатору плана) и рассылает
+// их подписчикам этого арендатора в переданном порядке без блокировки.
+// Номер растёт на 1 с каждым уведомлением арендатора независимо от числа
+// подписчиков, поэтому подписчик, которому не доставлено уведомление,
+// видит пропуск номера, а уведомления других арендаторов номеров не
+// сдвигают.
 func (e *Engine) publish(notes []ports.Notification) {
 	if len(notes) == 0 {
 		return
@@ -43,11 +54,17 @@ func (e *Engine) publish(notes []ports.Notification) {
 	e.subMu.Lock()
 	defer e.subMu.Unlock()
 	for _, n := range notes {
-		e.seq++
-		n.Seq = e.seq
-		for _, ch := range e.subs {
+		if n.TenantID == "" {
+			n.TenantID = e.tenant
+		}
+		e.seqs[n.TenantID]++
+		n.Seq = e.seqs[n.TenantID]
+		for _, sub := range e.subs {
+			if sub.tenant != n.TenantID {
+				continue
+			}
 			select {
-			case ch <- n:
+			case sub.ch <- n:
 			default:
 				e.dropped++
 			}
@@ -55,10 +72,10 @@ func (e *Engine) publish(notes []ports.Notification) {
 	}
 }
 
-// LastSeq возвращает номер последнего опубликованного уведомления (0 -
-// уведомлений не было).
-func (e *Engine) LastSeq() uint64 {
+// LastSeq возвращает номер последнего опубликованного уведомления
+// арендатора tenantID (0 - уведомлений не было).
+func (e *Engine) LastSeq(tenantID string) uint64 {
 	e.subMu.Lock()
 	defer e.subMu.Unlock()
-	return e.seq
+	return e.seqs[tenantID]
 }

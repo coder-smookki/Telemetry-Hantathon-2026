@@ -23,8 +23,9 @@ const TopicTripRevised = "trip.revised"
 
 const insertRevisionSQL = `
 INSERT INTO verdict_revisions (tenant_id, trip_id, revision, supersedes, lifecycle, status, result, input_revision,
-    evaluated_at, change_reason, payload)
-SELECT $11::text, $1::text, $2::int, $3::int, $4::text, $5::text, $6::text, $7::bigint, $8::timestamptz, $9::text, $10::jsonb
+    evaluated_at, change_reason, payload, manual_result, auto_result, decided_by)
+SELECT $11::text, $1::text, $2::int, $3::int, $4::text, $5::text, $6::text, $7::bigint, $8::timestamptz, $9::text, $10::jsonb,
+    $12::text, $13::text, $14::text
 WHERE $3::int IS NULL OR EXISTS (
     SELECT 1 FROM verdict_revisions WHERE tenant_id = $11::text AND trip_id = $1::text AND revision = $3::int)
 ON CONFLICT (tenant_id, trip_id, revision) DO NOTHING`
@@ -60,9 +61,12 @@ type revisionNotice struct {
 // ошибка, оборачивающая ports.ErrRevisionConflict, и ничего не сохраняется.
 // Из конкурентных Commit с одним expectedLatest успешен ровно один.
 // Возвращает сохранённую ревизию; прошлые ревизии неизменяемы (запрет
-// UPDATE и DELETE в базе). ErrInvalidInput - при пустых TenantID или
-// TripID, отрицательном expectedLatest, недопустимых Lifecycle, Status или
-// Result и при статусе FINAL с результатом UNKNOWN.
+// UPDATE и DELETE в базе). Ручное решение диспетчера (Manual) хранится в
+// payload и в столбцах manual_result, auto_result и decided_by.
+// ErrInvalidInput - при пустых TenantID или TripID, отрицательном
+// expectedLatest, недопустимых Lifecycle, Status или Result, при статусе
+// FINAL с результатом UNKNOWN и при ручном решении, не совпадающем с
+// итогом или без автора и автоматического итога.
 func (s *Store) Commit(ctx context.Context, v domain.Verdict, expectedLatest int) (domain.Verdict, error) {
 	if err := validateVerdict(v, expectedLatest); err != nil {
 		return domain.Verdict{}, err
@@ -100,9 +104,10 @@ func (s *Store) Commit(ctx context.Context, v domain.Verdict, expectedLatest int
 		return domain.Verdict{}, fmt.Errorf("postgres: encode notification %s: %w", v.TripID, err)
 	}
 	err = s.inTx(ctx, func(tx pgx.Tx) error {
+		manual, auto, by := manualColumns(v)
 		tag, err := tx.Exec(ctx, insertRevisionSQL,
 			v.TripID, v.Revision, v.Supersedes, string(v.Lifecycle), string(v.Status), string(v.Result),
-			v.InputRevision, v.EvaluatedAt.UTC(), v.ChangeReason, payload, v.TenantID)
+			v.InputRevision, v.EvaluatedAt.UTC(), v.ChangeReason, payload, v.TenantID, manual, auto, by)
 		if err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23503" {
@@ -196,5 +201,25 @@ func validateVerdict(v domain.Verdict, expectedLatest int) error {
 	if v.Status == domain.StatusFinal && v.Result == domain.TriUnknown {
 		return invalid("trip %s: FINAL verdict must be PASS or FAIL", v.TripID)
 	}
+	if m := v.Manual; m != nil {
+		switch {
+		case m.Result != domain.TriPass && m.Result != domain.TriFail:
+			return invalid("trip %s: manual result must be PASS or FAIL", v.TripID)
+		case m.Result != v.Result:
+			return invalid("trip %s: result %s differs from the manual decision %s", v.TripID, v.Result, m.Result)
+		case m.DecidedBy == "" || v.AutoResult == "":
+			return invalid("trip %s: manual decision needs decided_by and auto_result", v.TripID)
+		}
+	}
 	return nil
+}
+
+// manualColumns возвращает значения столбцов ручного решения ревизии v:
+// итог диспетчера, автоматический итог и автора; nil, если решения нет.
+func manualColumns(v domain.Verdict) (manual, auto, by *string) {
+	if v.Manual == nil {
+		return nil, nil, nil
+	}
+	r, a, d := string(v.Manual.Result), string(v.AutoResult), v.Manual.DecidedBy
+	return &r, &a, &d
 }

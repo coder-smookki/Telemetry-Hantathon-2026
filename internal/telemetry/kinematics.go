@@ -47,9 +47,42 @@ func lessObservation(a, b domain.Observation) bool {
 // получают POSITION_SUSPECT. Выбросом признаётся только участок не длиннее
 // maxRunS секунд: длинные согласованные ряды ложных точек кинематикой не
 // различимы и отсекаются контролем трассы как грубые ошибки положения.
-// Реальный сход с допустимой скоростью не помечается. Возвращает число точек
-// с признаком POSITION_SPIKE.
+// Реальный сход с допустимой скоростью не помечается. Точки разных видов
+// источника координаты (ГЛОНАСС/GPS, счисление пути, Wi-Fi) проверяются
+// отдельно друг от друга: расхождение спутникового трека и трека по колёсам
+// - признак подмены, а не выброс одного из них. Возвращает число точек с
+// признаком POSITION_SPIKE.
 func FlagKinematics(obs []domain.Observation, maxKmh, maxRunS float64) int {
+	groups := map[string][]int{}
+	var kinds []string
+	for i, o := range obs {
+		k := o.PositionKind()
+		if _, ok := groups[k]; !ok {
+			kinds = append(kinds, k)
+		}
+		groups[k] = append(groups[k], i)
+	}
+	if len(kinds) <= 1 {
+		return flagKinematics(obs, maxKmh, maxRunS)
+	}
+	sort.Strings(kinds)
+	flagged := 0
+	for _, k := range kinds {
+		idx := groups[k]
+		sub := make([]domain.Observation, len(idx))
+		for j, i := range idx {
+			sub[j] = obs[i]
+		}
+		flagged += flagKinematics(sub, maxKmh, maxRunS)
+		for j, i := range idx {
+			obs[i].Flags = sub[j].Flags
+		}
+	}
+	return flagged
+}
+
+// flagKinematics выполняет FlagKinematics для точек одного вида источника.
+func flagKinematics(obs []domain.Observation, maxKmh, maxRunS float64) int {
 	maxMps := maxKmh / 3.6
 	flagged := 0
 	for iter := 0; iter <= len(obs); iter++ {

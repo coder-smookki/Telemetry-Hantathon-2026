@@ -26,7 +26,11 @@ func TestConnectBusKeepsWorkerLimits(t *testing.T) {
 		t.Skip("NATS_URL is not set")
 	}
 	ctx := context.Background()
-	nc, err := nats.Connect(url)
+	auth, err := bus.AuthOptions(url, os.Getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nc, err := nats.Connect(url, auth...)
 	if err != nil {
 		t.Fatal(err)
 	}

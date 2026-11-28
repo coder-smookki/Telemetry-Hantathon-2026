@@ -49,16 +49,29 @@ export interface paths {
         put?: never;
         /**
          * Ingest a batch of telemetry points
-         * @description Roles: `ingest`, `dispatcher`. The batch is checked structurally and
+         * @description Roles: `ingest` (only its bound source) and `engineer` (history
+         *     reload: late points keep their original event times, the engine
+         *     recomputes the affected trips and the reload is written to the audit
+         *     log). The batch is checked structurally and
          *     rejected as a whole (400 / 413 / 415) before the engine is called;
          *     field-level validation is done by the engine, which counts
          *     unparseable records in `rejected` and keeps invalid fields as
          *     quality flags. Each JSON element or CSV row becomes one engine
-         *     message (`point-json` or `ctrl-csv-row` with the source header).
+         *     message (`point-json`, `beacon-json` or `ctrl-csv-row` with the
+         *     source header). A JSON record with a `beacon_id` member is a beacon
+         *     visit unless the `format` parameter says otherwise.
          *     Delivery is at-least-once: repeating a batch is safe, duplicates are
          *     counted in `duplicates`, the same event id with another payload in
          *     `conflicts`. A 503 means the batch was not accepted and must be
-         *     retried.
+         *     retried. Beacon visits are accepted in both ingest modes: with the
+         *     ingest worker (bus mode) they are stored by the worker like points.
+         *
+         *     Limits: the body is at most 4 MiB by default and holds at most
+         *     10,000 beacon visits; at most 4 batches of one key and 16 batches of
+         *     the whole service are processed at once (over the limit: 429
+         *     RATE_LIMITED or 503 INGEST_UNAVAILABLE with Retry-After, before the
+         *     body is read); besides the request itself, every full 64 KiB of the
+         *     body costs one more token of the key's request rate.
          */
         post: operations["ingestTelemetry"];
         delete?: never;
@@ -76,7 +89,7 @@ export interface paths {
         };
         /**
          * List trip summaries
-         * @description Roles: `viewer`, `dispatcher`. Ordered by planned_start, then
+         * @description Roles: `dispatcher`, `manager` (alias `viewer`), `engineer`. Ordered by planned_start, then
          *     trip_id. Keyset pagination: pass `next_cursor` of the previous page
          *     as `cursor`. Filter values may be comma-separated or repeated.
          */
@@ -98,7 +111,7 @@ export interface paths {
         };
         /**
          * Trip card by the latest verdict revision
-         * @description Roles: `viewer`, `dispatcher`. Vehicle, lifecycle, verdict, revision,
+         * @description Roles: `dispatcher`, `manager` (alias `viewer`), `engineer`. Vehicle, lifecycle, verdict, revision,
          *     evaluated_at, input watermark, coverage, reason codes and the last
          *     observation by event time and by receive time (spec 4.3, p. 107);
          *     `verdict` holds the full revision with criteria, stops, violations
@@ -124,7 +137,7 @@ export interface paths {
         };
         /**
          * All verdict revisions of a trip
-         * @description Roles `viewer`, `dispatcher`. Ascending by revision; previous revisions are never modified. Only revisions of the key's tenant are returned; a trip of another tenant is reported as not found.
+         * @description Roles `dispatcher`, `manager` (alias `viewer`), `engineer`. Ascending by revision; previous revisions are never modified. Only revisions of the key's tenant are returned; a trip of another tenant is reported as not found.
          */
         get: operations["listTripRevisions"];
         put?: never;
@@ -172,7 +185,7 @@ export interface paths {
         };
         /**
          * Live positions of the key tenant's fleet
-         * @description Roles `viewer`, `dispatcher`. Ordered by device_id. The live position only moves forward by event time.
+         * @description Roles `dispatcher`, `manager` (alias `viewer`), `engineer`. Ordered by device_id. The live position only moves forward by event time.
          */
         get: operations["listVehicles"];
         put?: never;
@@ -192,7 +205,7 @@ export interface paths {
         };
         /**
          * Live position of one vehicle
-         * @description Roles `viewer`, `dispatcher`. Vehicles of other tenants are reported as not found.
+         * @description Roles `dispatcher`, `manager` (alias `viewer`), `engineer`. Vehicles of other tenants are reported as not found.
          */
         get: operations["getVehicleLive"];
         put?: never;
@@ -212,7 +225,7 @@ export interface paths {
         };
         /**
          * Link outages of one vehicle
-         * @description Roles `viewer`, `dispatcher`. LINK_OUTAGE intervals measured by
+         * @description Roles `dispatcher`, `manager` (alias `viewer`), `engineer`. LINK_OUTAGE intervals measured by
          *     receive time: a pause between two received messages longer than the
          *     policy link_alert_s. They are facts about the connection and stay
          *     after late history fills the matching OBSERVATION_GAP of a trip.
@@ -238,7 +251,7 @@ export interface paths {
         };
         /**
          * Observations waiting for manual review
-         * @description Role `dispatcher` only. Observations of the key's tenant that were
+         * @description Role `engineer` only. Observations of the key's tenant that were
          *     stored but not assigned to a trip (`UNASSIGNED`: outside planned
          *     trip windows, unconfirmed time zone, tenant without a plan) or that
          *     several trips claim (`AMBIGUOUS`, with `candidates`). They never
@@ -258,6 +271,235 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/trips/{tripId}/decision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Manual decision of the dispatcher («ручной зачёт» or «ручной незачёт»)
+         * @description Role `dispatcher` only. Creates a new revision whose `result` is the
+         *     dispatcher's decision (PASS or FAIL) with a required reason; the
+         *     automatic result is kept in `auto_result` and the decision in
+         *     `manual`, the automatic criteria, stops, violations and evidence
+         *     stay unchanged. The reason code MANUAL_CREDIT or MANUAL_FAIL is
+         *     added. `change_reason` is «ручной зачёт: <reason>» or «ручной
+         *     незачёт: <reason>». The decision is sticky: later automatic
+         *     recomputes (late data, finish, zones) keep `result` and update
+         *     `auto_result` and the criteria, and their `change_reason` notes
+         *     `auto X->Y` and `manual PASS kept`. Repeating the same decision
+         *     (same result, reason and key) returns the current revision without
+         *     a new one. Every decision is written to the audit log.
+         */
+        post: operations["decideTrip"];
+        /**
+         * Revoke the manual decision
+         * @description Role `dispatcher` only. Creates a new revision with the automatic
+         *     result (`change_reason` «ручное решение отменено: ...»). A trip
+         *     without a manual decision is DECISION_NOT_FOUND. Written to the
+         *     audit log.
+         */
+        delete: operations["revokeTripDecision"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trips/{tripId}/recompute": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Recompute one trip from stored history
+         * @description Role `engineer` only. Recomputes the trip from the full stored
+         *     history (observations, beacon visits, active interference zones). A
+         *     revision is created only when the decision changed; a manual
+         *     decision stays in force. A trip that has not run and has no data
+         *     gets no revision. Written to the audit log. Not supported in bus
+         *     ingest mode (409 NOT_SUPPORTED): there the ingest worker owns
+         *     recomputes.
+         */
+        post: operations["recomputeTrip"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/recompute": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Recompute all trips whose windows overlap a time range
+         * @description Role `engineer` only. Typical use: late history of a device that
+         *     was offline (for example its SIM card ran out of money) is loaded
+         *     through POST /api/v1/telemetry with the original event times; the
+         *     engine recomputes the affected trips on ingest, and this call
+         *     recomputes the whole range again, for example after a rule or zone
+         *     change. `from` must be before `to`; the range is at most 31 days.
+         *     Written to the audit log. Not supported in bus ingest mode.
+         */
+        post: operations["recomputeRange"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Trip summary of a service date (view only)
+         * @description Roles `manager` (alias `viewer`) and `dispatcher`. Counts by the
+         *     latest revision of every trip of the service date: trips, passed,
+         *     failed, unknown (including not started), scheduled (no revision),
+         *     provisional, final, confirmed deviations (OFF_ROUTE and
+         *     ODOMETER_DETOUR) and manual decisions in force; the same counts per
+         *     route number. The
+         *     administration representative uses the manager role.
+         */
+        get: operations["daySummary"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/zones": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Interference zones and group spoofing suggestions
+         * @description Role `dispatcher` only. `items` are the active ГЛОНАСС/GPS
+         *     interference zones of the key's tenant. `suggestions` are zones the
+         *     engine proposes after detecting group spoofing (several vehicles at
+         *     the same place at the same time far from their routes); they do
+         *     not affect verdicts until the dispatcher creates a zone.
+         */
+        get: operations["listZones"];
+        put?: never;
+        /**
+         * Create an interference zone
+         * @description Role `dispatcher` only. Satellite points inside the circle during
+         *     [from, to] are not evidence of position: the affected section is
+         *     evaluated like an observation gap (excluded points never make the
+         *     verdict stricter than missing points). When the gap or coverage rule
+         *     makes criterion C UNKNOWN, the reason is GNSS_INTERFERENCE, or
+         *     GNSS_GROUP_SPOOF for `kind: group_spoof`, instead of FAIL; the
+         *     silent part of a gap before or after the zone points stays
+         *     OBSERVATION_GAP. Stop visits can still be proved by beacons and
+         *     alternative positioning. Trips whose windows overlap the zone time
+         *     are recomputed at once; if that recompute does not finish, the zone
+         *     stays in force, the audit record says so and the trips are
+         *     recomputed on the next pass. The id, author and creation time are
+         *     set by the server. Repeating the same request (same key, kind,
+         *     center, radius, interval and reason) returns the stored zone with
+         *     201 and creates no second zone. At most 500 unexpired zones per
+         *     tenant; expired zones are kept for history and do not count.
+         *     Written to the audit log. Not supported in bus ingest mode.
+         */
+        post: operations["addZone"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/zones/{zoneId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove an interference zone
+         * @description Role `dispatcher` only. The zone stops applying, affected trips are
+         *     recomputed. Written to the audit log. A zone of another tenant is
+         *     reported as ZONE_NOT_FOUND.
+         */
+        delete: operations["removeZone"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Audit log (who did what and when)
+         * @description Roles `dispatcher` and `engineer`. Records of the key's tenant in
+         *     order of `seq` (`order=desc`: newest first, so the first page holds
+         *     the latest records): manual decisions and their revocation, zone
+         *     changes, recomputes and history reloads, each with the key name and
+         *     role, the time and the affected trip, zone or range. The log is
+         *     append-only.
+         */
+        get: operations["listAudit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Role, tenant and permissions of the request key
+         * @description Every role. No side effects: clients show only the actions the role
+         *     may perform (for example «Зачесть» for the dispatcher and
+         *     «Пересчитать» for the engineer). The key value is never returned.
+         */
+        get: operations["whoAmI"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/ws": {
         parameters: {
             query?: never;
@@ -267,7 +509,7 @@ export interface paths {
         };
         /**
          * WebSocket change stream (snapshot, then deltas)
-         * @description Roles `viewer`, `dispatcher`. Upgrade to WebSocket. The key is taken
+         * @description Roles `dispatcher`, `manager` (alias `viewer`), `engineer`. Upgrade to WebSocket. The key is taken
          *     from X-API-Key or, for browsers that cannot set headers, from the
          *     `api_key` query parameter. Server-to-client JSON text messages only;
          *     a client data message closes the connection.
@@ -307,6 +549,10 @@ export interface paths {
          *     7. Close codes: 1013 (try again later) when the engine stream
          *        restarted, 1001 on shutdown, 1011 on internal errors. Reconnect
          *        with the latest cursor.
+         *     8. Open streams are limited per key (8 by default), per tenant (256)
+         *        and per service (1024): over the key or tenant limit the upgrade
+         *        gets 429 RATE_LIMITED, over the service limit 503
+         *        STREAM_UNAVAILABLE, both with Retry-After.
          */
         get: operations["changeStream"];
         put?: never;
@@ -321,9 +567,183 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * @description Stop visit proved by a Bluetooth beacon (engine message
+         *     `beacon-json`): the on-board device connected to the beacon of a
+         *     stop. It proves the fact and time of the visit, not the absence of
+         *     deviations between stops. The beacon is bound to a stop by
+         *     `beacon_id` of the plan stop; a beacon outside the plan goes to the
+         *     review queue.
+         */
+        BeaconInput: {
+            device_id: string;
+            beacon_id: string;
+            /**
+             * Format: date-time
+             * @description Connection time
+             */
+            event_time: string;
+        };
+        ManualDecision: {
+            trip_id: string;
+            tenant_id: string;
+            /** @enum {string} */
+            result: "PASS" | "FAIL";
+            reason: string;
+            /** @description Name of the dispatcher key. */
+            decided_by: string;
+            /** Format: date-time */
+            decided_at: string;
+        };
+        DecisionRequest: {
+            /**
+             * @description PASS - «ручной зачёт»
+             * @enum {string}
+             */
+            result: "PASS" | "FAIL";
+            /** @description Required reason */
+            reason: string;
+        };
+        TripRecomputeResult: {
+            trip_id: string;
+            /** @description A new revision was created. */
+            revised: boolean;
+            trip: components["schemas"]["TripView"] | null;
+        };
+        RecomputeRequest: {
+            /** Format: date-time */
+            from: string;
+            /** Format: date-time */
+            to: string;
+        };
+        RangeRecomputeResult: {
+            /** Format: date-time */
+            from: string;
+            /** Format: date-time */
+            to: string;
+            /** @description Trips whose windows overlap the range. */
+            trips: string[];
+            /** @description Trips with a new revision. */
+            revised: string[];
+        };
+        SummaryCounts: {
+            trips: number;
+            passed: number;
+            failed: number;
+            /** @description Result UNKNOWN */
+            unknown: number;
+            /** @description Trips without a revision. */
+            scheduled: number;
+            provisional: number;
+            final: number;
+            /** @description Confirmed deviations from the route - OFF_ROUTE and ODOMETER_DETOUR violations (ROUTE_NOT_COMPLETED is not counted). */
+            deviations: number;
+            /** @description Latest revisions with a manual decision in force. */
+            manual_decisions: number;
+        };
+        RouteSummary: components["schemas"]["SummaryCounts"] & {
+            route_number: string;
+        };
+        DaySummary: components["schemas"]["SummaryCounts"] & {
+            tenant_id: string;
+            /** Format: date */
+            date: string;
+            routes: components["schemas"]["RouteSummary"][];
+            /** Format: date-time */
+            generated_at: string;
+        };
+        InterferenceZone: {
+            id: string;
+            tenant_id: string;
+            kind: components["schemas"]["ZoneKind"];
+            center: components["schemas"]["LatLon"];
+            radius_m: number;
+            /** Format: date-time */
+            from: string;
+            /** Format: date-time */
+            to: string;
+            /** @description Dispatcher text; it does not change the zone kind. */
+            reason: string;
+            /** @description Key name of the author; "auto" for a suggestion. */
+            created_by: string;
+            /** Format: date-time */
+            created_at: string;
+        };
+        /**
+         * @description interference - ГЛОНАСС/GPS interference marked by the dispatcher
+         *     (reason code GNSS_INTERFERENCE); group_spoof - a confirmed group
+         *     spoofing suggestion (reason code GNSS_GROUP_SPOOF).
+         * @enum {string}
+         */
+        ZoneKind: "interference" | "group_spoof";
+        ZoneRequest: {
+            kind?: components["schemas"]["ZoneKind"];
+            center: components["schemas"]["LatLon"];
+            radius_m: number;
+            /** Format: date-time */
+            from: string;
+            /**
+             * Format: date-time
+             * @description After `from`
+             */
+            to: string;
+            /** @description Line breaks and tabs are allowed */
+            reason: string;
+        };
+        ZoneSuggestion: {
+            zone: components["schemas"]["InterferenceZone"];
+            devices: string[];
+            trip_ids: string[];
+            points: number;
+            note?: string;
+        };
+        ZoneList: {
+            items: components["schemas"]["InterferenceZone"][];
+            suggestions: components["schemas"]["ZoneSuggestion"][];
+        };
+        ZoneChange: {
+            zone: components["schemas"]["InterferenceZone"];
+            revised: string[];
+        };
+        AuditRecord: {
+            seq: number;
+            tenant_id: string;
+            /** Format: date-time */
+            at: string;
+            /** @description Key name (or role and key fingerprint); never the key value. */
+            actor: string;
+            role: string;
+            /** @enum {string} */
+            action: "decision.set" | "decision.revoke" | "zone.add" | "zone.remove" | "recompute.trip" | "recompute.range" | "history.reload" | "access.denied";
+            trip_id?: string;
+            zone_id?: string;
+            source_id?: string;
+            /** Format: date-time */
+            from?: string;
+            /** Format: date-time */
+            to?: string;
+            result?: string;
+            reason?: string;
+            revision?: number;
+            revised?: string[];
+            detail?: string;
+        };
+        AuditPage: {
+            items: components["schemas"]["AuditRecord"][];
+            /** @description Absent on the last page. */
+            next_cursor?: string;
+        };
+        KeyInfo: {
+            /** @enum {string} */
+            role: "dispatcher" | "manager" | "engineer" | "ingest";
+            tenant_id: string;
+            source_id?: string;
+            name: string;
+            permissions: ("advance" | "audit" | "decide" | "ingest" | "read" | "recompute" | "review" | "self" | "summary" | "zones")[];
+        };
         Error: {
             /** @enum {string} */
-            code: "UNAUTHENTICATED" | "FORBIDDEN" | "SOURCE_FORBIDDEN" | "NOT_FOUND" | "TRIP_NOT_FOUND" | "VEHICLE_NOT_FOUND" | "METHOD_NOT_ALLOWED" | "INVALID_JSON" | "INVALID_CSV" | "CSV_MISSING_COLUMN" | "EMPTY_BATCH" | "MISSING_SOURCE_ID" | "INVALID_PARAMETER" | "INVALID_CURSOR" | "PAYLOAD_TOO_LARGE" | "TOO_MANY_RECORDS" | "RECORD_TOO_LARGE" | "UNSUPPORTED_MEDIA_TYPE" | "TIMEOUT" | "INGEST_UNAVAILABLE" | "STREAM_UNAVAILABLE" | "NOT_SUPPORTED" | "NOT_READY" | "INTERNAL";
+            code: "UNAUTHENTICATED" | "FORBIDDEN" | "SOURCE_FORBIDDEN" | "DEVICE_FORBIDDEN" | "ORIGIN_FORBIDDEN" | "RATE_LIMITED" | "NOT_FOUND" | "TRIP_NOT_FOUND" | "TRIP_NOT_EVALUATED" | "DECISION_NOT_FOUND" | "ZONE_NOT_FOUND" | "VEHICLE_NOT_FOUND" | "METHOD_NOT_ALLOWED" | "INVALID_JSON" | "INVALID_CSV" | "CSV_MISSING_COLUMN" | "EMPTY_BATCH" | "MISSING_SOURCE_ID" | "INVALID_PARAMETER" | "INVALID_CURSOR" | "PAYLOAD_TOO_LARGE" | "TOO_MANY_RECORDS" | "RECORD_TOO_LARGE" | "UNSUPPORTED_MEDIA_TYPE" | "TIMEOUT" | "INGEST_UNAVAILABLE" | "STREAM_UNAVAILABLE" | "NOT_SUPPORTED" | "NOT_READY" | "INTERNAL";
             message: string;
         };
         StatusBody: {
@@ -355,6 +775,20 @@ export interface components {
             /** @description Stable source event id. */
             event_id?: string | null;
             source_seq?: number | null;
+            /**
+             * @description Source of the position: gnss (ГЛОНАСС/GPS, default),
+             *     dead_reckoning (wheel rotation and inertial sensors from the last
+             *     trusted fix, for example a Yandex «Компас»-class device) or wifi
+             *     (Wi-Fi access point base). Alternative positions are evidence
+             *     only with a declared accuracy_m within the policy limit, and they
+             *     stay evidence inside GNSS interference zones.
+             * @enum {string|null}
+             */
+            source_kind?: "gnss" | "dead_reckoning" | "wifi" | null;
+            /** @description Declared horizontal error in metres. */
+            accuracy_m?: number | string | null;
+            /** @description Cumulative vehicle odometer in metres; the distance between stops reveals detours (ODOMETER_DETOUR). */
+            odometer_m?: number | string | null;
         };
         IngestResult: {
             /** @description New unique observations. */
@@ -430,7 +864,7 @@ export interface components {
         Event: {
             id: string;
             /** @enum {string} */
-            type: "OFF_ROUTE" | "MISSED_STOP" | "STOP_EARLY" | "STOP_LATE" | "CHECKPOINT_MISSED" | "CHECKPOINT_EARLY" | "CHECKPOINT_LATE" | "OBSERVATION_GAP" | "LINK_OUTAGE" | "POSITION_SPIKE" | "SPEED_INVALID" | "SPEED_SUSPECT" | "GROSS_POSITION_ERROR" | "COORD_INVALID" | "LONG_DWELL";
+            type: "OFF_ROUTE" | "MISSED_STOP" | "STOP_EARLY" | "STOP_LATE" | "CHECKPOINT_MISSED" | "CHECKPOINT_EARLY" | "CHECKPOINT_LATE" | "OBSERVATION_GAP" | "LINK_OUTAGE" | "POSITION_SPIKE" | "SPEED_INVALID" | "SPEED_SUSPECT" | "GROSS_POSITION_ERROR" | "COORD_INVALID" | "LONG_DWELL" | "GNSS_INTERFERENCE" | "LOW_ACCURACY" | "ODOMETER_DETOUR" | "ROUTE_NOT_COMPLETED";
             trip_id: string;
             start: components["schemas"]["TimeBound"];
             end: components["schemas"]["TimeBound"];
@@ -460,6 +894,11 @@ export interface components {
             delta_s?: number;
             min_distance_m?: number;
             evidence?: string[];
+            /**
+             * @description How the visit is proved; absent when not visited.
+             * @enum {string}
+             */
+            method?: "radius" | "beacon";
         };
         Coverage: {
             total_points: number;
@@ -494,7 +933,10 @@ export interface components {
          *     appears, disappears or moves (gap by start and end, dwell by
          *     start). GPS quality events alone, the input watermark and coverage
          *     numbers do not create a revision; every revision carries their
-         *     state at commit time.
+         *     state at commit time. With a manual decision of the dispatcher in
+         *     force, `result` is the decision, `manual` describes it and
+         *     `auto_result` keeps the automatic result; a change of either
+         *     creates a revision.
          */
         Verdict: {
             trip_id: string;
@@ -533,6 +975,8 @@ export interface components {
             input_watermark: string;
             /** Format: date-time */
             evaluated_at: string;
+            manual?: components["schemas"]["ManualDecision"];
+            auto_result?: components["schemas"]["Tri"];
         };
         TripView: {
             trip_id: string;
@@ -690,7 +1134,7 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
-        /** @description Role is not allowed (FORBIDDEN) or the key is bound to another source (SOURCE_FORBIDDEN) */
+        /** @description Role is not allowed (FORBIDDEN), the key is bound to another source (SOURCE_FORBIDDEN), a record belongs to a device not registered to the key's source (DEVICE_FORBIDDEN) or the browser origin is not allowed (ORIGIN_FORBIDDEN) */
         Forbidden: {
             headers: {
                 [name: string]: unknown;
@@ -699,7 +1143,7 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
-        /** @description Unknown trip or vehicle (TRIP_NOT_FOUND, VEHICLE_NOT_FOUND) */
+        /** @description Unknown trip, vehicle, zone or manual decision (TRIP_NOT_FOUND, VEHICLE_NOT_FOUND, ZONE_NOT_FOUND, DECISION_NOT_FOUND) */
         NotFound: {
             headers: {
                 [name: string]: unknown;
@@ -708,9 +1152,19 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
-        /** @description Body, NDJSON line, single record (64 KiB by default) or record count over the limit (PAYLOAD_TOO_LARGE, RECORD_TOO_LARGE, TOO_MANY_RECORDS) */
+        /** @description Body, NDJSON line, single record (64 KiB by default, or the broker message limit with headers in bus mode) or record count over the limit (PAYLOAD_TOO_LARGE, RECORD_TOO_LARGE, TOO_MANY_RECORDS) */
         PayloadTooLarge: {
             headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description The key exceeded its request rate, or too many requests without a valid key reached the service (RATE_LIMITED); retry after Retry-After seconds */
+        TooManyRequests: {
+            headers: {
+                "Retry-After"?: number;
                 [name: string]: unknown;
             };
             content: {
@@ -756,6 +1210,15 @@ export interface components {
         };
         /** @description Internal error without details (INTERNAL) */
         Internal: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description The trip has no evaluated revision yet (TRIP_NOT_EVALUATED) */
+        NotEvaluated: {
             headers: {
                 [name: string]: unknown;
             };
@@ -840,6 +1303,8 @@ export interface operations {
                  *     source; a key bound to a source accepts only its own source_id.
                  */
                 source_id?: components["schemas"]["Identifier"];
+                /** @description Format of every JSON record; without it a record with `beacon_id` is `beacon-json`, other records `point-json`. Not allowed with text/csv. */
+                format?: "point-json" | "beacon-json";
             };
             header?: never;
             path?: never;
@@ -847,7 +1312,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["PointInput"][];
+                "application/json": (components["schemas"]["PointInput"] | components["schemas"]["BeaconInput"])[];
                 "application/x-ndjson": string;
                 "text/csv": string;
             };
@@ -867,6 +1332,7 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             413: components["responses"]["PayloadTooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
+            429: components["responses"]["TooManyRequests"];
             503: components["responses"]["IngestUnavailable"];
         };
     };
@@ -904,6 +1370,7 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["Forbidden"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["Internal"];
             503: components["responses"]["Timeout"];
         };
@@ -931,6 +1398,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["Internal"];
             503: components["responses"]["Timeout"];
         };
@@ -958,6 +1426,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["Internal"];
             503: components["responses"]["Timeout"];
         };
@@ -989,6 +1458,7 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             409: components["responses"]["NotSupported"];
             413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["Internal"];
             503: components["responses"]["Timeout"];
         };
@@ -1013,6 +1483,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["Forbidden"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["Internal"];
             503: components["responses"]["Timeout"];
         };
@@ -1040,6 +1511,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["Internal"];
             503: components["responses"]["Timeout"];
         };
@@ -1068,6 +1540,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["Internal"];
             503: components["responses"]["Timeout"];
         };
@@ -1101,8 +1574,305 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["Forbidden"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["Internal"];
             503: components["responses"]["Timeout"];
+        };
+    };
+    decideTrip: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tripId: components["parameters"]["TripId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Trip card of the new revision */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TripView"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["NotEvaluated"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Timeout"];
+        };
+    };
+    revokeTripDecision: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tripId: components["parameters"]["TripId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Trip card of the new revision */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TripView"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Timeout"];
+        };
+    };
+    recomputeTrip: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tripId: components["parameters"]["TripId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recompute result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TripRecomputeResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["NotSupported"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Timeout"];
+        };
+    };
+    recomputeRange: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecomputeRequest"];
+            };
+        };
+        responses: {
+            /** @description Recomputed trips and trips with a new revision */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RangeRecomputeResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["NotSupported"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Timeout"];
+        };
+    };
+    daySummary: {
+        parameters: {
+            query?: {
+                /** @description Service date YYYY-MM-DD; default - the current date in the plan time zone. */
+                date?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DaySummary"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Timeout"];
+        };
+    };
+    listZones: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Zones and suggestions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZoneList"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Timeout"];
+        };
+    };
+    addZone: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ZoneRequest"];
+            };
+        };
+        responses: {
+            /** @description Created zone and trips with a new revision */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZoneChange"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["NotSupported"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Timeout"];
+        };
+    };
+    removeZone: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                zoneId: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed zone and trips with a new revision */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZoneChange"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["NotSupported"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Timeout"];
+        };
+    };
+    listAudit: {
+        parameters: {
+            query?: {
+                from?: string;
+                to?: string;
+                action?: "decision.set" | "decision.revoke" | "zone.add" | "zone.remove" | "recompute.trip" | "recompute.range" | "history.reload" | "access.denied";
+                trip_id?: string;
+                /** @description asc - oldest first; desc - newest first. */
+                order?: "asc" | "desc";
+                limit?: number;
+                /** @description Opaque cursor from `next_cursor`; valid only with the same filter and order. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of the audit log */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditPage"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Timeout"];
+        };
+    };
+    whoAmI: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Key description */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KeyInfo"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
         };
     };
     changeStream: {
@@ -1130,6 +1900,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["Forbidden"];
+            429: components["responses"]["TooManyRequests"];
             503: components["responses"]["StreamUnavailable"];
         };
     };

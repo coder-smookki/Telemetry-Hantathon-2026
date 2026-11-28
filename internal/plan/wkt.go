@@ -46,3 +46,26 @@ func ParseWKTLineString(s string) ([]domain.LatLon, error) {
 	}
 	return out, nil
 }
+
+// ErrEndOutsideLine возвращается, если явный конец рейса лежит вне линии.
+var ErrEndOutsideLine = errors.New("plan: trip end position outside the line")
+
+// CheckEndAlong проверяет явное положение конца рейса endAlongM
+// (RoutePattern.EndAlongM) для линии длиной lengthM метров: nil - конец
+// линии; отрицательное значение или больше длины линии (с допуском 1 м на
+// округление) - ErrEndOutsideLine. Если конец раньше конца линии больше чем
+// на 1 м, возвращается предупреждение о непроверяемом остатке линии после
+// конца рейса.
+func CheckEndAlong(endAlongM *float64, lengthM float64) (string, error) {
+	if endAlongM == nil {
+		return "", nil
+	}
+	end := *endAlongM
+	if end < 0 || end > lengthM+1 {
+		return "", fmt.Errorf("%w: %.1f m of %.1f m", ErrEndOutsideLine, end, lengthM)
+	}
+	if rest := lengthM - end; rest > 1 {
+		return fmt.Sprintf("участок линии после конца рейса (%.0f м) не проверяется", rest), nil
+	}
+	return "", nil
+}

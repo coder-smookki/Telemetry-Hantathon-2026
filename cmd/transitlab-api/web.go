@@ -18,12 +18,16 @@ const webCacheImmutable = "public, max-age=31536000, immutable"
 // webCSP - политика безопасности содержимого веб-клиента: скрипты, стили и
 // рабочие только с того же адреса (рабочий картографической библиотеки -
 // файл assets/ или blob:), шрифты с того же адреса и встроенные сборщиком
-// как data:, изображения и запросы ещё к тайлам OpenStreetMap, WebSocket
-// API, без встраивания страницы в чужие фреймы и без плагинов. Внедрённый
-// скрипт не может загрузить код с другого адреса и отправить ключ API на
-// чужой хост.
+// как data:, изображения и запросы ещё к тайлам OpenStreetMap, без
+// встраивания страницы в чужие фреймы и без плагинов. Запросы (fetch,
+// XMLHttpRequest, WebSocket) - только к тому же адресу и к тайлам:
+// источник 'self' по CSP Level 3 разрешает и ws:/wss: того же хоста, а схемы
+// ws: и wss: без хоста не указаны, потому что они разрешили бы WebSocket к
+// любому хосту. Внедрённый скрипт не может загрузить код с другого адреса и
+// отправить ключ API на чужой хост запросом или WebSocket; переход страницы
+// на чужой адрес CSP не запрещает.
 const webCSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://tile.openstreetmap.org; " +
-	"connect-src 'self' ws: wss: https://tile.openstreetmap.org; worker-src 'self' blob:; font-src 'self' data:; object-src 'none'; " +
+	"connect-src 'self' https://tile.openstreetmap.org; worker-src 'self' blob:; font-src 'self' data:; object-src 'none'; " +
 	"base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 
 // webIOTimeout - предел времени чтения запроса и записи ответа файла

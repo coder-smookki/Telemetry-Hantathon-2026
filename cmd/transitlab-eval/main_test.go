@@ -78,7 +78,7 @@ func fixture(t *testing.T) map[string]string {
 func evalReport(t *testing.T, f map[string]string, asOf string) report {
 	t.Helper()
 	out := filepath.Join(t.TempDir(), "report.json")
-	if err := run(f["case.csv"], f["fwd.wkt"], f["rev.wkt"], f["trips.json"], f["stops.csv"], f["schedule.json"], "UTC", 100, 15, asOf, out); err != nil {
+	if err := run(f["case.csv"], f["fwd.wkt"], f["rev.wkt"], f["trips.json"], f["stops.csv"], f["schedule.json"], "UTC", 100, 15, asOf, false, out); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(out)

@@ -1,5 +1,7 @@
 {
-  "local-viewer-demo-key": {"role": "viewer", "tenant_id": "default"},
-  "local-dispatcher-demo-key": {"role": "dispatcher", "tenant_id": "default"},
-  "local-ingest-demo-key": {"role": "ingest", "tenant_id": "default", "source_id": "sim"}
+  "local-viewer-demo-key": {"role": "viewer", "tenant_id": "default", "name": "viewer-demo"},
+  "local-manager-demo-key": {"role": "manager", "tenant_id": "default", "name": "manager-demo"},
+  "local-dispatcher-demo-key": {"role": "dispatcher", "tenant_id": "default", "name": "dispatcher-demo"},
+  "local-engineer-demo-key": {"role": "engineer", "tenant_id": "default", "name": "engineer-demo"},
+  "local-ingest-demo-key": {"role": "ingest", "tenant_id": "default", "source_id": "sim", "devices": ["SYN-V*"], "name": "ingest-demo"}
 }

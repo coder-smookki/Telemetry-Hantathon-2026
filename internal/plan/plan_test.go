@@ -97,3 +97,24 @@ func TestOrientStopsDetectsSwappedAxes(t *testing.T) {
 		t.Fatal("direction without stops must fail")
 	}
 }
+
+// TestCheckEndAlong проверяет явный конец рейса: без значения и на конце
+// линии - без предупреждений, раньше конца - предупреждение о
+// непроверяемом остатке, вне линии - ошибка.
+func TestCheckEndAlong(t *testing.T) {
+	v := func(x float64) *float64 { return &x }
+	if w, err := CheckEndAlong(nil, 1000); w != "" || err != nil {
+		t.Fatalf("nil: %q %v", w, err)
+	}
+	if w, err := CheckEndAlong(v(1000.4), 1000); w != "" || err != nil {
+		t.Fatalf("line end: %q %v", w, err)
+	}
+	if w, err := CheckEndAlong(v(700), 1000); err != nil || !strings.Contains(w, "300 м") {
+		t.Fatalf("early end: %q %v", w, err)
+	}
+	for _, bad := range []float64{-1, 1002} {
+		if _, err := CheckEndAlong(v(bad), 1000); !errors.Is(err, ErrEndOutsideLine) {
+			t.Fatalf("%v: %v", bad, err)
+		}
+	}
+}

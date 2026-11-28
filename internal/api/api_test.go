@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,46 +27,58 @@ func decodeError(t *testing.T, body []byte) ErrorBody {
 }
 
 // TestRoleMatrix проверяет запрет по умолчанию и матрицу ролей для каждого
-// маршрута (L15 role deny): без ключа и с неизвестным или коротким ключом -
-// 401, роль без разрешения - 403, разрешённая роль проходит проверку.
+// маршрута (L15 role deny, решения заказчика 28.11.2026): без ключа и с
+// неизвестным или коротким ключом - 401, роль без разрешения - 403 FORBIDDEN,
+// разрешённая роль проходит проверку. Роли: диспетчер (чтение, сводка,
+// ручное решение, зоны, завершение рейсов, аудит), руководитель и прежнее
+// имя viewer (чтение и сводка), инженер (чтение, загрузка истории,
+// пересчёт, очередь разбора, аудит), источник (только приём своего
+// источника).
 func TestRoleMatrix(t *testing.T) {
-	eng := newFakeEngine()
-	eng.addVerdict(domain.Verdict{TripID: "T1", TenantID: "t1", Revision: 1})
-	eng.setPosition(ports.LivePosition{TenantID: "t1", DeviceID: "D1", Version: 1})
-	h := newTestAPI(t, eng, nil)
 	type route struct {
 		method, path, contentType, body string
+		ok                              int
 	}
 	routes := map[string]route{
-		"ingest":    {http.MethodPost, "/api/v1/telemetry?source_id=s1", MediaJSON, `[{"vehicle_id":"D1"}]`},
-		"trips":     {http.MethodGet, "/api/v1/trips", "", ""},
-		"trip":      {http.MethodGet, "/api/v1/trips/T1", "", ""},
-		"revisions": {http.MethodGet, "/api/v1/trips/T1/revisions", "", ""},
-		"advance":   {http.MethodPost, "/api/v1/lifecycle/advance", MediaJSON, `{}`},
-		"vehicles":  {http.MethodGet, "/api/v1/vehicles", "", ""},
-		"live":      {http.MethodGet, "/api/v1/vehicles/D1/live", "", ""},
-		"outages":   {http.MethodGet, "/api/v1/vehicles/D1/outages", "", ""},
-		"review":    {http.MethodGet, "/api/v1/review", "", ""},
+		"ingest":          {http.MethodPost, "/api/v1/telemetry?source_id=src-1", MediaJSON, `[{"vehicle_id":"D1"}]`, http.StatusAccepted},
+		"trips":           {http.MethodGet, "/api/v1/trips", "", "", http.StatusOK},
+		"trip":            {http.MethodGet, "/api/v1/trips/T1", "", "", http.StatusOK},
+		"revisions":       {http.MethodGet, "/api/v1/trips/T1/revisions", "", "", http.StatusOK},
+		"advance":         {http.MethodPost, "/api/v1/lifecycle/advance", MediaJSON, `{}`, http.StatusOK},
+		"vehicles":        {http.MethodGet, "/api/v1/vehicles", "", "", http.StatusOK},
+		"live":            {http.MethodGet, "/api/v1/vehicles/D1/live", "", "", http.StatusOK},
+		"outages":         {http.MethodGet, "/api/v1/vehicles/D1/outages", "", "", http.StatusOK},
+		"review":          {http.MethodGet, "/api/v1/review", "", "", http.StatusOK},
+		"decide":          {http.MethodPost, "/api/v1/trips/T1/decision", MediaJSON, `{"result":"PASS","reason":"авария, рейс выполнен"}`, http.StatusOK},
+		"revoke":          {http.MethodDelete, "/api/v1/trips/T2/decision", "", "", http.StatusNotFound},
+		"recompute":       {http.MethodPost, "/api/v1/trips/T1/recompute", "", "", http.StatusOK},
+		"recompute-range": {http.MethodPost, "/api/v1/recompute", MediaJSON, `{"from":"2026-11-28T00:00:00Z","to":"2026-11-28T12:00:00Z"}`, http.StatusOK},
+		"summary":         {http.MethodGet, "/api/v1/summary?date=2026-11-28", "", "", http.StatusOK},
+		"zones":           {http.MethodGet, "/api/v1/zones", "", "", http.StatusOK},
+		"zone-add":        {http.MethodPost, "/api/v1/zones", MediaJSON, `{"center":{"lat":61.0,"lon":69.0},"radius_m":500,"from":"2026-11-28T00:00:00Z","to":"2026-11-28T06:00:00Z","reason":"глушение"}`, http.StatusCreated},
+		"zone-remove":     {http.MethodDelete, "/api/v1/zones/zone-404", "", "", http.StatusNotFound},
+		"audit":           {http.MethodGet, "/api/v1/audit", "", "", http.StatusOK},
+		"me":              {http.MethodGet, "/api/v1/me", "", "", http.StatusOK},
 	}
-	allowed := map[string]int{"ingest": http.StatusAccepted, "advance": http.StatusOK}
-	cases := []struct {
-		key   string
-		allow map[string]bool
-	}{
-		{keyViewer, map[string]bool{"trips": true, "trip": true, "revisions": true, "vehicles": true, "live": true, "outages": true}},
-		{keyDispatcher, map[string]bool{"ingest": true, "trips": true, "trip": true, "revisions": true, "advance": true, "vehicles": true, "live": true, "outages": true, "review": true}},
-		{keyIngest, map[string]bool{"ingest": true}},
+	read := []string{"trips", "trip", "revisions", "vehicles", "live", "outages"}
+	allow := map[string][]string{
+		keyViewer:     append([]string{"summary", "me"}, read...),
+		keyManager:    append([]string{"summary", "me"}, read...),
+		keyDispatcher: append([]string{"summary", "advance", "decide", "revoke", "zones", "zone-add", "zone-remove", "audit", "me"}, read...),
+		keyEngineer:   append([]string{"ingest", "review", "recompute", "recompute-range", "audit", "me"}, read...),
+		keyIngestSrc:  {"ingest", "me"},
 	}
-	for _, c := range cases {
+	for key, names := range allow {
+		eng := newFakeEngine()
+		eng.addVerdict(domain.Verdict{TripID: "T1", TenantID: "t1", Revision: 1, Result: domain.TriFail})
+		eng.setPosition(ports.LivePosition{TenantID: "t1", DeviceID: "D1", Version: 1})
+		h := newTestAPI(t, eng, nil)
 		for name, rt := range routes {
-			t.Run(c.key+"/"+name, func(t *testing.T) {
-				rec := do(t, h, rt.method, rt.path, c.key, rt.contentType, rt.body)
+			t.Run(key+"/"+name, func(t *testing.T) {
+				rec := do(t, h, rt.method, rt.path, key, rt.contentType, rt.body)
 				want := http.StatusForbidden
-				if c.allow[name] {
-					want = http.StatusOK
-					if s, ok := allowed[name]; ok {
-						want = s
-					}
+				if slices.Contains(names, name) {
+					want = rt.ok
 				}
 				if rec.Code != want {
 					t.Fatalf("status = %d, want %d: %s", rec.Code, want, rec.Body)
@@ -76,12 +89,75 @@ func TestRoleMatrix(t *testing.T) {
 			})
 		}
 	}
+	h := newTestAPI(t, newFakeEngine(), nil)
 	for name, rt := range routes {
 		for _, key := range []string{"", "unknown-key-0000000000", keyShort} {
 			rec := do(t, h, rt.method, rt.path, key, rt.contentType, rt.body)
 			if rec.Code != http.StatusUnauthorized || decodeError(t, rec.Body.Bytes()).Code != CodeUnauthenticated {
 				t.Fatalf("%s with key %q: status = %d: %s", name, key, rec.Code, rec.Body)
 			}
+		}
+	}
+}
+
+// TestKeyValidation проверяет правила ключей: известные роли, включая
+// прежнее имя viewer; ключ источника обязан быть закреплён за source_id;
+// имя ключа - допустимый идентификатор.
+func TestKeyValidation(t *testing.T) {
+	cases := []struct {
+		name string
+		key  Key
+		ok   bool
+	}{
+		{"manager", Key{Role: RoleManager, TenantID: "t"}, true},
+		{"viewer alias", Key{Role: RoleViewer, TenantID: "t"}, true},
+		{"engineer unbound", Key{Role: RoleEngineer, TenantID: "t"}, true},
+		{"ingest bound", Key{Role: RoleIngest, TenantID: "t", SourceID: "s1", Devices: []string{"D1"}}, true},
+		{"ingest any device", Key{Role: RoleIngest, TenantID: "t", SourceID: "s1", Devices: []string{AnyDevice}}, true},
+		{"ingest device prefix", Key{Role: RoleIngest, TenantID: "t", SourceID: "s1", Devices: []string{"SYN-V*", "Автобус 7"}}, true},
+		{"ingest without devices", Key{Role: RoleIngest, TenantID: "t", SourceID: "s1"}, false},
+		{"ingest unbound", Key{Role: RoleIngest, TenantID: "t", Devices: []string{"D1"}}, false},
+		{"star inside device", Key{Role: RoleIngest, TenantID: "t", SourceID: "s1", Devices: []string{"D*1"}}, false},
+		{"blank device", Key{Role: RoleIngest, TenantID: "t", SourceID: "s1", Devices: []string{" D1"}}, false},
+		{"control char device", Key{Role: RoleIngest, TenantID: "t", SourceID: "s1", Devices: []string{"D\x001"}}, false},
+		{"engineer with devices", Key{Role: RoleEngineer, TenantID: "t", Devices: []string{"D1"}}, true},
+		{"unknown role", Key{Role: "controller", TenantID: "t"}, false},
+		{"bad name", Key{Role: RoleDispatcher, TenantID: "t", Name: "a b"}, false},
+		{"named", Key{Role: RoleDispatcher, TenantID: "t", Name: "ivanov"}, true},
+	}
+	for _, c := range cases {
+		err := Options{Keys: map[string]Key{"key-value-0123456789": c.key}}.Validate()
+		if (err == nil) != c.ok {
+			t.Errorf("%s: err = %v, want ok %t", c.name, err, c.ok)
+		}
+	}
+}
+
+// TestMe проверяет сведения о ключе: основное имя роли (viewer ->
+// manager), арендатор, источник, имя для аудита (заданное или отпечаток без
+// значения ключа) и разрешения.
+func TestMe(t *testing.T) {
+	h := newTestAPI(t, newFakeEngine(), nil)
+	cases := []struct {
+		key, role, name string
+		perms           []string
+	}{
+		{keyViewer, "manager", "manager-", []string{"read", "self", "summary"}},
+		{keyDispatcher, "dispatcher", "disp-1", []string{"advance", "audit", "decide", "read", "self", "summary", "zones"}},
+		{keyEngineer, "engineer", "eng-1", []string{"audit", "ingest", "read", "recompute", "review", "self"}},
+		{keyIngestSrc, "ingest", "ingest-", []string{"ingest", "self"}},
+	}
+	for _, c := range cases {
+		rec := do(t, h, http.MethodGet, "/api/v1/me", c.key, "", "")
+		var info KeyInfo
+		if err := json.Unmarshal(rec.Body.Bytes(), &info); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", c.key, rec.Code, rec.Body)
+		}
+		if string(info.Role) != c.role || info.TenantID != "t1" || !strings.HasPrefix(info.Name, c.name) || !slices.Equal(info.Permissions, c.perms) {
+			t.Errorf("%s: %+v", c.key, info)
+		}
+		if strings.Contains(rec.Body.String(), c.key) {
+			t.Errorf("%s: response contains the key value", c.key)
 		}
 	}
 }

@@ -3,7 +3,7 @@
  * качество данных и стоянки. В API нет общего списка событий, поэтому
  * экран читает карточки рейсов (не больше MAX_TRIPS, по EVENT_CONCURRENCY
  * запросов одновременно) и собирает их нарушения, разрывы, события
- * качества GPS и стоянки.
+ * качества ГЛОНАСС/GPS и стоянки.
  */
 import { useMemo, useState } from 'react';
 import type { ApiClient } from '../api/client';
@@ -33,7 +33,7 @@ export interface FeedEvent {
 /** Категория фильтра событий. */
 type Category = 'all' | 'violation' | 'quality' | 'info';
 
-/** События карточки card: нарушения, разрывы, качество GPS и стоянки. */
+/** События карточки card: нарушения, разрывы, качество ГЛОНАСС/GPS и стоянки. */
 export function eventsOfCard(card: TripCard): FeedEvent[] {
   const v = card.verdict;
   const vehicleId = v.vehicle_id ?? '';
