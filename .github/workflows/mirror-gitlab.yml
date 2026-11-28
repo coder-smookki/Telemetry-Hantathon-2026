@@ -1,0 +1,49 @@
+name: Mirror to GitLab
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-gitlab
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Push main to GitLab
+        env:
+          GITLAB_MIRROR_KEY: ${{ secrets.GITLAB_MIRROR_KEY }}
+          GITLAB_URL: ssh://git@gitlab.hackathon.uriit.ru:2224/smk/KAI-Hantaton-2026.git
+          GITLAB_HOST_KEY: "[gitlab.hackathon.uriit.ru]:2224 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFH4ZYxmQk8M8k2LGCnJv+7vanu6Z84En9hQk7fNhgBk"
+        run: |
+          set -euo pipefail
+          if [ -z "${GITLAB_MIRROR_KEY:-}" ]; then
+            echo "::notice::GITLAB_MIRROR_KEY is not set, mirroring skipped"
+            exit 0
+          fi
+          key="$(mktemp)"
+          hosts="$(mktemp)"
+          trap 'rm -f "$key" "$hosts"' EXIT
+          printf '%s\n' "$GITLAB_MIRROR_KEY" > "$key"
+          chmod 600 "$key"
+          printf '%s\n' "$GITLAB_HOST_KEY" > "$hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$hosts -o StrictHostKeyChecking=yes"
+          git fetch --no-tags "$GITLAB_URL" +refs/heads/main:refs/remotes/gitlab/main
+          if git merge-base --is-ancestor HEAD refs/remotes/gitlab/main && git diff --quiet HEAD refs/remotes/gitlab/main; then
+            echo "GitLab main already has this tree"
+            exit 0
+          fi
+          if ! git merge-base --is-ancestor refs/remotes/gitlab/main HEAD; then
+            git -c user.name=coder-smookki -c user.email=medved3loy@yandex.ru \
+              merge -s ours --allow-unrelated-histories --no-edit -m "Синхронизация с GitHub" refs/remotes/gitlab/main
+          fi
+          git diff --quiet "$GITHUB_SHA" HEAD
+          git push "$GITLAB_URL" HEAD:refs/heads/main

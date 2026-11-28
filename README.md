@@ -8,6 +8,7 @@
   <img alt="Хантатон 2026: кейс 14" src="https://img.shields.io/badge/Хантатон%202026-кейс%2014-245DCC?style=for-the-badge">
   <img alt="Контроль выполнения рейсов" src="https://img.shields.io/badge/контроль-выполнения%20рейсов-1F8A8A?style=for-the-badge">
   <br>
+  <a href="https://github.com/coder-smookki/Telemetry-Hantathon-2026/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/coder-smookki/Telemetry-Hantathon-2026/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <img alt="Go 1.27" src="https://img.shields.io/badge/Go-1.27-00ADD8?style=flat-square&logo=go&logoColor=white">
   <img alt="WGS84" src="https://img.shields.io/badge/геометрия-WGS84%20без%20Web%20Mercator-555555?style=flat-square">
   <img alt="Шаг телематики 5-30 с" src="https://img.shields.io/badge/шаг%20телематики-5--30%20с-92B6FF?style=flat-square">
