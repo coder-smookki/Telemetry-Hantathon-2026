@@ -1,0 +1,44 @@
+default:
+  image: golang:1.27.4-bookworm
+  tags: [transitlab]
+
+variables:
+  GOPATH: $CI_PROJECT_DIR/.go
+  GOFLAGS: -buildvcs=false
+
+cache:
+  key: go-modules
+  paths:
+    - .go/pkg/mod
+
+stages:
+  - check
+  - test
+
+check:
+  stage: check
+  script:
+    - unformatted="$(gofmt -l $(git ls-files '*.go'))"; if [ -n "$unformatted" ]; then echo "$unformatted"; exit 1; fi
+    - go vet ./...
+    - go vet -tags postgres ./...
+    - go build -tags postgres ./...
+    - go run ./tools/releasecheck .
+
+unit:
+  stage: test
+  script:
+    - go test -count=1 -race ./...
+    - go test -count=1 -race -tags postgres ./cmd/transitlab-api/...
+
+integration:
+  stage: test
+  services:
+    - name: postgis/postgis:18-3.6
+      alias: db
+  variables:
+    POSTGRES_DB: transitlab
+    POSTGRES_USER: transitlab
+    POSTGRES_PASSWORD: transitlab
+    DATABASE_URL: postgres://transitlab:transitlab@db:5432/transitlab?sslmode=disable
+  script:
+    - go test -count=1 -race -tags postgres ./internal/store/postgres/... ./cmd/transitlab-migrate/... ./cmd/transitlab-api/...

@@ -1,16 +1,116 @@
-name: CI
+name: CI/CD
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
+    name: Сборка, проверки и тесты
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: gofmt, go vet, тесты с -race, правила релиза
+        uses: docker/build-push-action@v7
         with:
-          go-version-file: go.mod
-      - run: make fmt-check vet test build release-check
+          context: .
+          target: check
+          cache-from: type=gha,scope=check
+          cache-to: type=gha,scope=check,mode=max
+
+  integration:
+    name: PostgreSQL и PostGIS
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Интеграционные тесты хранилища
+        run: docker compose --profile test run --rm --build integration
+      - name: Остановка
+        if: always()
+        run: docker compose --profile test down --volumes
+
+  compose:
+    name: Запуск через Docker Compose
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: База, миграции, план и API
+        run: docker compose up --build --detach --wait api
+      - name: Поток симулятора через API
+        run: docker compose run --rm feed
+      - name: Проверка ответов API
+        run: |
+          curl -fsS http://127.0.0.1:8080/healthz
+          curl -fsS -H "X-API-Key: local-viewer-demo-key" "http://127.0.0.1:8080/api/v1/trips" -o trips.json
+          python3 -c 'import json; d = json.load(open("trips.json")); items = d["items"] if isinstance(d, dict) else d; assert len(items) > 0, "нет рейсов"; print(len(items), "рейсов")'
+      - name: Журналы сервисов
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Остановка
+        if: always()
+        run: docker compose down --volumes
+
+  image:
+    name: Образ в GitHub Container Registry
+    if: github.event_name == 'push'
+    needs: [check, integration, compose]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/coder-smookki/telemetry-hantathon-2026
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=sha
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: runtime
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=runtime
+          cache-to: type=gha,scope=runtime,mode=max
+
+  release:
+    name: Релиз с бинарными файлами
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check, integration, compose]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Сборка для Linux, macOS и Windows
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: dist
+          outputs: type=local,dest=dist
+      - name: Публикация релиза
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz --title "Transit Lab $GITHUB_REF_NAME" --generate-notes

@@ -1,0 +1,119 @@
+name: transitlab
+
+x-database-url: &database-url postgres://transitlab:transitlab@db:5432/transitlab?sslmode=disable
+
+x-app-build: &app-build
+  context: .
+  target: runtime
+
+services:
+  db:
+    image: postgis/postgis:18-3.6
+    platform: linux/amd64
+    environment:
+      POSTGRES_DB: transitlab
+      POSTGRES_USER: transitlab
+      POSTGRES_PASSWORD: transitlab
+    volumes:
+      - db-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U transitlab -d transitlab"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+      start_period: 30s
+
+  migrate:
+    image: transitlab:local
+    build: *app-build
+    command: ["transitlab-migrate", "up"]
+    environment:
+      DATABASE_URL: *database-url
+    depends_on:
+      db:
+        condition: service_healthy
+
+  plan:
+    image: transitlab:local
+    build: *app-build
+    command: ["transitlab-e2e", "builtin-plan", "-vehicles", "4", "-round-trips", "2", "-out", "/work/plan.json"]
+    volumes:
+      - work:/work
+
+  api:
+    image: transitlab:local
+    build: *app-build
+    command:
+      - transitlab-api
+      - -listen
+      - 0.0.0.0:8080
+      - -plan
+      - /work/plan.json
+      - -keys
+      - /etc/transitlab/keys.json
+      - -advance-every
+      - 10s
+    environment:
+      DATABASE_URL: *database-url
+    volumes:
+      - work:/work:ro
+      - ./docker/demo-keys.json:/etc/transitlab/keys.json:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      plan:
+        condition: service_completed_successfully
+
+  feed:
+    image: transitlab:local
+    build: *app-build
+    command:
+      - transitlab-e2e
+      - sim
+      - -url
+      - http://api:8080
+      - -key
+      - local-dispatcher-demo-key
+      - -plan
+      - /work/plan.json
+      - -scenario
+      - two-deviations
+      - -out
+      - /work/feed.json
+    volumes:
+      - work:/work
+    depends_on:
+      api:
+        condition: service_healthy
+
+  integration:
+    profiles: ["test"]
+    build:
+      context: .
+      target: base
+    command:
+      - go
+      - test
+      - -count=1
+      - -race
+      - -tags
+      - postgres
+      - ./internal/store/postgres/...
+      - ./cmd/transitlab-migrate/...
+      - ./cmd/transitlab-api/...
+    environment:
+      DATABASE_URL: *database-url
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  db-data:
+  work:
