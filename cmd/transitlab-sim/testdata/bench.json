@@ -1,0 +1,13 @@
+{
+  "run_id": "bench",
+  "seed": 20261128,
+  "builtin_plan": {"vehicles": 10, "round_trips": 3},
+  "transport": {"random_outages_per_vehicle": 1, "random_outage_min_s": 300, "random_outage_max_s": 1500},
+  "injections": [
+    {"type": "lateral_deviation", "at_s": 200, "duration_s": 30, "distance_m": 180},
+    {"type": "lateral_deviation", "at_s": 450, "duration_s": 90, "distance_m": 200},
+    {"type": "lateral_deviation", "at_s": 800, "duration_s": 240, "distance_m": 250},
+    {"type": "lateral_deviation", "at_s": 1150, "duration_s": 20, "distance_m": 150},
+    {"type": "gps_spike", "at_s": 600, "distance_m": 800}
+  ]
+}

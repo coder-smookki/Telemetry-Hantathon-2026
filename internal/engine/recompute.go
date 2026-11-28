@@ -1,0 +1,278 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"time"
+
+	"transitlab/internal/assign"
+	"transitlab/internal/domain"
+	"transitlab/internal/memstore"
+	"transitlab/internal/policy"
+	"transitlab/internal/ports"
+	"transitlab/internal/routecontrol"
+	"transitlab/internal/telemetry"
+)
+
+// commitAttempts - число попыток записи ревизии при конфликте CAS с другим
+// писателем того же хранилища.
+const commitAttempts = 3
+
+// recomputeDirty забирает отмеченные рейсы и пересчитывает их по
+// возрастанию идентификатора. Возвращает рейсы с новой ревизией и
+// уведомления trip.revised. При ошибке необработанные рейсы снова
+// отмечаются и ошибка возвращается.
+func (e *Engine) recomputeDirty(ctx context.Context) ([]string, []ports.Notification, error) {
+	e.mu.Lock()
+	ids := make([]string, 0, len(e.dirty))
+	marks := make(map[string]dirtyMark, len(e.dirty))
+	for id, m := range e.dirty {
+		ids = append(ids, id)
+		marks[id] = m
+	}
+	e.dirty = map[string]dirtyMark{}
+	e.mu.Unlock()
+	sort.Strings(ids)
+	var revised []string
+	var notes []ports.Notification
+	for i, id := range ids {
+		v, changed, err := e.recompute(ctx, id, marks[id])
+		if err != nil {
+			e.mu.Lock()
+			for _, rest := range ids[i:] {
+				m := e.dirty[rest]
+				o := marks[rest]
+				e.dirty[rest] = dirtyMark{data: m.data || o.data, late: m.late || o.late, finish: m.finish || o.finish}
+			}
+			e.mu.Unlock()
+			return revised, notes, fmt.Errorf("engine: recompute %s: %w", id, err)
+		}
+		if changed {
+			revised = append(revised, id)
+			notes = append(notes, ports.Notification{Kind: NotifyTripRevised, TripID: id, Version: int64(v.Revision), Payload: v})
+		}
+	}
+	return revised, notes, nil
+}
+
+// recompute пересчитывает рейс tripID по полной истории его наблюдений под
+// мьютексом владельца и сохраняет новую ревизию, только если изменилось
+// каноническое содержание решения (Canonical). Возвращает последнюю ревизию
+// и признак создания новой.
+func (e *Engine) recompute(ctx context.Context, tripID string, mark dirtyMark) (domain.Verdict, bool, error) {
+	lk := e.tripLock(tripID)
+	lk.Lock()
+	defer lk.Unlock()
+	trip, ok := e.trips[tripID]
+	if !ok {
+		return domain.Verdict{}, false, fmt.Errorf("unknown trip %s", tripID)
+	}
+	win, _ := e.assigner.Window(tripID)
+	var obs []domain.Observation
+	if dev, ok := e.assigner.Device(tripID); ok {
+		got, err := e.store.Range(ctx, e.tenant, dev, win.Start, win.End)
+		if err != nil {
+			return domain.Verdict{}, false, err
+		}
+		for _, o := range got {
+			if a := e.assigner.Assign(dev, o.EventTime); a.Outcome == assign.Assigned && a.TripID == tripID {
+				obs = append(obs, memstore.CloneObservation(o))
+			}
+		}
+	}
+	sort.Slice(obs, func(i, j int) bool { return memstore.Less(obs[i], obs[j]) })
+	e.mu.Lock()
+	finished := e.finished[tripID]
+	e.mu.Unlock()
+	v := e.evaluate(trip, win, obs, finished, e.clock())
+	for attempt := 0; ; attempt++ {
+		latest, had, err := e.revs.Latest(ctx, tripID)
+		if err != nil {
+			return domain.Verdict{}, false, err
+		}
+		if had && Canonical(latest).Equal(Canonical(v)) {
+			return latest, false, nil
+		}
+		expected := 0
+		if had {
+			expected = latest.Revision
+		}
+		v.ChangeReason = changeReason(latest, had, v, mark)
+		saved, err := e.revs.Commit(ctx, v, expected)
+		if errors.Is(err, ports.ErrRevisionConflict) && attempt+1 < commitAttempts {
+			continue
+		}
+		if err != nil {
+			return domain.Verdict{}, false, err
+		}
+		return saved, true, nil
+	}
+}
+
+// evaluate вычисляет вердикт рейса по наблюдениям obs, упорядоченным по
+// memstore.Less: кинематический фильтр на копии, контроль трассы (C),
+// сопоставление остановок, критерии A и B, объединение и решение по
+// состоянию рейса. Для незавершённого рейса окно оценки обрезается моментом
+// max(now, последнее время измерения), будущие остановки остаются PENDING.
+func (e *Engine) evaluate(trip domain.TripInstance, win assign.Window, obs []domain.Observation, finished bool, now time.Time) domain.Verdict {
+	pol := e.pol
+	pattern := e.patterns[trip.PatternID]
+	line := e.lines[trip.PatternID]
+	telemetry.FlagKinematics(obs, pol.ImpliedSpeedMaxKmh, e.maxBurstS)
+	lifecycle := domain.LifecycleInProgress
+	if finished {
+		lifecycle = domain.LifecycleFinished
+	}
+	var watermark time.Time
+	for _, o := range obs {
+		if o.EventTime.After(watermark) {
+			watermark = o.EventTime
+		}
+	}
+	windowEnd := win.End
+	if !finished {
+		limit := now
+		if watermark.After(limit) {
+			limit = watermark
+		}
+		if limit.Before(windowEnd) {
+			windowEnd = limit
+		}
+	}
+	tr := routecontrol.DetectTrace(routecontrol.TraceInput{
+		TripID: trip.TripID, Line: line, Obs: obs, Policy: pol,
+		WindowStart: win.Start, WindowEnd: windowEnd, PlannedStart: trip.PlannedStart,
+	})
+	stops := routecontrol.MatchStops(routecontrol.StopInput{
+		Line: line, Stops: pattern.Stops, Planned: plannedStopTimes(trip, pattern), Obs: obs, Policy: pol,
+		WindowStart: win.Start, WindowEnd: windowEnd, Finished: finished, CoverageKnown: tr.Trace != domain.TriUnknown,
+	})
+	a := policy.EvaluateCheckpoints(stops, pol.CheckpointEnabled)
+	b, counts := policy.EvaluateStops(stops, pol)
+	c := domain.Criterion{Enabled: true, State: tr.Trace, Reasons: tr.Reasons}
+	combined := policy.CombineAB(pol.Combine, a, b)
+	raw := policy.ApplyTrace(combined, tr.Trace)
+	result, status, insufficient := policy.Decide(raw, lifecycle)
+	var reasons []string
+	for _, cr := range []domain.Criterion{a, b, c} {
+		if cr.Enabled {
+			for _, r := range cr.Reasons {
+				reasons = appendOnce(reasons, r)
+			}
+		}
+	}
+	if insufficient {
+		reasons = appendOnce(reasons, domain.ReasonInsufficientEvidence)
+	}
+	if reasons == nil {
+		reasons = []string{}
+	}
+	planVersion := e.plan.PlanVersion
+	if planVersion == "" {
+		planVersion = pattern.PlanVersion
+	}
+	return domain.Verdict{
+		TripID:           trip.TripID,
+		PatternID:        trip.PatternID,
+		PlanVersion:      planVersion,
+		PolicyID:         pol.PolicyID,
+		PolicyVersion:    pol.Version,
+		AlgorithmVersion: Version + "/" + routecontrol.AlgorithmVersion + "/" + telemetry.QualityVersion,
+		Lifecycle:        lifecycle,
+		Status:           status,
+		Result:           result,
+		ReasonCodes:      reasons,
+		A:                a,
+		B:                b,
+		C:                c,
+		Combined:         combined,
+		StopCounts:       counts,
+		Stops:            stops,
+		Violations:       violations(trip.TripID, tr.Deviations, stops, pol),
+		Coverage:         tr.Coverage,
+		EvidenceComplete: raw != domain.TriUnknown,
+		InputRevision:    int64(len(obs)),
+		InputWatermark:   watermark,
+		EvaluatedAt:      now,
+	}
+}
+
+// plannedStopTimes возвращает плановые времена вхождений остановок рейса:
+// StopTimes рейса при совпадении длины с вариантом, иначе PlannedStart +
+// PlannedOffsetS; вхождение без плана получает нулевое время.
+func plannedStopTimes(trip domain.TripInstance, pattern domain.RoutePattern) []time.Time {
+	if len(trip.StopTimes) == len(pattern.Stops) {
+		return append([]time.Time(nil), trip.StopTimes...)
+	}
+	out := make([]time.Time, len(pattern.Stops))
+	for i, s := range pattern.Stops {
+		if s.PlannedOffsetS != nil {
+			out[i] = trip.PlannedStart.Add(time.Duration(*s.PlannedOffsetS) * time.Second)
+		}
+	}
+	return out
+}
+
+// violations собирает нарушения рейса: подтверждённые сходы и события
+// MISSED/EARLY/LATE по остановкам и КП. Для пропуска границы события -
+// окно допуска планового времени, для раннего и позднего посещения -
+// фактическое время.
+func violations(tripID string, deviations []domain.Event, stops []domain.StopVisit, pol domain.Policy) []domain.Event {
+	out := make([]domain.Event, 0, len(deviations))
+	for _, d := range deviations {
+		out = append(out, memstore.CloneEvent(d))
+	}
+	for _, s := range stops {
+		var typ domain.EventType
+		switch {
+		case s.Status == domain.VisitMissed && s.IsCheckpoint:
+			typ = domain.EventCheckpointMissed
+		case s.Status == domain.VisitMissed:
+			typ = domain.EventMissedStop
+		case s.Status == domain.VisitEarly && s.IsCheckpoint:
+			typ = domain.EventCheckpointEarly
+		case s.Status == domain.VisitEarly:
+			typ = domain.EventStopEarly
+		case s.Status == domain.VisitLate && s.IsCheckpoint:
+			typ = domain.EventCheckpointLate
+		case s.Status == domain.VisitLate:
+			typ = domain.EventStopLate
+		default:
+			continue
+		}
+		seq := s.Seq
+		ev := domain.Event{
+			ID:        fmt.Sprintf("%s/stop/%d/%s", tripID, s.Seq, s.Status),
+			Type:      typ,
+			TripID:    tripID,
+			StopSeq:   &seq,
+			Confirmed: true,
+			Evidence:  append([]string(nil), s.Evidence...),
+			Note:      s.Name,
+		}
+		switch {
+		case s.ActualTime != nil:
+			ev.Start = domain.TimeBound{Earliest: *s.ActualTime, Latest: *s.ActualTime}
+			ev.End = ev.Start
+		case s.PlannedTime != nil:
+			from := s.PlannedTime.Add(-time.Duration(pol.EarlyToleranceS) * time.Second)
+			to := s.PlannedTime.Add(time.Duration(pol.LateToleranceS) * time.Second)
+			ev.Start = domain.TimeBound{Earliest: from, Latest: from}
+			ev.End = domain.TimeBound{Earliest: to, Latest: to}
+			ev.MaxDurationS = to.Sub(from).Seconds()
+		}
+		out = append(out, ev)
+	}
+	return out
+}
+
+func appendOnce(list []string, s string) []string {
+	for _, x := range list {
+		if x == s {
+			return list
+		}
+	}
+	return append(list, s)
+}

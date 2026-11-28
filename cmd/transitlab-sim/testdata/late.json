@@ -1,0 +1,11 @@
+{
+  "run_id": "late",
+  "seed": 3,
+  "builtin_plan": {"vehicles": 2, "round_trips": 1},
+  "transport": {"duplicate_prob": 0.02},
+  "injections": [
+    {"type": "link_outage", "trip_id": "SYN-V1-01F", "at_s": 300, "duration_s": 2700},
+    {"type": "link_outage", "trip_id": "SYN-V2-01F", "at_s": 300, "duration_s": 2700},
+    {"type": "lateral_deviation", "trip_id": "SYN-V2-01F", "at_s": 500, "duration_s": 120, "distance_m": 220}
+  ]
+}

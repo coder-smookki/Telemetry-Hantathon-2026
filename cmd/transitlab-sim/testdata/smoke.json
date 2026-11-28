@@ -1,0 +1,18 @@
+{
+  "run_id": "smoke",
+  "seed": 42,
+  "injections": [
+    {"type": "lateral_deviation", "trip_id": "SYN-V1-01F", "at_s": 400, "duration_s": 120, "distance_m": 200},
+    {"type": "lateral_deviation", "trip_id": "SYN-V1-01F", "at_s": 900, "duration_s": 60, "distance_m": 160, "side": -1},
+    {"type": "shortcut", "trip_id": "SYN-V1-01R", "at_s": 300, "length_m": 1800},
+    {"type": "gps_spike", "trip_id": "SYN-V2-01F", "at_s": 300, "distance_m": 800},
+    {"type": "gps_spike", "trip_id": "SYN-V2-01F", "at_s": 700, "distance_m": 600, "points": 3},
+    {"type": "gps_drift", "trip_id": "SYN-V2-01R", "at_s": 200, "duration_s": 600, "distance_m": 300},
+    {"type": "invalid_speed", "trip_id": "SYN-V2-02F", "at_s": 100, "points": 2},
+    {"type": "invalid_coords", "trip_id": "SYN-V2-02F", "at_s": 500, "points": 2},
+    {"type": "long_dwell", "trip_id": "SYN-V1-02F", "at_s": 600, "duration_s": 420},
+    {"type": "link_outage", "trip_id": "SYN-V1-02R", "at_s": 200, "duration_s": 900},
+    {"type": "breakdown", "trip_id": "SYN-V2-02R", "at_s": 700, "duration_s": 900},
+    {"type": "start_delay", "trip_id": "SYN-V1-02F", "delay_s": 600}
+  ]
+}

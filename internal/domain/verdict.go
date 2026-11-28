@@ -187,9 +187,15 @@ type StopCounts struct {
 // Result во время движения может быть UNKNOWN (PROVISIONAL); после
 // завершения рейса принимает только PASS или FAIL, при недоказанном итоге -
 // FAIL с причиной INSUFFICIENT_EVIDENCE. Supersedes указывает предыдущую
-// ревизию, ChangeReason - причину пересмотра.
+// ревизию, ChangeReason - причину пересмотра. TenantID и VehicleID задают
+// арендатора и ТС рейса (доступ к вердикту проверяется по арендатору).
+// Gaps, Dwells и QualityEvents - доказательная часть карточки рейса:
+// разрывы наблюдений, длительные стоянки и события качества GPS; сами по
+// себе они не являются причинами незачёта.
 type Verdict struct {
 	TripID           string        `json:"trip_id"`
+	TenantID         string        `json:"tenant_id"`
+	VehicleID        string        `json:"vehicle_id,omitempty"`
 	PatternID        string        `json:"pattern_id"`
 	PlanVersion      string        `json:"plan_version"`
 	PolicyID         string        `json:"policy_id"`
@@ -209,6 +215,9 @@ type Verdict struct {
 	StopCounts       StopCounts    `json:"stop_counts"`
 	Stops            []StopVisit   `json:"stops"`
 	Violations       []Event       `json:"violations"`
+	Gaps             []Event       `json:"gaps"`
+	Dwells           []Event       `json:"dwells"`
+	QualityEvents    []Event       `json:"quality_events"`
 	Coverage         Coverage      `json:"coverage"`
 	EvidenceComplete bool          `json:"evidence_complete"`
 	InputRevision    int64         `json:"input_revision"`
