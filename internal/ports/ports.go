@@ -112,9 +112,11 @@ type LivePosition struct {
 	Stale      bool          `json:"stale"`
 }
 
-// TripSummary - сводка рейса для списков и мониторинга.
+// TripSummary - сводка рейса для списков и мониторинга. TenantID - арендатор
+// рейса: API отдаёт сводку только ключам этого арендатора.
 type TripSummary struct {
 	TripID       string               `json:"trip_id"`
+	TenantID     string               `json:"tenant_id"`
 	PatternID    string               `json:"pattern_id"`
 	VehicleID    string               `json:"vehicle_id"`
 	PlannedStart time.Time            `json:"planned_start"`
@@ -128,9 +130,14 @@ type TripSummary struct {
 
 // Notification - событие для подписчиков (WebSocket): Kind = "position.delta"
 // (Version - версия live-позиции устройства) или "trip.revised" (Version -
-// номер новой ревизии рейса).
+// номер новой ревизии рейса). TenantID - арендатор, которому принадлежит
+// событие (API рассылает его только подписчикам этого арендатора); Seq -
+// монотонный номер уведомления в пределах ядра, по пропуску номера клиент
+// понимает, что нужна повторная синхронизация.
 type Notification struct {
 	Kind     string `json:"kind"`
+	TenantID string `json:"tenant_id,omitempty"`
+	Seq      uint64 `json:"seq"`
 	DeviceID string `json:"device_id,omitempty"`
 	TripID   string `json:"trip_id,omitempty"`
 	Version  int64  `json:"version"`

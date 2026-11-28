@@ -1,0 +1,52 @@
+package main
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+)
+
+// TestRunRejectsBadArguments проверяет код выхода 2 и сообщение для ошибок
+// аргументов без обращения к базе.
+func TestRunRejectsBadArguments(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		envURL  string
+		wantErr string
+	}{
+		{"no command", nil, "postgres://x", "usage"},
+		{"unknown command", []string{"sideways"}, "postgres://x", "unknown command"},
+		{"missing url", []string{"up"}, "", "DATABASE_URL"},
+		{"zero steps", []string{"down", "-steps", "0"}, "postgres://x", "-steps"},
+		{"extra argument", []string{"up", "now"}, "postgres://x", "unexpected arguments"},
+		{"unknown flag", []string{"-force", "up"}, "postgres://x", "flag provided but not defined"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := run(tc.args, tc.envURL, &stdout, &stderr); code != 2 {
+				t.Fatalf("exit code = %d, want 2 (stderr %q)", code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), tc.wantErr) {
+				t.Errorf("stderr %q does not mention %q", stderr.String(), tc.wantErr)
+			}
+			if stdout.Len() != 0 {
+				t.Errorf("stdout = %q, want empty", stdout.String())
+			}
+		})
+	}
+}
+
+// TestRunReportsConnectionError проверяет код выхода 1, если база по
+// корректной строке подключения недоступна.
+func TestRunReportsConnectionError(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"-timeout", "3s", "status"}, "postgres://u:p@127.0.0.1:1/db?sslmode=disable&connect_timeout=2", &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1 (stderr %q)", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "transitlab-migrate:") {
+		t.Errorf("stderr = %q", stderr.String())
+	}
+}

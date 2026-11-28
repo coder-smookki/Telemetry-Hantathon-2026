@@ -1,0 +1,341 @@
+package api
+
+import (
+	"cmp"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"transitlab/internal/domain"
+	"transitlab/internal/ports"
+)
+
+// TripPage - страница списка рейсов, упорядоченного по плановому началу и
+// идентификатору. NextCursor пуст, если следующей страницы нет.
+type TripPage struct {
+	Items      []ports.TripSummary `json:"items"`
+	NextCursor string              `json:"next_cursor,omitempty"`
+}
+
+// TripView - карточка рейса по последней ревизии вердикта (спецификация
+// 4.3, стр. 107): жизненный цикл, статус и итог, номер ревизии и
+// предыдущая ревизия, время расчёта, номер и водяной знак входных данных,
+// полнота, коды причин, время последнего наблюдения по времени измерения и
+// по времени приёма. Verdict - полная ревизия с критериями, остановками и
+// нарушениями. Неизвестные моменты времени передаются как null, а не как
+// нулевая дата.
+type TripView struct {
+	TripID         string               `json:"trip_id"`
+	PatternID      string               `json:"pattern_id"`
+	Lifecycle      domain.Lifecycle     `json:"lifecycle"`
+	Status         domain.VerdictStatus `json:"status"`
+	Result         domain.Tri           `json:"result"`
+	Revision       int                  `json:"revision"`
+	Supersedes     *int                 `json:"supersedes"`
+	ChangeReason   string               `json:"change_reason,omitempty"`
+	EvaluatedAt    *time.Time           `json:"evaluated_at"`
+	InputRevision  int64                `json:"input_revision"`
+	InputWatermark *time.Time           `json:"input_watermark"`
+	Coverage       domain.Coverage      `json:"coverage"`
+	ReasonCodes    []string             `json:"reason_codes"`
+	LastEventTime  *time.Time           `json:"last_event_time"`
+	LastReceivedAt *time.Time           `json:"last_received_at"`
+	Verdict        domain.Verdict       `json:"verdict"`
+}
+
+// RevisionList - все ревизии вердикта рейса по возрастанию номера.
+type RevisionList struct {
+	TripID string           `json:"trip_id"`
+	Items  []domain.Verdict `json:"items"`
+}
+
+// tripCursor - позиция в списке рейсов: последний выданный рейс по ключу
+// сортировки (плановое начало, идентификатор).
+type tripCursor struct {
+	PlannedStart time.Time `json:"s"`
+	TripID       string    `json:"i"`
+}
+
+// tripFilter - условия отбора рейсов; пустое множество не ограничивает.
+type tripFilter struct {
+	lifecycle map[string]bool
+	result    map[string]bool
+	status    map[string]bool
+	reason    map[string]bool
+}
+
+// Допустимые значения фильтров списка рейсов.
+var (
+	lifecycleValues = []string{string(domain.LifecycleScheduled), string(domain.LifecycleInProgress), string(domain.LifecycleFinished)}
+	resultValues    = []string{string(domain.TriPass), string(domain.TriFail), string(domain.TriUnknown)}
+	statusValues    = []string{string(domain.StatusProvisional), string(domain.StatusFinal)}
+)
+
+// handleTrips отдаёт страницу сводок рейсов. Параметры: lifecycle, result,
+// status (значения через запятую или повтором параметра), reason_code
+// (рейс содержит хотя бы один из кодов), limit (1..MaxPageSize, больше -
+// усекается) и cursor из next_cursor предыдущей страницы. Некорректные
+// параметры - 400 INVALID_PARAMETER, курсор - 400 INVALID_CURSOR.
+func (s *server) handleTrips(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	f, rerr := parseTripFilter(q)
+	if rerr != nil {
+		writeRequestError(w, rerr)
+		return
+	}
+	limit, rerr := parseLimit(q.Get("limit"), s.opts.DefaultPageSize, s.opts.MaxPageSize)
+	if rerr != nil {
+		writeRequestError(w, rerr)
+		return
+	}
+	after, rerr := decodeTripCursor(q.Get("cursor"))
+	if rerr != nil {
+		writeRequestError(w, rerr)
+		return
+	}
+	trips, err := s.engine.Trips(r.Context())
+	if err != nil {
+		s.engineError(w, "trips", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, paginateTrips(trips, f, after, limit))
+}
+
+// paginateTrips отбирает рейсы по фильтру f, сортирует по (плановое начало,
+// идентификатор) и возвращает не более limit рейсов строго после after.
+func paginateTrips(trips []ports.TripSummary, f tripFilter, after *tripCursor, limit int) TripPage {
+	items := make([]ports.TripSummary, 0, len(trips))
+	for _, t := range trips {
+		if f.match(t) {
+			items = append(items, t)
+		}
+	}
+	slices.SortFunc(items, compareTrips)
+	start := 0
+	if after != nil {
+		key := ports.TripSummary{TripID: after.TripID, PlannedStart: after.PlannedStart}
+		start, _ = slices.BinarySearchFunc(items, key, compareTrips)
+		if start < len(items) && compareTrips(items[start], key) == 0 {
+			start++
+		}
+	}
+	end := min(start+limit, len(items))
+	page := TripPage{Items: slices.Clone(items[start:end])}
+	for i := range page.Items {
+		if page.Items[i].ReasonCodes == nil {
+			page.Items[i].ReasonCodes = []string{}
+		}
+	}
+	if end < len(items) {
+		page.NextCursor = encodeTripCursor(items[end-1])
+	}
+	return page
+}
+
+// compareTrips упорядочивает рейсы по плановому началу, затем по
+// идентификатору.
+func compareTrips(a, b ports.TripSummary) int {
+	if c := a.PlannedStart.Compare(b.PlannedStart); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.TripID, b.TripID)
+}
+
+// match сообщает, удовлетворяет ли рейс t всем условиям фильтра.
+func (f tripFilter) match(t ports.TripSummary) bool {
+	if len(f.lifecycle) > 0 && !f.lifecycle[string(t.Lifecycle)] {
+		return false
+	}
+	if len(f.result) > 0 && !f.result[string(t.Result)] {
+		return false
+	}
+	if len(f.status) > 0 && !f.status[string(t.Status)] {
+		return false
+	}
+	if len(f.reason) > 0 && !slices.ContainsFunc(t.ReasonCodes, func(c string) bool { return f.reason[c] }) {
+		return false
+	}
+	return true
+}
+
+// parseTripFilter разбирает фильтры списка рейсов из параметров q.
+func parseTripFilter(q url.Values) (tripFilter, *requestError) {
+	var f tripFilter
+	var rerr *requestError
+	if f.lifecycle, rerr = parseEnumSet(q, "lifecycle", lifecycleValues); rerr != nil {
+		return f, rerr
+	}
+	if f.result, rerr = parseEnumSet(q, "result", resultValues); rerr != nil {
+		return f, rerr
+	}
+	if f.status, rerr = parseEnumSet(q, "status", statusValues); rerr != nil {
+		return f, rerr
+	}
+	if f.reason, rerr = parseEnumSet(q, "reason_code", nil); rerr != nil {
+		return f, rerr
+	}
+	return f, nil
+}
+
+// parseEnumSet собирает значения параметра name (через запятую или
+// повтором) в множество. Если allowed не nil, каждое значение должно
+// входить в allowed; иначе значение должно быть допустимым идентификатором.
+func parseEnumSet(q url.Values, name string, allowed []string) (map[string]bool, *requestError) {
+	var set map[string]bool
+	for _, raw := range q[name] {
+		for _, v := range strings.Split(raw, ",") {
+			v = strings.TrimSpace(v)
+			if v == "" {
+				continue
+			}
+			ok := validID(v)
+			if allowed != nil {
+				ok = slices.Contains(allowed, v)
+			}
+			if !ok {
+				msg := fmt.Sprintf("%s: unsupported value %q", name, v)
+				if allowed != nil {
+					msg += "; allowed: " + strings.Join(allowed, ", ")
+				}
+				return nil, badRequest(CodeInvalidParameter, msg)
+			}
+			if set == nil {
+				set = map[string]bool{}
+			}
+			set[v] = true
+		}
+	}
+	return set, nil
+}
+
+// parseLimit разбирает размер страницы: пусто - def, целое меньше 1 или не
+// число - 400 INVALID_PARAMETER, больше maxLimit - усекается до maxLimit.
+func parseLimit(raw string, def, maxLimit int) (int, *requestError) {
+	if raw == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return 0, badRequest(CodeInvalidParameter, "limit must be a positive integer")
+	}
+	return min(n, maxLimit), nil
+}
+
+// encodeTripCursor кодирует позицию после рейса t в непрозрачную строку.
+func encodeTripCursor(t ports.TripSummary) string {
+	b, _ := json.Marshal(tripCursor{PlannedStart: t.PlannedStart.UTC(), TripID: t.TripID})
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// decodeTripCursor разбирает курсор списка рейсов; пустая строка - начало
+// списка. Некорректный курсор - 400 INVALID_CURSOR.
+func decodeTripCursor(raw string) (*tripCursor, *requestError) {
+	if raw == "" {
+		return nil, nil
+	}
+	b, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return nil, badRequest(CodeInvalidCursor, "cursor is malformed")
+	}
+	var c tripCursor
+	if err := json.Unmarshal(b, &c); err != nil || c.TripID == "" {
+		return nil, badRequest(CodeInvalidCursor, "cursor is malformed")
+	}
+	return &c, nil
+}
+
+// unescapedParam возвращает параметр пути name после декодирования
+// процентных последовательностей: маршрутизатор сопоставляет экранированный
+// путь, поэтому идентификатор со знаком "/" передаётся как %2F. Второе
+// значение false, если последовательность некорректна.
+func unescapedParam(r *http.Request, name string) (string, bool) {
+	v, err := url.PathUnescape(chi.URLParam(r, name))
+	return v, err == nil
+}
+
+// handleTrip отдаёт карточку рейса по последней ревизии вердикта; рейс без
+// ревизий - 404 TRIP_NOT_FOUND, некорректное экранирование идентификатора -
+// 400 INVALID_PARAMETER.
+func (s *server) handleTrip(w http.ResponseWriter, r *http.Request) {
+	id, valid := unescapedParam(r, "tripID")
+	if !valid {
+		writeError(w, http.StatusBadRequest, CodeInvalidParameter, "trip id is not valid percent-encoding")
+		return
+	}
+	v, ok, err := s.engine.Trip(r.Context(), id)
+	if err != nil {
+		s.engineError(w, "trip", err)
+		return
+	}
+	if !ok {
+		writeError(w, http.StatusNotFound, CodeTripNotFound, "trip not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, newTripView(v))
+}
+
+// handleRevisions отдаёт все ревизии вердикта рейса по возрастанию номера;
+// рейс без ревизий - 404 TRIP_NOT_FOUND, некорректное экранирование
+// идентификатора - 400 INVALID_PARAMETER.
+func (s *server) handleRevisions(w http.ResponseWriter, r *http.Request) {
+	id, valid := unescapedParam(r, "tripID")
+	if !valid {
+		writeError(w, http.StatusBadRequest, CodeInvalidParameter, "trip id is not valid percent-encoding")
+		return
+	}
+	items, err := s.engine.Revisions(r.Context(), id)
+	if err != nil {
+		s.engineError(w, "revisions", err)
+		return
+	}
+	if len(items) == 0 {
+		writeError(w, http.StatusNotFound, CodeTripNotFound, "trip not found")
+		return
+	}
+	items = slices.Clone(items)
+	slices.SortStableFunc(items, func(a, b domain.Verdict) int { return cmp.Compare(a.Revision, b.Revision) })
+	writeJSON(w, http.StatusOK, RevisionList{TripID: id, Items: items})
+}
+
+// newTripView строит карточку рейса по ревизии вердикта v.
+func newTripView(v domain.Verdict) TripView {
+	reasons := v.ReasonCodes
+	if reasons == nil {
+		reasons = []string{}
+	}
+	return TripView{
+		TripID:         v.TripID,
+		PatternID:      v.PatternID,
+		Lifecycle:      v.Lifecycle,
+		Status:         v.Status,
+		Result:         v.Result,
+		Revision:       v.Revision,
+		Supersedes:     v.Supersedes,
+		ChangeReason:   v.ChangeReason,
+		EvaluatedAt:    optTime(v.EvaluatedAt),
+		InputRevision:  v.InputRevision,
+		InputWatermark: optTime(v.InputWatermark),
+		Coverage:       v.Coverage,
+		ReasonCodes:    reasons,
+		LastEventTime:  optTime(v.Coverage.LastEventTime),
+		LastReceivedAt: optTime(v.Coverage.LastReceivedAt),
+		Verdict:        v,
+	}
+}
+
+// optTime возвращает указатель на t в UTC или nil для нулевого момента.
+func optTime(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	u := t.UTC()
+	return &u
+}

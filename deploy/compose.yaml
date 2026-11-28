@@ -1,0 +1,41 @@
+name: transitlab
+
+services:
+  postgres:
+    image: ${TRANSITLAB_POSTGIS_IMAGE:-postgis/postgis:18-3.6@sha256:4a43e3c3e5d55b9208240fc71db543b79c638766280c625a425bd0a2390989c4}
+    platform: ${TRANSITLAB_POSTGIS_PLATFORM:-linux/amd64}
+    environment:
+      POSTGRES_DB: transitlab
+      POSTGRES_USER: transitlab
+      POSTGRES_PASSWORD: ${TRANSITLAB_PG_PASSWORD:-transitlab}
+    ports:
+      - "127.0.0.1:${TRANSITLAB_PG_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U transitlab -d transitlab"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 30s
+    restart: unless-stopped
+
+  nats:
+    image: nats:2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e
+    command: ["-n", "transitlab", "-p", "4222", "-m", "8222", "-js", "-sd", "/data"]
+    ports:
+      - "127.0.0.1:${TRANSITLAB_NATS_PORT:-4222}:4222"
+      - "127.0.0.1:${TRANSITLAB_NATS_MONITOR_PORT:-8222}:8222"
+    volumes:
+      - natsdata:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  natsdata:

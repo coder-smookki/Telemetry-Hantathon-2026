@@ -1,0 +1,759 @@
+openapi: 3.1.0
+info:
+  title: Transit Lab API
+  version: 1.0.0
+  summary: Telemetry ingest, trip verdicts with revisions, live fleet and change stream.
+  description: |
+    HTTP and WebSocket API over the Transit Lab engine. A trip verdict is
+    combine(A, B) AND C with three-valued criteria (PASS / FAIL / UNKNOWN).
+    While a trip is running its verdict is PROVISIONAL; a finished trip is
+    PASS or FAIL, and an unprovable result is FAIL with reason
+    INSUFFICIENT_EVIDENCE. Late data creates new immutable revisions in both
+    directions (PASS -> FAIL and FAIL -> PASS); earlier revisions stay
+    available through /api/v1/trips/{tripId}/revisions.
+
+    Access is deny-by-default. Every /api/v1 request carries an API key in
+    the X-API-Key header. Roles: `viewer` reads trips, vehicles and the
+    change stream; `dispatcher` additionally ingests telemetry (file import)
+    and finalizes trips by planned time; `ingest` only posts telemetry. The
+    tenant of all data is taken from the key, never from the request. Health
+    probes need no key.
+
+    Errors always have the body `{"code": "...", "message": "..."}`; the
+    codes are listed in the Error schema.
+
+    Times are RFC 3339 in UTC. Unknown times in the trip card are `null`,
+    never a zero date. Distances are metres, durations seconds, speeds m/s
+    in outputs and km/h in point inputs.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local process (services bind to 127.0.0.1 only)
+security:
+  - ApiKeyHeader: []
+tags:
+  - name: ingest
+  - name: trips
+  - name: vehicles
+  - name: stream
+  - name: health
+paths:
+  /healthz:
+    get:
+      tags: [health]
+      operationId: healthz
+      summary: Liveness probe
+      security: []
+      responses:
+        "200":
+          description: Process is serving requests
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StatusBody" }
+  /readyz:
+    get:
+      tags: [health]
+      operationId: readyz
+      summary: Readiness probe
+      security: []
+      responses:
+        "200":
+          description: Dependencies are ready
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StatusBody" }
+        "503":
+          $ref: "#/components/responses/NotReady"
+  /api/v1/telemetry:
+    post:
+      tags: [ingest]
+      operationId: ingestTelemetry
+      summary: Ingest a batch of telemetry points
+      description: |
+        Roles: `ingest`, `dispatcher`. The batch is checked structurally and
+        rejected as a whole (400 / 413 / 415) before the engine is called;
+        field-level validation is done by the engine, which counts
+        unparseable records in `rejected` and keeps invalid fields as
+        quality flags. Each JSON element or CSV row becomes one engine
+        message (`point-json` or `ctrl-csv-row` with the source header).
+        Delivery is at-least-once: repeating a batch is safe, duplicates are
+        counted in `duplicates`, the same event id with another payload in
+        `conflicts`. A 503 means the batch was not accepted and must be
+        retried.
+      parameters:
+        - name: source_id
+          in: query
+          required: false
+          description: |
+            Source identifier. Required when the key is not bound to a
+            source; a key bound to a source accepts only its own source_id.
+          schema: { $ref: "#/components/schemas/Identifier" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items: { $ref: "#/components/schemas/PointInput" }
+          application/x-ndjson:
+            schema:
+              type: string
+              description: One PointInput JSON object per line; empty lines are skipped. Also accepted as application/ndjson and application/jsonl.
+          text/csv:
+            schema:
+              type: string
+              description: |
+                CTRL-RZV CSV with a header that contains DeviceCode,
+                Longitude, Latitude, Speed (km/h), Course (degrees) and
+                DeviceTime ("2006-01-02 15:04:05", timezone taken from the
+                source configuration). A UTF-8 BOM is allowed.
+      responses:
+        "202":
+          description: Batch accepted for processing
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IngestResult" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "503":
+          $ref: "#/components/responses/IngestUnavailable"
+  /api/v1/trips:
+    get:
+      tags: [trips]
+      operationId: listTrips
+      summary: List trip summaries
+      description: |
+        Roles: `viewer`, `dispatcher`. Ordered by planned_start, then
+        trip_id. Keyset pagination: pass `next_cursor` of the previous page
+        as `cursor`. Filter values may be comma-separated or repeated.
+      parameters:
+        - name: lifecycle
+          in: query
+          schema: { type: string, example: "IN_PROGRESS,FINISHED" }
+          description: Any of SCHEDULED, IN_PROGRESS, FINISHED.
+        - name: result
+          in: query
+          schema: { type: string, example: FAIL }
+          description: Any of PASS, FAIL, UNKNOWN.
+        - name: status
+          in: query
+          schema: { type: string, example: FINAL }
+          description: Any of PROVISIONAL, FINAL.
+        - name: reason_code
+          in: query
+          schema: { type: string, example: INSUFFICIENT_EVIDENCE }
+          description: Trip has at least one of the given reason codes.
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, default: 100 }
+          description: Page size; values above the configured maximum (1000 by default) are truncated.
+        - name: cursor
+          in: query
+          schema: { type: string }
+          description: Opaque cursor from `next_cursor`.
+      responses:
+        "200":
+          description: One page of trips
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TripPage" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/trips/{tripId}:
+    get:
+      tags: [trips]
+      operationId: getTrip
+      summary: Trip card by the latest verdict revision
+      description: |
+        Roles: `viewer`, `dispatcher`. Lifecycle, verdict, revision,
+        evaluated_at, input watermark, coverage, reason codes and the last
+        observation by event time and by receive time (spec 4.3, p. 107);
+        `verdict` holds the full revision with criteria, stops and
+        violations.
+      parameters:
+        - $ref: "#/components/parameters/TripId"
+      responses:
+        "200":
+          description: Trip card
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TripView" }
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/trips/{tripId}/revisions:
+    get:
+      tags: [trips]
+      operationId: listTripRevisions
+      summary: All verdict revisions of a trip
+      description: Roles `viewer`, `dispatcher`. Ascending by revision; previous revisions are never modified.
+      parameters:
+        - $ref: "#/components/parameters/TripId"
+      responses:
+        "200":
+          description: Revision history
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RevisionList" }
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/lifecycle/advance:
+    post:
+      tags: [trips]
+      operationId: advanceLifecycle
+      summary: Finalize trips by planned end
+      description: |
+        Role `dispatcher` only. Moves trips to FINISHED whose planned end
+        plus the policy grace period is before `as_of` and returns the trips
+        that received a new revision. `as_of` defaults to the server time
+        and must not be in the future.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AdvanceRequest" }
+      responses:
+        "200":
+          description: Trips revised by finalization
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdvanceResult" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/vehicles:
+    get:
+      tags: [vehicles]
+      operationId: listVehicles
+      summary: Live positions of the key tenant's fleet
+      description: Roles `viewer`, `dispatcher`. Ordered by device_id. The live position only moves forward by event time.
+      responses:
+        "200":
+          description: Fleet live positions
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VehicleList" }
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/vehicles/{deviceId}/live:
+    get:
+      tags: [vehicles]
+      operationId: getVehicleLive
+      summary: Live position of one vehicle
+      description: Roles `viewer`, `dispatcher`. Vehicles of other tenants are reported as not found.
+      parameters:
+        - name: deviceId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Live position
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LivePosition" }
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/ws:
+    get:
+      tags: [stream]
+      operationId: changeStream
+      summary: WebSocket change stream (snapshot, then deltas)
+      description: |
+        Roles `viewer`, `dispatcher`. Upgrade to WebSocket. The key is taken
+        from X-API-Key or, for browsers that cannot set headers, from the
+        `api_key` query parameter. Server-to-client JSON text messages only;
+        a client data message closes the connection.
+
+        Protocol:
+        1. Without `cursor` the first message is `snapshot`
+           (StreamSnapshot) with the tenant fleet, all trip summaries and
+           the stream cursor.
+        2. Then `position.delta` (StreamPositionDelta) and `trip.revised`
+           (StreamTripRevised) follow in stream order. Position versions and
+           trip revisions are independent; on one connection a device
+           version and a trip revision never decrease and are never
+           repeated. `trip.revised` invalidates the trip card and history:
+           re-read GET /api/v1/trips/{tripId}.
+        3. Every message carries `cursor`; store the latest one. On
+           reconnect pass `?cursor=<latest>`. If the cursor is known the
+           server sends the current state of every device and trip changed
+           after it, then `resumed` (StreamResumed) with the new cursor. If
+           the cursor is unknown (server restart, too old, malformed) the
+           first message is a `snapshot` with `resync: true`.
+        4. A client whose queue overflows receives a new `snapshot` with
+           `resync: true` instead of the dropped deltas.
+        5. Close codes: 1013 (try again later) when the engine stream
+           restarted, 1001 on shutdown, 1011 on internal errors. Reconnect
+           with the latest cursor.
+      security:
+        - ApiKeyHeader: []
+        - ApiKeyQuery: []
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string, example: "mie3k1v4g1.42" }
+      responses:
+        "101":
+          description: |
+            Switching protocols. Messages: StreamSnapshot,
+            StreamPositionDelta, StreamTripRevised, StreamResumed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StreamMessage" }
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          $ref: "#/components/responses/StreamUnavailable"
+components:
+  securitySchemes:
+    ApiKeyHeader:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: API key mapped to a role (viewer, dispatcher, ingest) and a tenant.
+    ApiKeyQuery:
+      type: apiKey
+      in: query
+      name: api_key
+      description: Accepted only by GET /api/v1/ws for browser WebSocket clients.
+  parameters:
+    TripId:
+      name: tripId
+      in: path
+      required: true
+      schema: { type: string }
+  responses:
+    BadRequest:
+      description: Malformed request (codes INVALID_JSON, INVALID_CSV, CSV_MISSING_COLUMN, EMPTY_BATCH, MISSING_SOURCE_ID, INVALID_PARAMETER, INVALID_CURSOR)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthenticated:
+      description: Missing or unknown API key (UNAUTHENTICATED)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Forbidden:
+      description: Role is not allowed (FORBIDDEN) or the key is bound to another source (SOURCE_FORBIDDEN)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: Unknown trip or vehicle (TRIP_NOT_FOUND, VEHICLE_NOT_FOUND)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    PayloadTooLarge:
+      description: Body, NDJSON line or record count over the limit (PAYLOAD_TOO_LARGE, TOO_MANY_RECORDS)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    UnsupportedMediaType:
+      description: Content-Type is not application/json, application/x-ndjson or text/csv (UNSUPPORTED_MEDIA_TYPE)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    IngestUnavailable:
+      description: The engine did not accept the batch; retry after Retry-After seconds (INGEST_UNAVAILABLE)
+      headers:
+        Retry-After:
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    StreamUnavailable:
+      description: The engine notification stream is unavailable (STREAM_UNAVAILABLE)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Timeout:
+      description: Request deadline exceeded (TIMEOUT)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Internal:
+      description: Internal error without details (INTERNAL)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotReady:
+      description: Service is not ready (NOT_READY)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+  schemas:
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - UNAUTHENTICATED
+            - FORBIDDEN
+            - SOURCE_FORBIDDEN
+            - NOT_FOUND
+            - TRIP_NOT_FOUND
+            - VEHICLE_NOT_FOUND
+            - METHOD_NOT_ALLOWED
+            - INVALID_JSON
+            - INVALID_CSV
+            - CSV_MISSING_COLUMN
+            - EMPTY_BATCH
+            - MISSING_SOURCE_ID
+            - INVALID_PARAMETER
+            - INVALID_CURSOR
+            - PAYLOAD_TOO_LARGE
+            - TOO_MANY_RECORDS
+            - UNSUPPORTED_MEDIA_TYPE
+            - TIMEOUT
+            - INGEST_UNAVAILABLE
+            - STREAM_UNAVAILABLE
+            - NOT_READY
+            - INTERNAL
+        message:
+          type: string
+    StatusBody:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [ok, ready] }
+    Identifier:
+      type: string
+      pattern: "^[A-Za-z0-9._:-]{1,128}$"
+    PointInput:
+      type: object
+      description: |
+        Point format (engine message `point-json`). Numeric fields are
+        accepted as numbers or strings; an invalid field is flagged and does
+        not invalidate the other fields (for example a 500 km/h speed keeps
+        valid coordinates). Without event_id the engine assigns a
+        fingerprint of the normalized payload without the receive time.
+      required: [vehicle_id, timestamp, latitude, longitude]
+      properties:
+        vehicle_id: { type: string }
+        timestamp: { type: string, format: date-time, description: Measurement time, ISO 8601 with offset. }
+        latitude: { type: [number, string] }
+        longitude: { type: [number, string] }
+        speed_kmh: { type: [number, string, "null"] }
+        course: { type: [number, string, "null"], description: Degrees clockwise from north. }
+        altitude_m: { type: [number, string, "null"], description: Without a datum the altitude is NOT_EVALUATED. }
+        event_id: { type: [string, "null"], description: Stable source event id. }
+        source_seq: { type: [integer, "null"] }
+    IngestResult:
+      type: object
+      required: [accepted, duplicates, conflicts, rejected, live_advanced, revised]
+      properties:
+        accepted: { type: integer, description: New unique observations. }
+        duplicates: { type: integer, description: Exact repeats of known events. }
+        conflicts: { type: integer, description: Same event id with another payload, kept for review. }
+        rejected: { type: integer, description: Records the engine could not parse. }
+        live_advanced: { type: array, items: { type: string }, description: Devices whose live position moved forward. }
+        revised: { type: array, items: { type: string }, description: Trips that received a new verdict revision. }
+    Tri:
+      type: string
+      enum: [PASS, FAIL, UNKNOWN]
+    Lifecycle:
+      type: string
+      enum: [SCHEDULED, IN_PROGRESS, FINISHED]
+    VerdictStatus:
+      type: string
+      enum: [PROVISIONAL, FINAL]
+    LatLon:
+      type: object
+      required: [lat, lon]
+      properties:
+        lat: { type: number }
+        lon: { type: number }
+    LivePosition:
+      type: object
+      required: [tenant_id, device_id, event_id, event_time, received_at, pos, version, stale]
+      properties:
+        tenant_id: { type: string }
+        device_id: { type: string }
+        event_id: { type: string }
+        event_time: { type: string, format: date-time }
+        received_at: { type: string, format: date-time }
+        pos: { $ref: "#/components/schemas/LatLon" }
+        speed_mps: { type: number }
+        bearing_deg: { type: number }
+        version: { type: integer, description: Grows with every forward move of the live position. }
+        stale: { type: boolean, description: No data for longer than the policy stale_after_s by receive time. }
+    VehicleList:
+      type: object
+      required: [items, server_time]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/LivePosition" } }
+        server_time: { type: string, format: date-time }
+    TripSummary:
+      type: object
+      required: [trip_id, pattern_id, vehicle_id, planned_start, planned_end, lifecycle, status, result, revision, reason_codes]
+      properties:
+        trip_id: { type: string }
+        pattern_id: { type: string }
+        vehicle_id: { type: string }
+        planned_start: { type: string, format: date-time }
+        planned_end: { type: string, format: date-time }
+        lifecycle: { $ref: "#/components/schemas/Lifecycle" }
+        status: { $ref: "#/components/schemas/VerdictStatus" }
+        result: { $ref: "#/components/schemas/Tri" }
+        revision: { type: integer }
+        reason_codes: { type: array, items: { type: string } }
+    TripPage:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/TripSummary" } }
+        next_cursor: { type: string, description: Absent on the last page. }
+    TimeBound:
+      type: object
+      required: [earliest, latest]
+      properties:
+        earliest: { type: string, format: date-time }
+        latest: { type: string, format: date-time }
+    Event:
+      type: object
+      required: [id, type, trip_id, start, end, observed_duration_s, max_duration_s, confirmed]
+      properties:
+        id: { type: string }
+        type:
+          type: string
+          enum: [OFF_ROUTE, MISSED_STOP, STOP_EARLY, STOP_LATE, CHECKPOINT_MISSED, CHECKPOINT_EARLY, CHECKPOINT_LATE, OBSERVATION_GAP, LINK_OUTAGE, POSITION_SPIKE, SPEED_INVALID, LONG_DWELL]
+        trip_id: { type: string }
+        start: { $ref: "#/components/schemas/TimeBound" }
+        end: { $ref: "#/components/schemas/TimeBound" }
+        observed_duration_s: { type: number }
+        max_duration_s: { type: number }
+        max_distance_m: { type: number }
+        route_from_m: { type: number }
+        route_to_m: { type: number }
+        stop_seq: { type: integer }
+        confirmed: { type: boolean }
+        evidence: { type: array, items: { type: string }, description: Event ids of supporting observations. }
+        note: { type: string }
+    StopVisit:
+      type: object
+      required: [seq, stop_id, name, is_checkpoint, status]
+      properties:
+        seq: { type: integer }
+        stop_id: { type: string }
+        name: { type: string }
+        is_checkpoint: { type: boolean }
+        status:
+          type: string
+          enum: [ON_TIME, EARLY, LATE, VISITED_NO_SCHEDULE, MISSED, PENDING, UNKNOWN]
+        planned_time: { type: string, format: date-time }
+        actual_time: { type: string, format: date-time }
+        delta_s: { type: integer, description: Actual minus planned, seconds. }
+        min_distance_m: { type: number }
+        evidence: { type: array, items: { type: string } }
+    Coverage:
+      type: object
+      required: [total_points, usable_points, observed_s, unknown_s, gap_count, first_event_time, last_event_time, last_received_at]
+      properties:
+        total_points: { type: integer }
+        usable_points: { type: integer }
+        observed_s: { type: number }
+        unknown_s: { type: number }
+        gap_count: { type: integer }
+        first_event_time: { type: string, format: date-time }
+        last_event_time: { type: string, format: date-time }
+        last_received_at: { type: string, format: date-time }
+    Criterion:
+      type: object
+      required: [enabled, state]
+      properties:
+        enabled: { type: boolean }
+        state: { $ref: "#/components/schemas/Tri" }
+        reasons: { type: array, items: { type: string } }
+    StopCounts:
+      type: object
+      required: [total, visited, on_time, required]
+      properties:
+        total: { type: integer }
+        visited: { type: integer }
+        on_time: { type: integer }
+        required: { type: integer, description: ceil(N x stop_min_pct / 100). }
+    Verdict:
+      type: object
+      description: Immutable verdict revision (domain.Verdict).
+      required: [trip_id, pattern_id, plan_version, policy_id, policy_version, algorithm_version, revision, lifecycle, status, result, reason_codes, criterion_a, criterion_b, criterion_c, combined, stop_counts, stops, violations, coverage, evidence_complete, input_revision, input_watermark, evaluated_at]
+      properties:
+        trip_id: { type: string }
+        pattern_id: { type: string }
+        plan_version: { type: string }
+        policy_id: { type: string }
+        policy_version: { type: integer }
+        algorithm_version: { type: string }
+        revision: { type: integer }
+        supersedes: { type: integer }
+        change_reason: { type: string }
+        lifecycle: { $ref: "#/components/schemas/Lifecycle" }
+        status: { $ref: "#/components/schemas/VerdictStatus" }
+        result: { $ref: "#/components/schemas/Tri" }
+        reason_codes: { type: [array, "null"], items: { type: string } }
+        criterion_a: { $ref: "#/components/schemas/Criterion" }
+        criterion_b: { $ref: "#/components/schemas/Criterion" }
+        criterion_c: { $ref: "#/components/schemas/Criterion" }
+        combined: { $ref: "#/components/schemas/Tri" }
+        stop_counts: { $ref: "#/components/schemas/StopCounts" }
+        stops: { type: [array, "null"], items: { $ref: "#/components/schemas/StopVisit" } }
+        violations: { type: [array, "null"], items: { $ref: "#/components/schemas/Event" } }
+        coverage: { $ref: "#/components/schemas/Coverage" }
+        evidence_complete: { type: boolean }
+        input_revision: { type: integer }
+        input_watermark: { type: string, format: date-time }
+        evaluated_at: { type: string, format: date-time }
+    TripView:
+      type: object
+      required: [trip_id, pattern_id, lifecycle, status, result, revision, supersedes, evaluated_at, input_revision, input_watermark, coverage, reason_codes, last_event_time, last_received_at, verdict]
+      properties:
+        trip_id: { type: string }
+        pattern_id: { type: string }
+        lifecycle: { $ref: "#/components/schemas/Lifecycle" }
+        status: { $ref: "#/components/schemas/VerdictStatus" }
+        result: { $ref: "#/components/schemas/Tri" }
+        revision: { type: integer }
+        supersedes: { type: [integer, "null"] }
+        change_reason: { type: string }
+        evaluated_at: { type: [string, "null"], format: date-time }
+        input_revision: { type: integer }
+        input_watermark: { type: [string, "null"], format: date-time }
+        coverage: { $ref: "#/components/schemas/Coverage" }
+        reason_codes: { type: array, items: { type: string } }
+        last_event_time: { type: [string, "null"], format: date-time, description: Last observation by measurement time. }
+        last_received_at: { type: [string, "null"], format: date-time, description: Last observation by receive time. }
+        verdict: { $ref: "#/components/schemas/Verdict" }
+    RevisionList:
+      type: object
+      required: [trip_id, items]
+      properties:
+        trip_id: { type: string }
+        items: { type: array, items: { $ref: "#/components/schemas/Verdict" } }
+    AdvanceRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        as_of: { type: string, format: date-time }
+    AdvanceResult:
+      type: object
+      required: [as_of, revised]
+      properties:
+        as_of: { type: string, format: date-time }
+        revised: { type: array, items: { type: string } }
+    TripDelta:
+      type: object
+      required: [trip_id, revision, lifecycle, status, result, reason_codes]
+      properties:
+        trip_id: { type: string }
+        pattern_id: { type: string }
+        revision: { type: integer }
+        lifecycle: { $ref: "#/components/schemas/Lifecycle" }
+        status: { $ref: "#/components/schemas/VerdictStatus" }
+        result: { $ref: "#/components/schemas/Tri" }
+        reason_codes: { type: array, items: { type: string } }
+        evaluated_at: { type: string, format: date-time }
+    StreamSnapshot:
+      type: object
+      required: [type, cursor, resync, server_time, fleet, trips]
+      properties:
+        type: { const: snapshot }
+        cursor: { type: string }
+        resync: { type: boolean, description: True when sent instead of resuming from the client cursor. }
+        server_time: { type: string, format: date-time }
+        fleet: { type: array, items: { $ref: "#/components/schemas/LivePosition" } }
+        trips: { type: array, items: { $ref: "#/components/schemas/TripSummary" } }
+    StreamPositionDelta:
+      type: object
+      required: [type, cursor, device_id, version, position]
+      properties:
+        type: { const: position.delta }
+        cursor: { type: string }
+        device_id: { type: string }
+        version: { type: integer }
+        position: { $ref: "#/components/schemas/LivePosition" }
+    StreamTripRevised:
+      type: object
+      required: [type, cursor, trip_id, version, trip]
+      properties:
+        type: { const: trip.revised }
+        cursor: { type: string }
+        trip_id: { type: string }
+        version: { type: integer, description: Revision number. }
+        trip: { $ref: "#/components/schemas/TripDelta" }
+    StreamResumed:
+      type: object
+      required: [type, cursor]
+      properties:
+        type: { const: resumed }
+        cursor: { type: string }
+    StreamMessage:
+      oneOf:
+        - $ref: "#/components/schemas/StreamSnapshot"
+        - $ref: "#/components/schemas/StreamPositionDelta"
+        - $ref: "#/components/schemas/StreamTripRevised"
+        - $ref: "#/components/schemas/StreamResumed"
+      discriminator:
+        propertyName: type
+        mapping:
+          snapshot: "#/components/schemas/StreamSnapshot"
+          position.delta: "#/components/schemas/StreamPositionDelta"
+          trip.revised: "#/components/schemas/StreamTripRevised"
+          resumed: "#/components/schemas/StreamResumed"

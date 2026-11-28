@@ -1,0 +1,5 @@
+{
+  "local-viewer-demo-key": {"role": "viewer", "tenant_id": "default"},
+  "local-dispatcher-demo-key": {"role": "dispatcher", "tenant_id": "default"},
+  "local-ingest-demo-key": {"role": "ingest", "tenant_id": "default", "source_id": "sim"}
+}
