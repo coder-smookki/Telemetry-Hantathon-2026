@@ -1,0 +1,217 @@
+package domain
+
+import "time"
+
+// Tri - трёхзначная оценка критерия зачёта.
+type Tri string
+
+// Значения трёхзначной оценки.
+const (
+	TriPass    Tri = "PASS"
+	TriFail    Tri = "FAIL"
+	TriUnknown Tri = "UNKNOWN"
+)
+
+// Lifecycle - состояние выполнения рейса.
+type Lifecycle string
+
+// Состояния выполнения рейса.
+const (
+	LifecycleScheduled  Lifecycle = "SCHEDULED"
+	LifecycleInProgress Lifecycle = "IN_PROGRESS"
+	LifecycleFinished   Lifecycle = "FINISHED"
+)
+
+// VerdictStatus - статус решения: PROVISIONAL во время движения, FINAL после
+// завершения рейса. FINAL не означает неизменяемость: поздние наблюдения
+// создают новую ревизию.
+type VerdictStatus string
+
+// Статусы решения.
+const (
+	StatusProvisional VerdictStatus = "PROVISIONAL"
+	StatusFinal       VerdictStatus = "FINAL"
+)
+
+// EventType - тип события контроля.
+type EventType string
+
+// Типы событий контроля. LINK_OUTAGE определяется по времени приёма,
+// OBSERVATION_GAP - по времени измерения.
+const (
+	EventOffRoute         EventType = "OFF_ROUTE"
+	EventMissedStop       EventType = "MISSED_STOP"
+	EventStopEarly        EventType = "STOP_EARLY"
+	EventStopLate         EventType = "STOP_LATE"
+	EventCheckpointMissed EventType = "CHECKPOINT_MISSED"
+	EventCheckpointEarly  EventType = "CHECKPOINT_EARLY"
+	EventCheckpointLate   EventType = "CHECKPOINT_LATE"
+	EventObservationGap   EventType = "OBSERVATION_GAP"
+	EventLinkOutage       EventType = "LINK_OUTAGE"
+	EventPositionSpike    EventType = "POSITION_SPIKE"
+	EventSpeedInvalid     EventType = "SPEED_INVALID"
+	EventLongDwell        EventType = "LONG_DWELL"
+)
+
+// Коды причин решения.
+const (
+	ReasonOffRoute              = "OFF_ROUTE"
+	ReasonCheckpointMissed      = "CHECKPOINT_MISSED"
+	ReasonCheckpointOutOfWindow = "CHECKPOINT_OUT_OF_WINDOW"
+	ReasonStopShareBelowMin     = "STOP_SHARE_BELOW_MIN"
+	ReasonStopOutOfWindow       = "STOP_OUT_OF_WINDOW"
+	ReasonInsufficientEvidence  = "INSUFFICIENT_EVIDENCE"
+	ReasonObservationGap        = "OBSERVATION_GAP"
+	ReasonPolicyInvalid         = "POLICY_INVALID"
+	ReasonNoCheckpoints         = "NO_CHECKPOINTS_CONFIGURED"
+	ReasonNoSchedule            = "NO_SCHEDULE"
+)
+
+// TimeBound - интервал неопределённости момента: истинный момент лежит между
+// Earliest и Latest, то есть между соседними наблюдениями.
+type TimeBound struct {
+	Earliest time.Time `json:"earliest"`
+	Latest   time.Time `json:"latest"`
+}
+
+// Event - событие контроля с доказательствами.
+//
+// ObservedDurationS - длительность между первым и последним наблюдением
+// события; MaxDurationS - верхняя граница с учётом соседних наблюдений вне
+// события. MaxDistanceM - максимальное наблюдённое расстояние до трассы.
+// RouteFromM и RouteToM - участок трассы по линейной привязке. Evidence
+// содержит EventID наблюдений, подтверждающих событие.
+type Event struct {
+	ID                string    `json:"id"`
+	Type              EventType `json:"type"`
+	TripID            string    `json:"trip_id"`
+	Start             TimeBound `json:"start"`
+	End               TimeBound `json:"end"`
+	ObservedDurationS float64   `json:"observed_duration_s"`
+	MaxDurationS      float64   `json:"max_duration_s"`
+	MaxDistanceM      float64   `json:"max_distance_m,omitempty"`
+	RouteFromM        *float64  `json:"route_from_m,omitempty"`
+	RouteToM          *float64  `json:"route_to_m,omitempty"`
+	StopSeq           *int      `json:"stop_seq,omitempty"`
+	Confirmed         bool      `json:"confirmed"`
+	Evidence          []string  `json:"evidence,omitempty"`
+	Note              string    `json:"note,omitempty"`
+}
+
+// VisitStatus - результат проверки вхождения остановки или КП.
+type VisitStatus string
+
+// Результаты проверки вхождения. VisitPending - остановка ещё не наступила по
+// прогрессу и времени рейса и не считается пропущенной. VisitUnknown - нет
+// покрытия наблюдениями, по которому можно доказать посещение или пропуск.
+const (
+	VisitOnTime     VisitStatus = "ON_TIME"
+	VisitEarly      VisitStatus = "EARLY"
+	VisitLate       VisitStatus = "LATE"
+	VisitNoSchedule VisitStatus = "VISITED_NO_SCHEDULE"
+	VisitMissed     VisitStatus = "MISSED"
+	VisitPending    VisitStatus = "PENDING"
+	VisitUnknown    VisitStatus = "UNKNOWN"
+)
+
+// StopVisit - результат сопоставления вхождения остановки с наблюдениями.
+// DeltaS = фактическое - плановое время в секундах.
+type StopVisit struct {
+	Seq          int         `json:"seq"`
+	StopID       string      `json:"stop_id"`
+	Name         string      `json:"name"`
+	IsCheckpoint bool        `json:"is_checkpoint"`
+	Status       VisitStatus `json:"status"`
+	PlannedTime  *time.Time  `json:"planned_time,omitempty"`
+	ActualTime   *time.Time  `json:"actual_time,omitempty"`
+	DeltaS       *int        `json:"delta_s,omitempty"`
+	MinDistanceM *float64    `json:"min_distance_m,omitempty"`
+	Evidence     []string    `json:"evidence,omitempty"`
+}
+
+// Coverage - полнота наблюдений рейса. ObservedS - суммарная длительность
+// интервалов без разрывов, UnknownS - суммарная длительность разрывов
+// наблюдений (OBSERVATION_GAP) внутри рейса.
+type Coverage struct {
+	TotalPoints    int       `json:"total_points"`
+	UsablePoints   int       `json:"usable_points"`
+	ObservedS      float64   `json:"observed_s"`
+	UnknownS       float64   `json:"unknown_s"`
+	GapCount       int       `json:"gap_count"`
+	FirstEventTime time.Time `json:"first_event_time"`
+	LastEventTime  time.Time `json:"last_event_time"`
+	LastReceivedAt time.Time `json:"last_received_at"`
+}
+
+// RouteControlResult - результат независимого контроля трассы и посещений
+// остановок для одного рейса по наблюдениям, доступным на момент AsOf.
+// Trace - оценка критерия C. Stops содержит все вхождения остановок варианта,
+// включая КП (IsCheckpoint). ProgressM - наибольший подтверждённый прогресс
+// по трассе в метрах.
+type RouteControlResult struct {
+	TripID           string      `json:"trip_id"`
+	PatternID        string      `json:"pattern_id"`
+	PlanVersion      string      `json:"plan_version"`
+	AsOf             time.Time   `json:"as_of"`
+	Finished         bool        `json:"finished"`
+	Trace            Tri         `json:"trace"`
+	TraceReasons     []string    `json:"trace_reasons,omitempty"`
+	Deviations       []Event     `json:"deviations"`
+	Gaps             []Event     `json:"gaps"`
+	QualityEvents    []Event     `json:"quality_events"`
+	Dwells           []Event     `json:"dwells"`
+	Stops            []StopVisit `json:"stops"`
+	ProgressM        float64     `json:"progress_m"`
+	Coverage         Coverage    `json:"coverage"`
+	AlgorithmVersion string      `json:"algorithm_version"`
+}
+
+// Criterion - состояние одного критерия зачёта.
+type Criterion struct {
+	Enabled bool     `json:"enabled"`
+	State   Tri      `json:"state"`
+	Reasons []string `json:"reasons,omitempty"`
+}
+
+// StopCounts - счётчики критерия B: всего вхождений, посещено, посещено в
+// окне допуска и требуемое число посещений ceil(N×pct/100).
+type StopCounts struct {
+	Total    int `json:"total"`
+	Visited  int `json:"visited"`
+	OnTime   int `json:"on_time"`
+	Required int `json:"required"`
+}
+
+// Verdict - неизменяемая ревизия решения по рейсу.
+//
+// Result во время движения может быть UNKNOWN (PROVISIONAL); после
+// завершения рейса принимает только PASS или FAIL, при недоказанном итоге -
+// FAIL с причиной INSUFFICIENT_EVIDENCE. Supersedes указывает предыдущую
+// ревизию, ChangeReason - причину пересмотра.
+type Verdict struct {
+	TripID           string        `json:"trip_id"`
+	PatternID        string        `json:"pattern_id"`
+	PlanVersion      string        `json:"plan_version"`
+	PolicyID         string        `json:"policy_id"`
+	PolicyVersion    int           `json:"policy_version"`
+	AlgorithmVersion string        `json:"algorithm_version"`
+	Revision         int           `json:"revision"`
+	Supersedes       *int          `json:"supersedes,omitempty"`
+	ChangeReason     string        `json:"change_reason,omitempty"`
+	Lifecycle        Lifecycle     `json:"lifecycle"`
+	Status           VerdictStatus `json:"status"`
+	Result           Tri           `json:"result"`
+	ReasonCodes      []string      `json:"reason_codes"`
+	A                Criterion     `json:"criterion_a"`
+	B                Criterion     `json:"criterion_b"`
+	C                Criterion     `json:"criterion_c"`
+	Combined         Tri           `json:"combined"`
+	StopCounts       StopCounts    `json:"stop_counts"`
+	Stops            []StopVisit   `json:"stops"`
+	Violations       []Event       `json:"violations"`
+	Coverage         Coverage      `json:"coverage"`
+	EvidenceComplete bool          `json:"evidence_complete"`
+	InputRevision    int64         `json:"input_revision"`
+	InputWatermark   time.Time     `json:"input_watermark"`
+	EvaluatedAt      time.Time     `json:"evaluated_at"`
+}
