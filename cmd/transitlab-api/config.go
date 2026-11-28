@@ -33,7 +33,11 @@ const defaultAdvanceEvery = 5 * time.Second
 // секундах (0 - по умолчанию ядра, отрицательное - без запаса). WebDir -
 // каталог собранного веб-клиента (пусто - клиент не обслуживается),
 // IngestMode - режим приёма телематики (engine или bus), NatsURL - адрес
-// NATS для режима bus.
+// NATS для режима bus (учётные данные NATS - только в окружении, см.
+// bus.AuthOptions). AllowedOrigins - шаблоны хостов других адресов, с
+// которых браузеру разрешены запросы к API и WebSocket (пусто - только
+// собственный адрес). RateLimit и RateBurst - частота запросов одного
+// ключа в секунду и наибольший всплеск (0 у RateLimit - без ограничения).
 type config struct {
 	Listen           string
 	PlanPath         string
@@ -53,6 +57,9 @@ type config struct {
 	WebDir           string
 	IngestMode       string
 	NatsURL          string
+	AllowedOrigins   listFlag
+	RateLimit        float64
+	RateBurst        int
 }
 
 // listFlag - повторяемый строковый флаг.
@@ -88,9 +95,9 @@ func readPlan(path string) (domain.Plan, error) {
 }
 
 // readKeys читает ключи доступа из JSON-файла path (объект «значение ключа
-// -> описание») и проверяет их через api.Options.Validate. Ошибка errConfig
-// - путь не задан, файл пуст или ключи недопустимы; значения ключей в
-// сообщения об ошибках не попадают.
+// или sha256:<hex значения> -> описание») и проверяет их через
+// api.Options.Validate. Ошибка errConfig - путь не задан, файл пуст или
+// ключи недопустимы; значения ключей в сообщения об ошибках не попадают.
 func readKeys(path string) (map[string]api.Key, error) {
 	if path == "" {
 		return nil, fmt.Errorf("%w: flag -keys is required", errConfig)
@@ -101,7 +108,7 @@ func readKeys(path string) (map[string]api.Key, error) {
 	}
 	keys := map[string]api.Key{}
 	if err := json.Unmarshal(raw, &keys); err != nil {
-		return nil, fmt.Errorf("%w: %s: keys file must be a JSON object of key -> {role, tenant_id, source_id}", errConfig, path)
+		return nil, fmt.Errorf("%w: %s: keys file must be a JSON object of key or sha256:<hex> -> {role, tenant_id, source_id, devices, name}", errConfig, path)
 	}
 	if len(keys) == 0 {
 		return nil, fmt.Errorf("%w: %s: no API keys", errConfig, path)
@@ -110,6 +117,38 @@ func readKeys(path string) (map[string]api.Key, error) {
 		return nil, fmt.Errorf("%w: %v", errConfig, err)
 	}
 	return keys, nil
+}
+
+// keysFileWarning возвращает предупреждение для журнала, если файл ключей
+// path читается группой или всеми пользователями и хранит хотя бы один
+// ключ открытым значением (не sha256:<hex>); иначе - пустую строку.
+// Значения ключей в предупреждение не попадают.
+func keysFileWarning(path string, keys map[string]api.Key) string {
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm()&0o077 == 0 {
+		return ""
+	}
+	for value := range keys {
+		if !strings.HasPrefix(value, api.HashedKeyPrefix) {
+			return "keys file is readable by other users and holds plain keys; restrict it to 0600 or store keys as sha256:<hex>"
+		}
+	}
+	return ""
+}
+
+// apiOptions возвращает настройки API по флагам cfg: ключи keys, шаблоны
+// разрешённых адресов браузера и частоту запросов ключа (0 у -rate-limit -
+// без ограничения). Ошибка errConfig - шаблон адреса недопустим или
+// всплеск отрицателен.
+func apiOptions(cfg config, keys map[string]api.Key) (api.Options, error) {
+	o := api.Options{Keys: keys, AllowedOrigins: []string(cfg.AllowedOrigins), RateLimit: cfg.RateLimit, RateBurst: cfg.RateBurst}
+	if cfg.RateLimit <= 0 {
+		o.RateLimit = -1
+	}
+	if err := o.Validate(); err != nil {
+		return api.Options{}, fmt.Errorf("%w: %v", errConfig, err)
+	}
+	return o, nil
 }
 
 // parseSources разбирает значения -source-tz вида source=пояс в настройки

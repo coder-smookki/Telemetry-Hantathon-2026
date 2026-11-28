@@ -1,6 +1,7 @@
 /**
  * Маршруты приложения в hash-части адреса: "#/", "#/trips?lifecycle=...",
- * "#/trips/<id>", "#/events", "#/board". Hash-маршрутизация работает на
+ * "#/trips/<id>", "#/events", "#/zones", "#/summary?date=...", "#/audit",
+ * "#/board" (обзор во весь экран). Hash-маршрутизация работает на
  * статическом хостинге и в service worker без правил перезаписи на сервере.
  */
 
@@ -18,6 +19,9 @@ export type Route =
   | { name: 'trips'; query: TripsQuery }
   | { name: 'trip'; tripId: string }
   | { name: 'events' }
+  | { name: 'zones' }
+  | { name: 'summary'; date: string }
+  | { name: 'audit' }
   | { name: 'board' }
   | { name: 'not-found'; path: string };
 
@@ -53,6 +57,16 @@ export function parseRoute(hash: string): Route {
   if (path === '/events') {
     return { name: 'events' };
   }
+  if (path === '/zones') {
+    return { name: 'zones' };
+  }
+  if (path === '/summary') {
+    const date = new URLSearchParams(queryPart).get('date') ?? '';
+    return { name: 'summary', date: /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : '' };
+  }
+  if (path === '/audit') {
+    return { name: 'audit' };
+  }
   if (path === '/board') {
     return { name: 'board' };
   }
@@ -79,6 +93,12 @@ export function formatRoute(r: Route): string {
       return `#/trips/${encodeURIComponent(r.tripId)}`;
     case 'events':
       return '#/events';
+    case 'zones':
+      return '#/zones';
+    case 'summary':
+      return r.date === '' ? '#/summary' : `#/summary?date=${r.date}`;
+    case 'audit':
+      return '#/audit';
     case 'board':
       return '#/board';
     case 'not-found':

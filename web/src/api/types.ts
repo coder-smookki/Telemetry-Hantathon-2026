@@ -1,8 +1,11 @@
 /**
  * Типы API Transit Lab. Основа - схема, сгенерированная openapi-typescript
  * из product/api/openapi.yaml (src/api/schema.d.ts, команда npm run gen:api).
- * Здесь заданы короткие имена и поля, которые ядро уже отдаёт, но контракт
- * OpenAPI ещё не описывает.
+ * Здесь заданы короткие имена, а также поля и маршруты общего контракта
+ * волны 4 (ручное решение, пересчёт, сводка, зоны помех, журнал действий,
+ * альтернативная навигация), которые OpenAPI ещё не описывает: они
+ * записаны вручную по контракту и необязательны, чтобы клиент работал и
+ * с сервером без них.
  */
 import type { components } from './schema';
 
@@ -30,10 +33,8 @@ export type VehicleList = Schemas['VehicleList'];
 export type ControlEvent = Schemas['Event'];
 /** Тип события контроля. */
 export type EventType = ControlEvent['type'];
-/** Результат проверки вхождения остановки или КП. */
-export type StopVisit = Schemas['StopVisit'];
 /** Статус вхождения остановки. */
-export type StopStatus = StopVisit['status'];
+export type StopStatus = Schemas['StopVisit']['status'];
 /** Состояние одного критерия зачёта. */
 export type Criterion = Schemas['Criterion'];
 /** Полнота наблюдений рейса. */
@@ -49,22 +50,57 @@ export type StreamMessage = Schemas['StreamMessage'];
 /** Снимок состояния в потоке WebSocket. */
 export type StreamSnapshot = Schemas['StreamSnapshot'];
 
+/** Итог ручного решения диспетчера: только зачёт или незачёт. */
+export type ManualResult = Schemas['ManualDecision']['result'];
+
 /**
- * Ревизия вердикта. Кроме полей контракта OpenAPI ядро передаёт арендатора,
- * ТС и доказательную часть карточки (разрывы наблюдений, длительные
- * стоянки, события качества GPS); пока ядро их не заполняет, поля
- * отсутствуют или равны null.
+ * Ручное решение диспетчера по рейсу (domain.ManualDecision): итог,
+ * обязательная причина, кто (имя ключа) и когда решил. Решение - новая
+ * ревизия; оно сохраняется при автоматических пересчётах, пока его не
+ * отменят.
  */
-export type Verdict = Omit<Schemas['Verdict'], 'tenant_id' | 'vehicle_id' | 'gaps' | 'dwells' | 'quality_events'> & {
+export type ManualDecision = Schemas['ManualDecision'];
+
+/**
+ * Вхождение остановки. method = "beacon" - посещение доказано
+ * Bluetooth-маяком остановки (время посещения - время связи с маяком).
+ * Предлагаемые поля: beacon_id и beacon_time - маяк и момент связи;
+ * leg_odometer_m - пробег по одометру от предыдущей остановки, leg_route_m
+ * - длина трассы между ними по плану.
+ */
+export type StopVisit = Schemas['StopVisit'] & {
+  beacon_id?: string | null;
+  beacon_time?: string | null;
+  leg_odometer_m?: number | null;
+  leg_route_m?: number | null;
+};
+
+/**
+ * Ревизия вердикта: поля контракта OpenAPI, в том числе арендатор, ТС,
+ * доказательная часть карточки (разрывы наблюдений, длительные стоянки,
+ * события качества ГЛОНАСС/GPS), ручное решение manual и автоматический
+ * итог auto_result рядом с ним. Необязательные поля в ответе могут
+ * отсутствовать или быть null.
+ */
+export type Verdict = Omit<Schemas['Verdict'], 'tenant_id' | 'vehicle_id' | 'gaps' | 'dwells' | 'quality_events' | 'stops' | 'manual' | 'auto_result'> & {
   tenant_id?: string;
   vehicle_id?: string;
+  stops?: StopVisit[] | null;
   gaps?: ControlEvent[] | null;
   dwells?: ControlEvent[] | null;
   quality_events?: ControlEvent[] | null;
+  manual?: ManualDecision | null;
+  auto_result?: Tri | null;
 };
 
-/** Карточка рейса по последней ревизии с расширенным вердиктом. */
-export type TripCard = Omit<Schemas['TripView'], 'verdict'> & { verdict: Verdict };
+/** Контакт водителя рейса из плана (предлагаемое поле карточки driver). */
+export interface DriverContact {
+  name?: string | null;
+  phone?: string | null;
+}
+
+/** Карточка рейса по последней ревизии с расширенным вердиктом и контактом водителя. */
+export type TripCard = Omit<Schemas['TripView'], 'verdict'> & { verdict: Verdict; driver?: DriverContact | null };
 
 /** Все ревизии вердикта рейса по возрастанию номера. */
 export type RevisionList = { trip_id: string; items: Verdict[] };
@@ -97,10 +133,15 @@ export interface RoutePattern {
   stops: PatternStop[];
 }
 
+/** Источник координаты: спутники, счисление пути по колёсам и гироскопу или Wi-Fi. */
+export type SourceKind = 'gnss' | 'dead_reckoning' | 'wifi';
+
 /**
  * Точка трека рейса. Предлагаемое расширение контракта:
  * GET /api/v1/trips/{tripId}/track. usable - точка использована как
- * доказательство положения; flags - признаки качества.
+ * доказательство положения; flags - признаки качества (в том числе помехи
+ * и подмена ГЛОНАСС/GPS); source_kind, accuracy_m и odometer_m - поля
+ * наблюдения из контракта волны 4 (пустой source_kind - спутники).
  */
 export interface TrackPoint {
   event_id: string;
@@ -108,10 +149,96 @@ export interface TrackPoint {
   pos: LatLon | null;
   usable: boolean;
   flags?: string[];
+  source_kind?: SourceKind | '' | null;
+  accuracy_m?: number | null;
+  odometer_m?: number | null;
 }
 
 /** Трек рейса (предлагаемое расширение контракта). */
 export interface Track {
   trip_id: string;
   items: TrackPoint[];
+}
+
+/** Роль ключа доступа; viewer - прежнее имя роли руководителя. */
+export type Role = 'dispatcher' | 'manager' | 'engineer' | 'viewer' | 'ingest';
+
+/** Ответ GET /api/v1/me: роль, арендатор, имя ключа и его права. */
+export type WhoAmI = Schemas['KeyInfo'];
+
+/**
+ * Зона помех ГЛОНАСС/GPS (domain.InterferenceZone): круг center/radius_m,
+ * действующий с from по to, с причиной и автором ("auto" - предложение
+ * системы).
+ */
+export type InterferenceZone = Schemas['InterferenceZone'];
+
+/** Тело POST /api/v1/zones. */
+export type ZoneInput = Schemas['ZoneRequest'];
+
+/** Предложенная системой зона групповой подмены: ТС, число точек и пояснение. */
+export type ZoneSuggestion = Schemas['ZoneSuggestion'];
+
+/** Зоны арендатора и предложения системы. */
+export type ZoneList = Schemas['ZoneList'];
+
+/** Ответ на создание или удаление зоны: зона и пересчитанные рейсы. */
+export type ZoneChange = Schemas['ZoneChange'];
+
+/** Ответ пересчёта рейса: создана ли новая ревизия и карточка рейса. */
+export type TripRecomputeResult = Schemas['TripRecomputeResult'];
+
+/** Ответ пересчёта за период: рейсы, чьи окна пересекают период, и рейсы с новой ревизией. */
+export type RangeRecomputeResult = Schemas['RangeRecomputeResult'];
+
+/** Ответ GET /api/v1/summary: счётчики за дату и по маршрутам. */
+export type ServerDaySummary = Schemas['DaySummary'];
+
+/** Запись журнала аудита сервера. */
+export type AuditRecord = Schemas['AuditRecord'];
+
+/** Страница журнала аудита сервера. */
+export type AuditPage = Schemas['AuditPage'];
+
+/** Строка сводки по маршруту. */
+export interface RouteSummary {
+  route: string;
+  trips_total: number;
+  passed: number;
+  failed: number;
+  unknown: number;
+  provisional: number;
+  deviations: number;
+  manual_decisions: number;
+}
+
+/**
+ * Сводка за дату для руководителя: рейсы, зачтено, не зачтено, не
+ * определено, предварительные, сходы (OFF_ROUTE и ODOMETER_DETOUR), ручные
+ * решения и разбивка по маршрутам.
+ */
+export interface DaySummary {
+  date: string;
+  trips_total: number;
+  passed: number;
+  failed: number;
+  unknown: number;
+  provisional: number;
+  deviations: number;
+  manual_decisions: number;
+  routes: RouteSummary[];
+}
+
+/** Запись журнала действий: кто, что и когда сделал с решением, зоной или пересчётом. */
+export interface AuditEntry {
+  id: string;
+  seq: number;
+  at: string;
+  actor: string;
+  role: string;
+  action: string;
+  trip_id: string;
+  zone_id: string;
+  result: string;
+  reason: string;
 }

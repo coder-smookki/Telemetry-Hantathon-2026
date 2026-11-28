@@ -71,10 +71,16 @@ func (e *Engine) landed(id string) {
 	e.idle.Broadcast()
 }
 
-// recompute пересчитывает рейс tripID по полной истории его наблюдений под
-// мьютексом владельца и сохраняет новую ревизию, только если изменилось
-// каноническое содержание решения (Canonical). Возвращает последнюю ревизию
-// и признак создания новой.
+// recompute пересчитывает рейс tripID по полной истории его наблюдений и
+// посещений маяков с действующими зонами помех под мьютексом владельца и
+// сохраняет новую ревизию, только если изменилось каноническое содержание
+// решения (Canonical). Ручное решение диспетчера последней ревизии
+// накладывается на новый автоматический расчёт (withManual): итог
+// остаётся решением диспетчера, а смена автоматического итога видна в
+// AutoResult и в причине ревизии. Первая ревизия не создаётся по отметке
+// только из запаса окна, а также по отметке без своих данных (пересчёт по
+// запросу, зона помех) у незавершённого рейса без наблюдений. Возвращает
+// последнюю ревизию и признак создания новой.
 func (e *Engine) recompute(ctx context.Context, tripID string, mark dirtyMark) (domain.Verdict, bool, error) {
 	lk := e.tripLock(tripID)
 	lk.Lock()
@@ -88,17 +94,29 @@ func (e *Engine) recompute(ctx context.Context, tripID string, mark dirtyMark) (
 	if err != nil {
 		return domain.Verdict{}, false, err
 	}
+	beacons, err := e.tripBeacons(ctx, tripID, win)
+	if err != nil {
+		return domain.Verdict{}, false, err
+	}
+	zones, err := e.activeZones(ctx, win.Start, win.End)
+	if err != nil {
+		return domain.Verdict{}, false, err
+	}
 	e.mu.Lock()
 	finished := e.finished[tripID]
 	e.mu.Unlock()
-	v := e.evaluate(trip, win, obs, finished, e.clock())
+	auto := e.evaluate(trip, win, evidence{obs: obs, beacons: beacons, zones: zones}, finished, e.clock())
 	for attempt := 0; ; attempt++ {
 		latest, had, err := e.revs.Latest(ctx, e.tenant, tripID)
 		if err != nil {
 			return domain.Verdict{}, false, err
 		}
-		if !had && mark.contextOnly() {
+		if !had && (mark.contextOnly() || (mark.withoutOwnData() && len(obs) == 0 && len(beacons) == 0 && !finished)) {
 			return domain.Verdict{}, false, nil
+		}
+		v := auto
+		if had && latest.Manual != nil {
+			v = withManual(auto, *latest.Manual)
 		}
 		if had && Canonical(latest).Equal(Canonical(v)) {
 			return latest, false, nil
@@ -151,14 +169,25 @@ func (e *Engine) tripObservations(ctx context.Context, tripID string, win assign
 	return obs, nil
 }
 
-// evaluate вычисляет вердикт рейса по наблюдениям obs, упорядоченным по
-// memstore.Less и уже прошедшим кинематический фильтр: контроль трассы (C),
+// evidence - входные доказательства расчёта рейса: наблюдения в порядке
+// memstore.Less после кинематического фильтра, посещения остановок по
+// Bluetooth-маякам и зоны помех ГЛОНАСС/GPS, пересекающие окно рейса.
+type evidence struct {
+	obs     []domain.Observation
+	beacons []domain.StopBeaconVisit
+	zones   []domain.InterferenceZone
+}
+
+// evaluate вычисляет вердикт рейса по доказательствам ev (наблюдения,
+// упорядоченные по memstore.Less и уже прошедшие кинематический фильтр,
+// посещения маяков, зоны помех): контроль трассы (C),
 // сопоставление остановок, критерии A и B, объединение и решение по
 // состоянию рейса. Вердикт несёт арендатора плана, ТС рейса и
 // доказательные события контроля трассы (разрывы, стоянки, события
-// качества GPS). Для незавершённого рейса окно оценки обрезается моментом
+// качества ГЛОНАСС/GPS). Для незавершённого рейса окно оценки обрезается моментом
 // max(now, последнее время измерения), будущие остановки остаются PENDING.
-func (e *Engine) evaluate(trip domain.TripInstance, win assign.Window, obs []domain.Observation, finished bool, now time.Time) domain.Verdict {
+func (e *Engine) evaluate(trip domain.TripInstance, win assign.Window, ev evidence, finished bool, now time.Time) domain.Verdict {
+	obs := ev.obs
 	pol := e.pol
 	pattern := e.patterns[trip.PatternID]
 	line := e.lines[trip.PatternID]
@@ -182,14 +211,22 @@ func (e *Engine) evaluate(trip domain.TripInstance, win assign.Window, obs []dom
 			windowEnd = limit
 		}
 	}
-	tr := routecontrol.DetectTrace(routecontrol.TraceInput{
-		TripID: trip.TripID, Line: line, Obs: obs, Policy: pol,
-		WindowStart: win.Start, WindowEnd: windowEnd, PlannedStart: trip.PlannedStart, Finished: finished,
+	var endAlong float64
+	if pattern.EndAlongM != nil {
+		endAlong = *pattern.EndAlongM
+	}
+	ctl := routecontrol.ControlTrip(routecontrol.TripInput{
+		Trace: routecontrol.TraceInput{
+			TripID: trip.TripID, Line: line, Obs: obs, Policy: pol,
+			WindowStart: win.Start, WindowEnd: windowEnd, PlannedStart: trip.PlannedStart, Finished: finished,
+			Zones: ev.zones, EndAlongM: endAlong,
+		},
+		Stops: pattern.Stops, Planned: plannedStopTimes(trip, pattern), Beacons: ev.beacons,
 	})
-	stops := routecontrol.MatchStops(routecontrol.StopInput{
-		Line: line, Stops: pattern.Stops, Planned: plannedStopTimes(trip, pattern), Obs: obs, Policy: pol,
-		WindowStart: win.Start, WindowEnd: windowEnd, Finished: finished, CoverageKnown: tr.Trace != domain.TriUnknown,
-	})
+	tr, stops := ctl.Trace, ctl.Stops
+	if stops == nil {
+		stops = []domain.StopVisit{}
+	}
 	a := policy.EvaluateCheckpoints(stops, pol.CheckpointEnabled)
 	b, counts := policy.EvaluateStops(stops, pol)
 	c := domain.Criterion{Enabled: true, State: tr.Trace, Reasons: tr.Reasons}

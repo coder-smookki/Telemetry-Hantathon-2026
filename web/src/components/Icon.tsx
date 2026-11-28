@@ -18,7 +18,18 @@ export type IconName =
   | 'refresh'
   | 'bus'
   | 'signal'
-  | 'key';
+  | 'key'
+  | 'bluetooth'
+  | 'zone'
+  | 'chart'
+  | 'list'
+  | 'fullscreen'
+  | 'contrast'
+  | 'phone'
+  | 'search'
+  | 'user'
+  | 'gauge'
+  | 'bell';
 
 /** Контуры значков. */
 const PATHS: Record<IconName, string> = {
@@ -41,6 +52,17 @@ const PATHS: Record<IconName, string> = {
   bus: 'M6 17V6a3 3 0 0 1 3-3h6a3 3 0 0 1 3 3v11M6 17h12M6 17v2.5M18 17v2.5M6 11h12M9 14h.01M15 14h.01',
   signal: 'M5 19a9 9 0 0 1 14 0M8.5 15.5a5 5 0 0 1 7 0M12 12h.01',
   key: 'M15.5 7.5a3 3 0 1 1-4.2 4.2L4 19v2h3v-2h2v-2h2l1.3-1.3a3 3 0 0 1 3.2-8.2z',
+  bluetooth: 'M7 7.5l10 9-5 4.5V3l5 4.5-10 9',
+  zone: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM12 12h.01',
+  chart: 'M5 20V11M11 20V5M17 20v-6M3 20h18',
+  list: 'M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01',
+  fullscreen: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
+  contrast: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0zM12 3v18M12 7.5h4.5M12 12h6M12 16.5h4.5',
+  phone: 'M5 4h3.5l2 5-2.4 1.6a11 11 0 0 0 5.3 5.3L15 13.5l5 2V19a2 2 0 0 1-2 2A15 15 0 0 1 3 6a2 2 0 0 1 2-2z',
+  search: 'M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM20 20l-4-4',
+  user: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4.5 20.5a7.5 7.5 0 0 1 15 0',
+  gauge: 'M4.2 16.5A9 9 0 1 1 19.8 16.5M12 13l3.5-4.5M12 13h.01',
+  bell: 'M6 16V11a6 6 0 1 1 12 0v5l1.5 2h-15zM10 20.5a2 2 0 0 0 4 0',
 };
 
 /** Значок name размером size пикселей; скрыт от вспомогательных технологий. */

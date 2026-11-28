@@ -1,9 +1,10 @@
 /**
  * Карта MapLibre GL JS на растровых тайлах OpenStreetMap с видимой
- * атрибуцией. Слои линий и точек задаются данными GeoJSON, подписи ТС -
- * кнопками-маркерами DOM (доступны с клавиатуры и экранному диктору).
- * Если браузер не поддерживает WebGL, вместо карты показывается текст;
- * таблицы на экранах дублируют содержимое карты.
+ * атрибуцией. Слои линий, многоугольников (зоны помех, круги точности) и
+ * точек задаются данными GeoJSON, подписи ТС - кнопками-маркерами DOM
+ * (доступны с клавиатуры и экранному диктору). Щелчок по карте передаётся
+ * onMapClick (центр зоны помех). Если браузер не поддерживает WebGL, вместо
+ * карты показывается текст; таблицы и поля ввода дублируют карту.
  */
 import { AttributionControl, LngLatBounds, Map as MapLibreMap, Marker, NavigationControl, setWorkerUrl, type GeoJSONSource, type StyleSpecification } from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
@@ -24,13 +25,24 @@ export interface LineLayer {
   casing?: string;
 }
 
-/** Слой точек одного оформления. */
+/** Слой точек одного оформления; opacity - прозрачность заливки, strokeWidth - толщина обводки. */
 export interface PointLayer {
   id: string;
   points: [number, number][];
   color: string;
   radius: number;
   stroke?: string;
+  strokeWidth?: number;
+  opacity?: number;
+}
+
+/** Слой многоугольников (замкнутых колец) одного оформления с контуром outline. */
+export interface PolygonLayer {
+  id: string;
+  polygons: [number, number][][];
+  fill: string;
+  opacity: number;
+  outline?: string;
 }
 
 /** Маркер-кнопка с подписью label, описанием для диктора и действием onSelect. */
@@ -82,8 +94,29 @@ function pointCollection(points: [number, number][]): FeatureCollection {
   };
 }
 
-/** Создаёт или обновляет источники и слои карты по описаниям lines и points. */
-function syncLayers(map: MapLibreMap, lines: LineLayer[], points: PointLayer[]): void {
+/** Коллекция GeoJSON из колец многоугольников polygons. */
+function polygonCollection(polygons: [number, number][][]): FeatureCollection {
+  return {
+    type: 'FeatureCollection',
+    features: polygons.filter((r) => r.length >= 4).map((ring) => ({ type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [ring] } })),
+  };
+}
+
+/** Создаёт или обновляет источники и слои карты по описаниям polygons, lines и points. */
+function syncLayers(map: MapLibreMap, polygons: PolygonLayer[], lines: LineLayer[], points: PointLayer[]): void {
+  for (const pg of polygons) {
+    const data = polygonCollection(pg.polygons);
+    const src = map.getSource<GeoJSONSource>(pg.id);
+    if (src) {
+      void src.setData(data);
+      continue;
+    }
+    map.addSource(pg.id, { type: 'geojson', data });
+    map.addLayer({ id: pg.id, type: 'fill', source: pg.id, paint: { 'fill-color': pg.fill, 'fill-opacity': pg.opacity } });
+    if (pg.outline) {
+      map.addLayer({ id: `${pg.id}-outline`, type: 'line', source: pg.id, paint: { 'line-color': pg.outline, 'line-width': 2, 'line-dasharray': [2, 1] } });
+    }
+  }
   for (const l of lines) {
     const data = lineCollection(l.lines);
     const src = map.getSource<GeoJSONSource>(l.id);
@@ -111,7 +144,12 @@ function syncLayers(map: MapLibreMap, lines: LineLayer[], points: PointLayer[]):
       continue;
     }
     map.addSource(p.id, { type: 'geojson', data });
-    map.addLayer({ id: p.id, type: 'circle', source: p.id, paint: { 'circle-color': p.color, 'circle-radius': p.radius, 'circle-stroke-color': p.stroke ?? '#FFFFFF', 'circle-stroke-width': 2 } });
+    map.addLayer({
+      id: p.id,
+      type: 'circle',
+      source: p.id,
+      paint: { 'circle-color': p.color, 'circle-radius': p.radius, 'circle-opacity': p.opacity ?? 1, 'circle-stroke-color': p.stroke ?? '#FFFFFF', 'circle-stroke-width': p.strokeWidth ?? 2 },
+    });
   }
 }
 
@@ -136,29 +174,33 @@ export function MapCanvas({
   ariaLabel,
   lines = [],
   points = [],
+  polygons = [],
   markers = [],
   fit,
   fitKey,
   height = 360,
+  onMapClick,
 }: {
   ariaLabel: string;
   lines?: LineLayer[];
   points?: PointLayer[];
+  polygons?: PolygonLayer[];
   markers?: MapMarker[];
   fit: [number, number][];
   fitKey: string;
   height?: number;
+  onMapClick?: (lngLat: [number, number]) => void;
 }) {
   const container = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
   const loaded = useRef(false);
   const fitted = useRef<string | null>(null);
   const markerRefs = useRef(new globalThis.Map<string, { marker: Marker; key: string }>());
-  const latest = useRef({ lines, points, markers, fit, fitKey });
+  const latest = useRef({ lines, points, polygons, markers, fit, fitKey, onMapClick });
   const [failed, setFailed] = useState(false);
   const [tilesFailed, setTilesFailed] = useState(false);
   useEffect(() => {
-    latest.current = { lines, points, markers, fit, fitKey };
+    latest.current = { lines, points, polygons, markers, fit, fitKey, onMapClick };
   });
 
   useEffect(() => {
@@ -193,8 +235,11 @@ export function MapCanvas({
     map.on('load', () => {
       loaded.current = true;
       const cur = latest.current;
-      syncLayers(map, cur.lines, cur.points);
+      syncLayers(map, cur.polygons, cur.lines, cur.points);
       fitTo(map, cur.fit, cur.fitKey, fitted);
+    });
+    map.on('click', (ev) => {
+      latest.current.onMapClick?.([ev.lngLat.lng, ev.lngLat.lat]);
     });
     mapRef.current = map;
     const markersMap = markerRefs.current;
@@ -213,9 +258,9 @@ export function MapCanvas({
   useEffect(() => {
     const map = mapRef.current;
     if (map && loaded.current) {
-      syncLayers(map, lines, points);
+      syncLayers(map, polygons, lines, points);
     }
-  }, [lines, points]);
+  }, [polygons, lines, points]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -264,7 +309,7 @@ export function MapCanvas({
   }
   return (
     <div className="map-wrap">
-      <div ref={container} className="map" style={{ height }} role="region" aria-label={ariaLabel} />
+      <div ref={container} className={`map ${onMapClick ? 'map--pick' : ''}`} style={{ height }} role="region" aria-label={ariaLabel} />
       {tilesFailed ? <p className="map-note">Подложка OpenStreetMap не загрузилась; линии и точки показаны без неё.</p> : null}
     </div>
   );

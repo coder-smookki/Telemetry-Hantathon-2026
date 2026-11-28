@@ -8,3 +8,7 @@ web/blob-report
 web/*.tsbuildinfo
 **/*.test
 coverage.out
+.env
+.env.*
+**/.env
+**/.env.*

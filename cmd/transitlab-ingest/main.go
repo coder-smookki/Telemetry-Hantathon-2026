@@ -15,7 +15,10 @@
 //
 //	transitlab-ingest -plan plan.json -database-url URL -nats-url URL [-migrate] [-stats-out stats.json]
 //
-// Строки подключения можно задать переменными DATABASE_URL и NATS_URL. По
+// Строки подключения можно задать переменными DATABASE_URL и NATS_URL;
+// учётные данные NATS - только переменными NATS_USER и NATS_PASSWORD или
+// NATS_CREDS (пользователь рабочего процесса с минимальными правами, см.
+// deploy/nats/nats.conf), не в адресе. По
 // сигналу SIGINT или SIGTERM процесс прекращает чтение, завершает начатые
 // пачки и пишет отчёт. Код выхода: 0 - успех, 1 - ошибка, 75 - внедрённый
 // сбой (-fault-exit-after-commit, -fault-exit-after-ingest).
@@ -132,14 +135,21 @@ func (c config) topology() bus.Topology {
 	return t
 }
 
-// run проверяет настройки, подключается к NATS и PostgreSQL, создаёт потоки
-// и потребителей, при cfg.Migrate применяет миграции и выполняет рабочий
+// run проверяет настройки, подключается к NATS с учётными данными из
+// окружения (bus.AuthOptions) и приставкой ответов bus.InboxIngest и к
+// PostgreSQL, создаёт потоки и
+// потребителей, при cfg.Migrate применяет миграции и выполняет рабочий
 // процесс до отмены ctx.
 func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	if err := cfg.validate(); err != nil {
 		return err
 	}
-	nc, err := nats.Connect(cfg.NatsURL, nats.Name("transitlab-ingest"), nats.MaxReconnects(-1), nats.ReconnectWait(time.Second))
+	auth, err := bus.AuthOptions(cfg.NatsURL, os.Getenv)
+	if err != nil {
+		return err
+	}
+	opts := append([]nats.Option{nats.Name("transitlab-ingest"), nats.CustomInboxPrefix(bus.InboxIngest), nats.MaxReconnects(-1), nats.ReconnectWait(time.Second)}, auth...)
+	nc, err := nats.Connect(cfg.NatsURL, opts...)
 	if err != nil {
 		return fmt.Errorf("connect nats: %w", err)
 	}

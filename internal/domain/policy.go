@@ -21,6 +21,18 @@ const (
 	StopTimeCountInWindow StopTimeRule = "COUNT_IN_WINDOW"
 )
 
+// OdometerDetourMode определяет, как объезд по одометру влияет на критерий C.
+type OdometerDetourMode string
+
+// Режимы учёта объезда по одометру: FAIL (по умолчанию) - событие
+// ODOMETER_DETOUR делает критерий C невыполненным; EVENT - событие
+// сообщается кандидатом и не влияет на критерий; OFF - проверка выключена.
+const (
+	OdometerDetourFail  OdometerDetourMode = "FAIL"
+	OdometerDetourEvent OdometerDetourMode = "EVENT"
+	OdometerDetourOff   OdometerDetourMode = "OFF"
+)
+
 // TraceConfirmMode определяет, по какой длительности подтверждается сход.
 type TraceConfirmMode string
 
@@ -59,6 +71,22 @@ const (
 // наблюдённой длительности). Нулевые значения этих настроек заменяются
 // значениями по умолчанию.
 //
+// Альтернативные доказательства (инженерные стартовые настройки, нули
+// заменяются значениями по умолчанию): AltMaxAccuracyM - наихудшая
+// заявленная точность точки счисления пути или Wi-Fi, при которой точка ещё
+// доказательство положения (150 м); OdometerDetourRatio и
+// OdometerDetourMinExcessM - отношение пробега по одометру к длине трассы
+// между посещёнными остановками (1,3) и абсолютное превышение (500 м),
+// которые оба нужно превысить для события ODOMETER_DETOUR;
+// OdometerDetourMode - влияние события на критерий C (пусто - FAIL).
+// RouteCompletionRequired - завершённый рейс, не дошедший до конечной без
+// разрыва наблюдений в конце, не выполняет критерий C (по умолчанию
+// выключено). SpoofMinDevices, SpoofRadiusM, SpoofWindowS и
+// SpoofMinOffRouteM - обнаружение групповой подмены ГЛОНАСС/GPS: не меньше
+// SpoofMinDevices ТС (3) в пределах SpoofRadiusM метров друг от друга (100 м)
+// за SpoofWindowS секунд (60 с), каждое дальше SpoofMinOffRouteM от своей
+// трассы (1000 м).
+//
 // Единицы: расстояния в метрах, интервалы в секундах, скорости в км/ч,
 // доли в процентах.
 type Policy struct {
@@ -89,6 +117,16 @@ type Policy struct {
 	TraceBacktrackM      float64          `json:"trace_backtrack_m"`
 	TraceSkipToleranceM  float64          `json:"trace_skip_tolerance_m"`
 	TraceConfirmMode     TraceConfirmMode `json:"trace_confirm_mode"`
+
+	AltMaxAccuracyM          float64            `json:"alt_max_accuracy_m"`
+	OdometerDetourRatio      float64            `json:"odometer_detour_ratio"`
+	OdometerDetourMinExcessM float64            `json:"odometer_detour_min_excess_m"`
+	OdometerDetourMode       OdometerDetourMode `json:"odometer_detour_mode"`
+	RouteCompletionRequired  bool               `json:"route_completion_required"`
+	SpoofMinDevices          int                `json:"spoof_min_devices"`
+	SpoofRadiusM             float64            `json:"spoof_radius_m"`
+	SpoofWindowS             int                `json:"spoof_window_s"`
+	SpoofMinOffRouteM        float64            `json:"spoof_min_off_route_m"`
 }
 
 // DefaultPolicy возвращает политику с подтверждёнными заказчиком параметрами и
@@ -122,5 +160,15 @@ func DefaultPolicy(policyID string, traceThresholdM float64) Policy {
 		TraceBacktrackM:      150,
 		TraceSkipToleranceM:  500,
 		TraceConfirmMode:     ConfirmObservedSpan,
+
+		AltMaxAccuracyM:          150,
+		OdometerDetourRatio:      1.3,
+		OdometerDetourMinExcessM: 500,
+		OdometerDetourMode:       OdometerDetourFail,
+		RouteCompletionRequired:  false,
+		SpoofMinDevices:          3,
+		SpoofRadiusM:             100,
+		SpoofWindowS:             60,
+		SpoofMinOffRouteM:        1000,
 	}
 }

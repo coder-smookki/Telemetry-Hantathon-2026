@@ -21,6 +21,12 @@ var ErrRevisionConflict = errors.New("ports: revision conflict")
 // рейсы завершает рабочий процесс приёма). Это ожидаемый отказ, а не сбой.
 var ErrNotSupported = errors.New("ports: operation not supported in this mode")
 
+// ErrRecordTooLarge оборачивает ошибку Engine.Ingest, если запись пачки
+// больше предела транспорта (например, предела сообщения брокера с учётом
+// заголовков). Пачка отклоняется целиком до передачи любой записи; повтор
+// той же пачки не поможет, поэтому API отвечает 413, а не 503.
+var ErrRecordTooLarge = errors.New("ports: record exceeds the transport limit")
+
 // LedgerOutcome - результат записи в журнал дедупликации.
 type LedgerOutcome string
 
@@ -146,10 +152,12 @@ type TripSummary struct {
 // "trip.revised" (Version - номер новой ревизии рейса, Payload -
 // domain.Verdict). TenantID - арендатор, которому принадлежит событие (API
 // рассылает его только подписчикам этого арендатора). Seq - номер
-// уведомления в пределах ядра: растёт на 1 с каждым опубликованным
-// уведомлением, все подписчики получают одно и то же значение; пропуск
-// номера означает, что подписчик потерял уведомления и должен заново
-// получить состояние (снимок). Seq = 0 - номер не задан.
+// уведомления в пределах арендатора: растёт на 1 с каждым опубликованным
+// уведомлением арендатора, все подписчики арендатора получают одно и то же
+// значение; пропуск номера означает, что подписчик потерял уведомления
+// своего арендатора и должен заново получить состояние (снимок). Поток
+// одного арендатора не сдвигает номера и не вызывает пропусков у другого.
+// Seq = 0 - номер не задан.
 type Notification struct {
 	Kind     string `json:"kind"`
 	TenantID string `json:"tenant_id,omitempty"`
@@ -208,6 +216,51 @@ type Engine interface {
 	// Review возвращает наблюдения арендатора, ожидающие разбора, в порядке
 	// приёма.
 	Review(ctx context.Context, tenantID string) ([]ReviewItem, error)
-	// Subscribe возвращает канал уведомлений до отмены ctx.
-	Subscribe(ctx context.Context) (<-chan Notification, error)
+	// Subscribe возвращает канал уведомлений арендатора tenantID до
+	// отмены ctx. Уведомления других арендаторов в канал не попадают и не
+	// занимают его ёмкость, поэтому всплеск одного арендатора не вызывает
+	// потерь и пересинхронизации у другого.
+	Subscribe(ctx context.Context, tenantID string) (<-chan Notification, error)
+
+	// Decide принимает ручное решение диспетчера по рейсу арендатора
+	// d.TenantID («ручной зачёт» или «ручной незачёт») и возвращает новую
+	// ревизию: итог - d.Result, автоматический итог сохраняется в
+	// AutoResult, решение - в Manual. Решение действует при последующих
+	// автоматических пересчётах до RevokeDecision. Повтор того же решения
+	// новой ревизии не создаёт. Ошибки: ErrNotFound, ErrInvalid,
+	// ErrNotEvaluated.
+	Decide(ctx context.Context, d domain.ManualDecision, actor Actor) (domain.Verdict, error)
+	// RevokeDecision снимает ручное решение рейса и возвращает новую
+	// ревизию с автоматическим итогом. Ошибки: ErrNotFound, ErrNoDecision.
+	RevokeDecision(ctx context.Context, tenantID, tripID string, actor Actor) (domain.Verdict, error)
+	// RecomputeTrip пересчитывает рейс арендатора по сохранённой истории и
+	// возвращает последнюю ревизию и признак создания новой. Ошибка
+	// ErrNotFound - рейса нет у арендатора.
+	RecomputeTrip(ctx context.Context, tenantID, tripID string, actor Actor) (domain.Verdict, bool, error)
+	// RecomputeRange пересчитывает рейсы арендатора, окна которых
+	// пересекают [from, to]. Ошибка ErrInvalid - неверные границы.
+	RecomputeRange(ctx context.Context, tenantID string, from, to time.Time, actor Actor) (RecomputeResult, error)
+	// Summary возвращает сводку рейсов арендатора за дату обслуживания date
+	// (YYYY-MM-DD; пусто - текущая дата в часовом поясе плана). Ошибка
+	// ErrInvalid - неверная дата.
+	Summary(ctx context.Context, tenantID, date string) (DaySummary, error)
+	// Zones возвращает действующие зоны помех арендатора.
+	Zones(ctx context.Context, tenantID string) ([]domain.InterferenceZone, error)
+	// AddZone сохраняет зону помех (идентификатор, автор и время создания
+	// назначает ядро), пересчитывает рейсы, окна которых пересекают время
+	// зоны, и возвращает зону и рейсы с новой ревизией. Ошибка ErrInvalid -
+	// неверные центр, радиус, интервал или пустая причина.
+	AddZone(ctx context.Context, z domain.InterferenceZone, actor Actor) (domain.InterferenceZone, []string, error)
+	// RemoveZone снимает зону помех арендатора, пересчитывает затронутые
+	// рейсы и возвращает зону и рейсы с новой ревизией. Ошибка ErrNotFound -
+	// действующей зоны нет.
+	RemoveZone(ctx context.Context, tenantID, zoneID string, actor Actor) (domain.InterferenceZone, []string, error)
+	// ZoneSuggestions возвращает предложенные ядром зоны помех арендатора
+	// (групповая подмена ГЛОНАСС/GPS); они не влияют на вердикты.
+	ZoneSuggestions(ctx context.Context, tenantID string) ([]ZoneSuggestion, error)
+	// Audit возвращает записи журнала аудита арендатора по возрастанию Seq.
+	Audit(ctx context.Context, tenantID string, q AuditQuery) ([]AuditRecord, error)
+	// RecordAudit добавляет в журнал аудита запись о действии, выполненном
+	// вне ядра (например, загрузке истории инженером через приём).
+	RecordAudit(ctx context.Context, rec AuditRecord) (AuditRecord, error)
 }

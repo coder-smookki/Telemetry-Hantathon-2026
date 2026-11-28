@@ -64,13 +64,16 @@ func TestRunAgainstDatabase(t *testing.T) {
 		{[]string{"status"}, "0001_core applied"},
 		{[]string{"status"}, "0002_dirty_ranges applied"},
 		{[]string{"status"}, "0003_revision_tenant applied"},
+		{[]string{"status"}, "0004_roles_evidence applied"},
+		{[]string{"down"}, "reverted 0004_roles_evidence"},
+		{[]string{"status"}, "0004_roles_evidence pending"},
 		{[]string{"down"}, "reverted 0003_revision_tenant"},
 		{[]string{"status"}, "0003_revision_tenant pending"},
 		{[]string{"down"}, "reverted 0002_dirty_ranges"},
 		{[]string{"status"}, "0002_dirty_ranges pending"},
 		{[]string{"-database-url", dsn, "down", "-steps", "3"}, "reverted 0001_core"},
 		{[]string{"-database-url", dsn, "down", "-steps", "3"}, "nothing to revert"},
-		{[]string{"up"}, "applied 0003_revision_tenant"},
+		{[]string{"up"}, "applied 0004_roles_evidence"},
 	}
 	for _, s := range steps {
 		var stdout, stderr bytes.Buffer

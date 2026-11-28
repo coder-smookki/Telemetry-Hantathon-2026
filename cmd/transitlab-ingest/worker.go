@@ -86,8 +86,9 @@ type worker struct {
 }
 
 // newWorker собирает рабочий процесс по настройкам cfg поверх хранилища st
-// и JetStream js: план, политика, ядро со своими адаптерами хранилищ и
-// индекс окон рейсов по устройствам.
+// и JetStream js: план, политика, ядро со своими адаптерами хранилищ (зоны
+// помех, журнал аудита и посещения маяков - в той же базе) и индекс окон
+// рейсов по устройствам.
 func newWorker(cfg config, logger *slog.Logger, st *postgres.Store, js jetstream.JetStream, topo bus.Topology) (*worker, error) {
 	plan, err := readPlan(cfg.PlanPath)
 	if err != nil {
@@ -108,6 +109,7 @@ func newWorker(cfg config, logger *slog.Logger, st *postgres.Store, js jetstream
 	eng, err := engine.New(engine.Config{
 		TenantID: cfg.TenantID, Plan: plan, Policy: pol, Sources: sources, DevicePatterns: devices,
 		Ledger: batchLedger{st}, Observations: batchObservations{st}, Revisions: st,
+		Zones: st, Audit: st, Beacons: st,
 	})
 	if err != nil {
 		return nil, err
@@ -276,17 +278,20 @@ func (w *worker) laneLoop(ctx context.Context, lane bus.Lane, ch <-chan jetstrea
 	}
 }
 
-// item - сообщение пачки после разбора: доставка, нормализованная точка и
-// метаданные брокера.
+// item - сообщение пачки после разбора: доставка, нормализованная точка
+// (или посещение маяка при beacon) и метаданные брокера.
 type item struct {
-	msg  jetstream.Msg
-	meta *jetstream.MsgMetadata
-	d    bus.Delivery
-	p    telemetry.ParsedPoint
+	msg    jetstream.Msg
+	meta   *jetstream.MsgMetadata
+	d      bus.Delivery
+	p      telemetry.ParsedPoint
+	beacon bool
+	visit  telemetry.ParsedBeacon
 }
 
 // process обрабатывает пачку msgs полосы lane: неразбираемые сообщения
-// уходят в мёртвые письма; остальные пишутся одной транзакцией RecordBatch
+// уходят в мёртвые письма; посещения маяков обрабатывает processBeacons;
+// точки пишутся одной транзакцией RecordBatch
 // (сырьё, журнал, новые наблюдения и работа пачки), затем ядро получает их
 // группами с одинаковым временем приёма, работа пачки удаляется и каждое
 // сообщение подтверждается. Временная ошибка записи даёт NAK с задержкой,
@@ -299,6 +304,7 @@ func (w *worker) process(ctx context.Context, lane bus.Lane, msgs []jetstream.Ms
 		return errCrash
 	}
 	items := make([]item, 0, len(msgs))
+	var beacons []item
 	dead := 0
 	for _, m := range msgs {
 		it, reason := w.decode(m)
@@ -313,9 +319,14 @@ func (w *worker) process(ctx context.Context, lane bus.Lane, msgs []jetstream.Ms
 			dead++
 			continue
 		}
+		if it.beacon {
+			beacons = append(beacons, it)
+			continue
+		}
 		items = append(items, it)
 	}
 	w.stats.dead(lane, dead, 0)
+	w.processBeacons(ctx, lane, beacons)
 	if len(items) == 0 {
 		return nil
 	}
@@ -389,8 +400,10 @@ func (w *worker) process(ctx context.Context, lane bus.Lane, msgs []jetstream.Ms
 
 // decode разбирает доставку m и нормализует точку так же, как ядро.
 // Возвращает непустую причину, если сообщение нельзя обработать никогда
-// (мёртвое письмо): нет метаданных, неверная тема или заголовки, точка не
-// разбирается. Позиция приёма наблюдения - позиция сообщения в потоке.
+// (мёртвое письмо): нет метаданных, неверная тема или заголовки, точка или
+// посещение маяка не разбирается. Позиция приёма наблюдения - позиция
+// сообщения в потоке. Посещение маяка (beacon-json) возвращается с
+// признаком beacon: его обрабатывает ядро, а не журнал приёма точек.
 func (w *worker) decode(m jetstream.Msg) (item, string) {
 	meta, err := m.Metadata()
 	if err != nil {
@@ -399,6 +412,13 @@ func (w *worker) decode(m jetstream.Msg) (item, string) {
 	d, err := bus.DecodeDelivery(m.Subject(), m.Headers(), m.Data())
 	if err != nil {
 		return item{}, "decode: " + err.Error()
+	}
+	if d.Message.Format == telemetry.FormatBeaconJSON {
+		v, err := w.parseBeacon(d.Message, d.ReceivedAt)
+		if err != nil {
+			return item{}, "parse: " + err.Error()
+		}
+		return item{msg: m, meta: meta, d: d, beacon: true, visit: v}, ""
 	}
 	p, err := w.parse(d.Message, d.ReceivedAt)
 	if err != nil {
@@ -412,6 +432,35 @@ func (w *worker) decode(m jetstream.Msg) (item, string) {
 // или настроек источника, пояс времени источника, политика), чтобы ключ и
 // хеш совпали с теми, что получит ядро.
 func (w *worker) parse(m ports.RawMessage, receivedAt time.Time) (telemetry.ParsedPoint, error) {
+	opt, err := w.pointOptions(m, receivedAt)
+	if err != nil {
+		return telemetry.ParsedPoint{}, err
+	}
+	switch m.Format {
+	case telemetry.FormatPointJSON:
+		return telemetry.ParsePointJSON(m.Payload, opt)
+	case telemetry.FormatCtrlCSVRow:
+		return telemetry.ParseCtrlRow(m.Payload, opt)
+	}
+	return telemetry.ParsedPoint{}, fmt.Errorf("unknown format %q", m.Format)
+}
+
+// parseBeacon разбирает посещение маяка m по правилам ядра
+// (telemetry.ParseBeaconJSON с арендатором из сообщения или настроек
+// источника): неразбираемое посещение ядро отклонило бы, поэтому оно
+// уходит в мёртвые письма.
+func (w *worker) parseBeacon(m ports.RawMessage, receivedAt time.Time) (telemetry.ParsedBeacon, error) {
+	opt, err := w.pointOptions(m, receivedAt)
+	if err != nil {
+		return telemetry.ParsedBeacon{}, err
+	}
+	return telemetry.ParseBeaconJSON(m.Payload, opt)
+}
+
+// pointOptions возвращает параметры разбора сообщения m: арендатор из
+// сообщения или настроек источника (источник другого арендатора -
+// ошибка), пояс времени источника, время приёма и политика.
+func (w *worker) pointOptions(m ports.RawMessage, receivedAt time.Time) (telemetry.PointOptions, error) {
 	src := w.sources[m.SourceID]
 	tenant := m.TenantID
 	switch {
@@ -420,16 +469,84 @@ func (w *worker) parse(m ports.RawMessage, receivedAt time.Time) (telemetry.Pars
 	case tenant == "":
 		tenant = w.tenant
 	case src.TenantID != "" && src.TenantID != tenant:
-		return telemetry.ParsedPoint{}, fmt.Errorf("source %s belongs to another tenant", m.SourceID)
+		return telemetry.PointOptions{}, fmt.Errorf("source %s belongs to another tenant", m.SourceID)
 	}
-	opt := telemetry.PointOptions{TenantID: tenant, SourceID: m.SourceID, Location: src.Location, ReceivedAt: receivedAt, Policy: w.pol}
-	switch m.Format {
-	case telemetry.FormatPointJSON:
-		return telemetry.ParsePointJSON(m.Payload, opt)
-	case telemetry.FormatCtrlCSVRow:
-		return telemetry.ParseCtrlRow(m.Payload, opt)
+	return telemetry.PointOptions{TenantID: tenant, SourceID: m.SourceID, Location: src.Location, ReceivedAt: receivedAt, Policy: w.pol}, nil
+}
+
+// processBeacons передаёт посещения маяков пачки ядру группами с одинаковым
+// временем приёма: ядро сохраняет новое посещение в хранилище маяков
+// (повтор ключа хранилище не сохраняет) и пересчитывает рейс устройства.
+// Повторно доставленное сообщение могло сохранить посещение до сбоя без
+// пересчёта рейса, поэтому для него рейсы устройства с окном вокруг
+// момента посещения пересчитываются явно. Сообщения подтверждаются после
+// пересчёта; ошибка ядра даёт NAK с задержкой (повтор безопасен).
+func (w *worker) processBeacons(ctx context.Context, lane bus.Lane, items []item) {
+	var accepted, dups, rejected int
+	var lags []time.Duration
+	started := time.Now()
+	for start := 0; start < len(items); {
+		end := start + 1
+		for end < len(items) && items[end].d.ReceivedAt.Equal(items[start].d.ReceivedAt) {
+			end++
+		}
+		group := items[start:end]
+		start = end
+		raw := make([]ports.RawMessage, len(group))
+		for i, it := range group {
+			raw[i] = it.d.Message
+		}
+		res, err := w.eng.Ingest(ctx, raw, group[0].d.ReceivedAt)
+		if err == nil {
+			err = w.recomputeRedelivered(ctx, group)
+		}
+		if err != nil {
+			w.stats.add(&w.stats.Errors, 1)
+			w.log.Error("beacon visits not processed; redelivery scheduled", "lane", lane, "messages", len(group), "error", err)
+			for _, it := range group {
+				_ = it.msg.NakWithDelay(backoff(it.meta.NumDelivered))
+			}
+			continue
+		}
+		accepted, dups, rejected = accepted+res.Accepted, dups+res.Duplicates, rejected+res.Rejected
+		done := w.clock()
+		for _, it := range group {
+			if err := it.msg.Ack(); err != nil {
+				w.log.Warn("ack failed; message will be redelivered and deduplicated", "error", err)
+			}
+			lags = append(lags, done.Sub(it.d.ReceivedAt))
+		}
 	}
-	return telemetry.ParsedPoint{}, fmt.Errorf("unknown format %q", m.Format)
+	if len(items) > 0 {
+		w.stats.batch(lane, w.clock().UTC(), 0, time.Since(started), accepted, dups, 0, rejected, 0, lags)
+	}
+}
+
+// recomputeRedelivered пересчитывает рейсы, окна которых содержат момент
+// посещения маяка из повторно доставленных сообщений group.
+func (w *worker) recomputeRedelivered(ctx context.Context, group []item) error {
+	set := map[string]bool{}
+	for _, it := range group {
+		if it.meta.NumDelivered <= 1 || it.visit.Visit.TenantID != w.tenant {
+			continue
+		}
+		v := it.visit.Visit
+		for _, s := range w.byDevice[v.DeviceID] {
+			if !v.EventTime.Before(s.start) && !v.EventTime.After(s.end) {
+				set[s.id] = true
+			}
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(set))
+	for id := range set {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	_, err := w.eng.Recompute(ctx, ids...)
+	return err
 }
 
 // recordFailed обрабатывает ошибку RecordBatch: при остановке процесса

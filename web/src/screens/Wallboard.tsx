@@ -1,8 +1,9 @@
 /**
- * Табло для экрана в диспетчерской: только чтение, крупный шрифт, тёмная
- * схема высокой контрастности, часы, свежесть данных, главные счётчики и
- * рейсы, требующие внимания. Обновляется потоком изменений; навигации нет,
- * кроме ссылки выхода из режима табло.
+ * Обзор во весь экран для большого монитора диспетчерской (табло - часть
+ * диспетчерской, а не отдельная роль): только чтение, крупный шрифт,
+ * тёмная схема высокой контрастности, часы, свежесть данных, главные
+ * счётчики и рейсы, требующие внимания. Обновляется потоком изменений;
+ * навигации нет, кроме выхода из полноэкранного режима.
  */
 import { useMemo } from 'react';
 import { useLive } from '../app/context';
@@ -14,6 +15,13 @@ import { attentionRank, needsAttention, reasonText, resultView, statusView } fro
 import { freshnessView } from '../live/freshness';
 import { sortedFleet, sortedTrips } from '../live/store';
 import { overviewCounts } from './Overview';
+
+/** Выходит из полноэкранного режима браузера, если он включён. */
+function exitFullscreen(): void {
+  if (document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+    document.exitFullscreen().catch(() => undefined);
+  }
+}
 
 /** Сколько рейсов внимания помещается на табло. */
 const BOARD_ROWS = 8;
@@ -28,7 +36,7 @@ export function Wallboard() {
   const fresh = freshnessView(state, online, now);
   const nowIso = new Date(now).toISOString();
   return (
-    <main className="board" id="main" aria-label="Табло диспетчерской">
+    <main className="board" id="main" aria-label="Обзор во весь экран">
       <header className="board__head">
         <Logo inverse />
         <p className="board__clock" aria-label={`Время ${formatTime(nowIso)}`}>
@@ -49,6 +57,10 @@ export function Wallboard() {
         <div className="board__metric board__metric--fail">
           <p className="board__value">{counts.failing}</p>
           <p className="board__label">с незачётом</p>
+        </div>
+        <div className={`board__metric ${counts.decisions > 0 ? 'board__metric--unknown' : ''}`}>
+          <p className="board__value">{counts.decisions}</p>
+          <p className="board__label">ждут решения</p>
         </div>
         <div className="board__metric">
           <p className="board__value">
@@ -88,8 +100,8 @@ export function Wallboard() {
         )}
         {attention.length > BOARD_ROWS ? <p className="board__more">И ещё {attention.length - BOARD_ROWS}</p> : null}
       </section>
-      <a className="board__exit" href={formatRoute({ name: 'overview' })}>
-        Выйти из режима табло
+      <a className="board__exit" href={formatRoute({ name: 'overview' })} onClick={exitFullscreen}>
+        Выйти из полноэкранного режима
       </a>
     </main>
   );

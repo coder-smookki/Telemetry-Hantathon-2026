@@ -9,6 +9,7 @@ import type { TripPage, TripSummary } from '../api/types';
 import { useLive, useSession } from '../app/context';
 import { formatRoute, navigate, type TripsQuery } from '../app/router';
 import { useAsync } from '../app/useAsync';
+import { RecomputeRange } from '../components/TripActions';
 import { Card, Chip, Empty, ErrorState, Loading, PageHeader } from '../components/ui';
 import { formatWindow, plural, timeZoneLabel } from '../domain/format';
 import { lifecycleView, reasonText, resultView, statusView } from '../domain/verdict';
@@ -95,7 +96,7 @@ export function Trips({ query }: { query: TripsQuery }) {
 
   return (
     <>
-      <PageHeader title="Рейсы" subtitle="Контроль выполнения и история решений по каждому рейсу" />
+      <PageHeader title="Рейсы" subtitle="Контроль выполнения и история решений по каждому рейсу" aside={<RecomputeRange />} />
       <div className="filters" role="search" aria-label="Фильтры рейсов">
         <div className="segmented" role="group" aria-label="Состояние рейса">
           {LIFECYCLES.map((l) => (

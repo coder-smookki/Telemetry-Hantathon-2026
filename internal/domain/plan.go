@@ -26,7 +26,9 @@ const (
 // Одна и та же остановка может входить в вариант несколько раз (петли, кольца);
 // каждое вхождение сопоставляется с наблюдениями однократно.
 // DistAlongM - расстояние от начала трассы в метрах, PlannedOffsetS - плановое
-// время прибытия в секундах от начала рейса.
+// время прибытия в секундах от начала рейса. BeaconID - идентификатор
+// Bluetooth-маяка остановки (пусто - маяка нет): посещение по маяку
+// доказывает факт и время посещения.
 type StopOccurrence struct {
 	Seq            int            `json:"seq"`
 	StopID         string         `json:"stop_id"`
@@ -36,12 +38,17 @@ type StopOccurrence struct {
 	DistAlongM     *float64       `json:"dist_along_m,omitempty"`
 	PlannedOffsetS *int           `json:"planned_offset_s,omitempty"`
 	IsCheckpoint   bool           `json:"is_checkpoint"`
+	BeaconID       string         `json:"beacon_id,omitempty"`
 }
 
 // RoutePattern - версионированный вариант движения: геометрия трассы и
 // упорядоченные вхождения остановок. Профили источников (например, CTRL-RZV и
 // SIM-RNIS) не смешиваются: у каждого свой SourceProfile и PlanVersion.
-// Shape задаётся в порядке движения.
+// Shape задаётся в порядке движения. EndAlongM - явное положение конца
+// рейса вдоль трассы в метрах (nil - конец линии): нужно для линий, конец
+// которых лежит рядом с более ранним участком (петля, «шестёрка»), чтобы
+// прибытие определялось по прогрессу до этого положения, а не по первому
+// проезду рядом с концом.
 type RoutePattern struct {
 	PatternID     string           `json:"pattern_id"`
 	RouteNumber   string           `json:"route_number"`
@@ -51,6 +58,7 @@ type RoutePattern struct {
 	PlanVersion   string           `json:"plan_version"`
 	Shape         []LatLon         `json:"shape"`
 	Stops         []StopOccurrence `json:"stops"`
+	EndAlongM     *float64         `json:"end_along_m,omitempty"`
 }
 
 // TripInstance - плановый рейс на конкретную дату. Все времена в UTC.

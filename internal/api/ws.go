@@ -106,9 +106,19 @@ type session struct {
 // сущностей и сообщение resumed, с неизвестным - снимок с resync = true.
 // Далее передаются дельты position.delta и trip.revised. Все сообщения
 // содержат только данные арендатора ключа. Недоступная подписка на ядро -
-// 503 STREAM_UNAVAILABLE до установления соединения.
+// 503 STREAM_UNAVAILABLE до установления соединения. Число открытых потоков
+// ограничено на ключ, на арендатора и на сервис (Options.WSMaxPerKey,
+// WSMaxPerTenant, WSMax): сверх предела ключа или арендатора - 429
+// RATE_LIMITED, сверх предела сервиса - 503 STREAM_UNAVAILABLE, оба с
+// Retry-After до установления соединения.
 func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 	k, _ := keyFrom(r.Context())
+	release, scope := s.streams.acquire(k.TenantID, keySlot(k))
+	if release == nil {
+		writeBusy(w, scope, CodeStreamUnavailable, "change streams")
+		return
+	}
+	defer release()
 	sub, att, err := s.hub.attach(r.URL.Query().Get("cursor"), k.TenantID)
 	if err != nil {
 		s.log.Error("api: subscribe failed", "error", err)
@@ -116,7 +126,7 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.hub.detach(sub)
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: s.opts.WSOriginPatterns})
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: s.opts.AllowedOrigins})
 	if err != nil {
 		return
 	}
