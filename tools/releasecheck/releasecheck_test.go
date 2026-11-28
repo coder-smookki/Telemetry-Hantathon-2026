@@ -147,6 +147,25 @@ func TestRules(t *testing.T) {
 	}
 }
 
+func TestCustomerDataDir(t *testing.T) {
+	got := checkTree(t, map[string]string{
+		"README.md":               "# Проект\n",
+		"data/customer/case1.csv": "DeviceCode\n1403" + "MK1,60.1,69.0\n",
+		"data/customer/geometry_forward (LINESTRING).json": "LINESTRING (69 61, 69.1 61.1)\n",
+		"data/customer/Расписание.xls":                     "x",
+		"data/customer/prepared/trips.json":                `{"route": "RZ` + `V-28` + `39-2-forward"}`,
+		"internal/x/case2.csv":                             "x",
+	})
+	for _, f := range got {
+		if f.Rule == ruleCustomer && strings.HasPrefix(f.Path, customerDataDir) {
+			t.Fatalf("файл каталога данных заказчика не должен нарушать правила: %v", f)
+		}
+	}
+	if !hasFinding(got, ruleCustomer, "internal/x/case2.csv") {
+		t.Fatalf("файл заказчика вне каталога данных должен нарушать правило, получено: %v", got)
+	}
+}
+
 func TestCleanTree(t *testing.T) {
 	got := checkTree(t, map[string]string{
 		"README.md":                "# Проект\n\nСборка: make build -> bin/, шаг 5-30 с.\n",

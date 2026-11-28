@@ -1,0 +1,404 @@
+{
+ "source_sheet": "Лист 1",
+ "header_lines": [
+  "Маршрут №RZV-2839-2 RZV-2839-2",
+  "Время действия расписания с 01.11.2024 по 30.11.2027 Пн, Вт, Ср, Чт, Пт, Сб, Вс, Праздник",
+  "Выход 1 (0см. выход 09:00; возврат 11:30) Разрыв 09:30 - 09:40 Разрыв 10:10 - 10:20 Разрыв 10:50 - 11:00"
+ ],
+ "directions": {
+  "forward": {
+   "direction_ru": "Прямое",
+   "round_trips": [
+    1,
+    2
+   ],
+   "exit_numbers": [
+    1,
+    1
+   ],
+   "distance_column": "per-segment (distance to next stop; last row 0)",
+   "total_km": 10.57,
+   "stops": [
+    {
+     "order": 1,
+     "name": "Промышленная",
+     "time_min_raw": 2.0,
+     "dist_km_raw": 1.38,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Прямое",
+     "planned": {
+      "round_trip_1": "09:00",
+      "round_trip_2": "10:20"
+     },
+     "cum_km": 0.0,
+     "planned_gap_to_next_min_rt1": 4
+    },
+    {
+     "order": 2,
+     "name": "Мостовая",
+     "time_min_raw": 1.0,
+     "dist_km_raw": 1.01,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Прямое",
+     "planned": {
+      "round_trip_1": "09:04",
+      "round_trip_2": "10:24"
+     },
+     "cum_km": 1.38,
+     "planned_gap_to_next_min_rt1": 2
+    },
+    {
+     "order": 3,
+     "name": "Ледовый дворец",
+     "time_min_raw": 1.0,
+     "dist_km_raw": 1.14,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Прямое",
+     "planned": {
+      "round_trip_1": "09:06",
+      "round_trip_2": "10:26"
+     },
+     "cum_km": 2.39,
+     "planned_gap_to_next_min_rt1": 2
+    },
+    {
+     "order": 4,
+     "name": "мкр. Южный",
+     "time_min_raw": 1.0,
+     "dist_km_raw": 1.08,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Прямое",
+     "planned": {
+      "round_trip_1": "09:08",
+      "round_trip_2": "10:28"
+     },
+     "cum_km": 3.53,
+     "planned_gap_to_next_min_rt1": 2
+    },
+    {
+     "order": 5,
+     "name": "ул. Луговая (в направлении площади свободы)",
+     "time_min_raw": 1.0,
+     "dist_km_raw": 0.88,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Прямое",
+     "planned": {
+      "round_trip_1": "09:10",
+      "round_trip_2": "10:30"
+     },
+     "cum_km": 4.61,
+     "planned_gap_to_next_min_rt1": 2
+    },
+    {
+     "order": 6,
+     "name": "Площадь Свободы",
+     "time_min_raw": 3.0,
+     "dist_km_raw": 1.52,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Прямое",
+     "planned": {
+      "round_trip_1": "09:12",
+      "round_trip_2": "10:32"
+     },
+     "cum_km": 5.49,
+     "planned_gap_to_next_min_rt1": 4
+    },
+    {
+     "order": 7,
+     "name": "Лермонтова",
+     "time_min_raw": 1.0,
+     "dist_km_raw": 0.45,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Прямое",
+     "planned": {
+      "round_trip_1": "09:16",
+      "round_trip_2": "10:36"
+     },
+     "cum_km": 7.01,
+     "planned_gap_to_next_min_rt1": 2
+    },
+    {
+     "order": 8,
+     "name": "Телецентр",
+     "time_min_raw": 0.0,
+     "dist_km_raw": 0.36,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Прямое",
+     "planned": {
+      "round_trip_1": "09:18",
+      "round_trip_2": "10:38"
+     },
+     "cum_km": 7.46,
+     "planned_gap_to_next_min_rt1": 2
+    },
+    {
+     "order": 9,
+     "name": "Спортивная",
+     "time_min_raw": 1.0,
+     "dist_km_raw": 0.65,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Прямое",
+     "planned": {
+      "round_trip_1": "09:20",
+      "round_trip_2": "10:40"
+     },
+     "cum_km": 7.82,
+     "planned_gap_to_next_min_rt1": 2
+    },
+    {
+     "order": 10,
+     "name": "Городок Геологов",
+     "time_min_raw": 1.0,
+     "dist_km_raw": 0.7,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Прямое",
+     "planned": {
+      "round_trip_1": "09:22",
+      "round_trip_2": "10:42"
+     },
+     "cum_km": 8.47,
+     "planned_gap_to_next_min_rt1": 2
+    },
+    {
+     "order": 11,
+     "name": "Гагарина",
+     "time_min_raw": 1.0,
+     "dist_km_raw": 1.0,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Прямое",
+     "planned": {
+      "round_trip_1": "09:24",
+      "round_trip_2": "10:44"
+     },
+     "cum_km": 9.17,
+     "planned_gap_to_next_min_rt1": 2
+    },
+    {
+     "order": 12,
+     "name": "Главпочтамт (в сторону Ленина)",
+     "time_min_raw": 0.0,
+     "dist_km_raw": 0.4,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Прямое",
+     "planned": {
+      "round_trip_1": "09:26",
+      "round_trip_2": "10:46"
+     },
+     "cum_km": 10.17,
+     "planned_gap_to_next_min_rt1": 2
+    },
+    {
+     "order": 13,
+     "name": "Трансагентство",
+     "time_min_raw": 1.0,
+     "dist_km_raw": 0.0,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Прямое",
+     "planned": {
+      "round_trip_1": "09:28",
+      "round_trip_2": "10:48"
+     },
+     "cum_km": 10.57,
+     "planned_gap_to_next_min_rt1": null
+    }
+   ]
+  },
+  "reverse": {
+   "direction_ru": "Обратное",
+   "round_trips": [
+    1,
+    2
+   ],
+   "exit_numbers": [
+    1,
+    1
+   ],
+   "distance_column": "per-segment (distance to next stop; last row 0)",
+   "total_km": 17.29,
+   "stops": [
+    {
+     "order": 1,
+     "name": "Трансагентство",
+     "time_min_raw": 1.0,
+     "dist_km_raw": 0.77,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Обратное",
+     "planned": {
+      "round_trip_1": "09:40",
+      "round_trip_2": "11:00"
+     },
+     "cum_km": 0.0,
+     "planned_gap_to_next_min_rt1": 2
+    },
+    {
+     "order": 2,
+     "name": "Главпочтамт (в сторону Ленина)",
+     "time_min_raw": 2.0,
+     "dist_km_raw": 1.32,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Обратное",
+     "planned": {
+      "round_trip_1": "09:42",
+      "round_trip_2": "11:02"
+     },
+     "cum_km": 0.77,
+     "planned_gap_to_next_min_rt1": 4
+    },
+    {
+     "order": 3,
+     "name": "Гагарина",
+     "time_min_raw": 1.0,
+     "dist_km_raw": 0.71,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Обратное",
+     "planned": {
+      "round_trip_1": "09:46",
+      "round_trip_2": "11:06"
+     },
+     "cum_km": 2.09,
+     "planned_gap_to_next_min_rt1": 2
+    },
+    {
+     "order": 4,
+     "name": "Городок Геологов",
+     "time_min_raw": 1.0,
+     "dist_km_raw": 0.85,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Обратное",
+     "planned": {
+      "round_trip_1": "09:48",
+      "round_trip_2": "11:08"
+     },
+     "cum_km": 2.8,
+     "planned_gap_to_next_min_rt1": 2
+    },
+    {
+     "order": 5,
+     "name": "Спортивная",
+     "time_min_raw": 0.0,
+     "dist_km_raw": 0.32,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Обратное",
+     "planned": {
+      "round_trip_1": "09:50",
+      "round_trip_2": "11:10"
+     },
+     "cum_km": 3.65,
+     "planned_gap_to_next_min_rt1": 2
+    },
+    {
+     "order": 6,
+     "name": "Телецентр",
+     "time_min_raw": 1.0,
+     "dist_km_raw": 0.42,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Обратное",
+     "planned": {
+      "round_trip_1": "09:52",
+      "round_trip_2": "11:12"
+     },
+     "cum_km": 3.97,
+     "planned_gap_to_next_min_rt1": 2
+    },
+    {
+     "order": 7,
+     "name": "Лермонтова",
+     "time_min_raw": 3.0,
+     "dist_km_raw": 1.54,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Обратное",
+     "planned": {
+      "round_trip_1": "09:54",
+      "round_trip_2": "11:14"
+     },
+     "cum_km": 4.39,
+     "planned_gap_to_next_min_rt1": 4
+    },
+    {
+     "order": 8,
+     "name": "Площадь Свободы",
+     "time_min_raw": 2.0,
+     "dist_km_raw": 0.85,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Обратное",
+     "planned": {
+      "round_trip_1": "09:58",
+      "round_trip_2": "11:18"
+     },
+     "cum_km": 5.93,
+     "planned_gap_to_next_min_rt1": 2
+    },
+    {
+     "order": 9,
+     "name": "ул. Луговая (в направлении площади свободы)",
+     "time_min_raw": 1.0,
+     "dist_km_raw": 0.93,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Обратное",
+     "planned": {
+      "round_trip_1": "10:00",
+      "round_trip_2": "11:20"
+     },
+     "cum_km": 6.78,
+     "planned_gap_to_next_min_rt1": 2
+    },
+    {
+     "order": 10,
+     "name": "мкр. Южный",
+     "time_min_raw": 9.0,
+     "dist_km_raw": 6.93,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Обратное",
+     "planned": {
+      "round_trip_1": "10:02",
+      "round_trip_2": "11:22"
+     },
+     "cum_km": 7.71,
+     "planned_gap_to_next_min_rt1": 4
+    },
+    {
+     "order": 11,
+     "name": "Ледовый дворец",
+     "time_min_raw": 2.0,
+     "dist_km_raw": 1.41,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Обратное",
+     "planned": {
+      "round_trip_1": "10:06",
+      "round_trip_2": "11:26"
+     },
+     "cum_km": 14.64,
+     "planned_gap_to_next_min_rt1": 2
+    },
+    {
+     "order": 12,
+     "name": "Мостовая",
+     "time_min_raw": 2.0,
+     "dist_km_raw": 1.24,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Обратное",
+     "planned": {
+      "round_trip_1": "10:08",
+      "round_trip_2": "11:28"
+     },
+     "cum_km": 16.05,
+     "planned_gap_to_next_min_rt1": 2
+    },
+    {
+     "order": 13,
+     "name": "Промышленная",
+     "time_min_raw": 0.0,
+     "dist_km_raw": 0.0,
+     "variant": "Базовая схема движения",
+     "direction_ru": "Обратное",
+     "planned": {
+      "round_trip_1": "10:10",
+      "round_trip_2": "11:30"
+     },
+     "cum_km": 17.29,
+     "planned_gap_to_next_min_rt1": null
+    }
+   ]
+  }
+ }
+}

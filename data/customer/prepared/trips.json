@@ -1,0 +1,6 @@
+[
+ {"trip_id":"RZV-2839-2/2026-11-24/1F","direction":"forward","planned_start":"2026-11-24T09:00:00+05:00","planned_end":"2026-11-24T09:28:00+05:00"},
+ {"trip_id":"RZV-2839-2/2026-11-24/1R","direction":"reverse","planned_start":"2026-11-24T09:40:00+05:00","planned_end":"2026-11-24T10:10:00+05:00"},
+ {"trip_id":"RZV-2839-2/2026-11-24/2F","direction":"forward","planned_start":"2026-11-24T10:20:00+05:00","planned_end":"2026-11-24T10:48:00+05:00"},
+ {"trip_id":"RZV-2839-2/2026-11-24/2R","direction":"reverse","planned_start":"2026-11-24T11:00:00+05:00","planned_end":"2026-11-24T11:30:00+05:00"}
+]
