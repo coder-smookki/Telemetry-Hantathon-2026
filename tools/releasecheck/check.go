@@ -132,6 +132,16 @@ var customerNames = map[string]bool{
 // customerNameParts - части имён файлов геометрии заказчика.
 var customerNameParts = []string{"geometry_forward", "geometry_reverse"}
 
+// customerDataDir - каталог исходных файлов заказчика, которые владелец
+// разрешил хранить в репозитории (29.11.2026): правила данных заказчика к
+// файлам этого каталога не применяются, в остальном дереве действуют.
+const customerDataDir = "data/customer/"
+
+// inCustomerData сообщает, лежит ли файл rel в каталоге customerDataDir.
+func inCustomerData(rel string) bool {
+	return strings.HasPrefix(rel, customerDataDir)
+}
+
 // contentRule - правило поиска по содержимому файла: идентификатор, шаблон,
 // функция пояснения по найденному фрагменту, признак применения только к
 // текстовым файлам и признак исключения тестов и каталогов testdata.
@@ -257,7 +267,7 @@ func checkName(rel string) []Finding {
 	if isSecretFile(lower) {
 		out = append(out, Finding{Rule: ruleSecret, Path: rel, Message: "файл с ключами или учётными данными"})
 	}
-	if isCustomerFile(lower) {
+	if isCustomerFile(lower) && !inCustomerData(rel) {
 		out = append(out, Finding{Rule: ruleCustomer, Path: rel, Message: "исходный файл заказчика"})
 	}
 	return out
@@ -364,7 +374,7 @@ func checkContent(rel string, data []byte) []Finding {
 	starts := lineStarts(data)
 	var out []Finding
 	for _, r := range contentRules {
-		if (r.textOnly && binary) || (r.skipTests && test) {
+		if (r.textOnly && binary) || (r.skipTests && test) || (r.id == ruleCustomer && inCustomerData(rel)) {
 			continue
 		}
 		last := -1

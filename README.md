@@ -119,6 +119,16 @@ docker compose run --rm --no-deps --user "$(id -u):$(id -g)" -v "$PWD/data:/data
 | case2, артефакты ГЛОНАСС/GPS | Отброшено 507 ложных точек со скачками до 25 км, ложных сходов нет. Два рейса получили «Незачёт: недостаточно данных» |
 | case3, критическая стоянка | Найдена стоянка около двух часов. В двух рейсах пропуск остановок доказан: автобус наблюдался непрерывно и стоял на месте |
 
+Файлы заказчика лежат в `data/customer`: треки case1-3, геометрия маршрута, координаты остановок, расписание и архив case2 в том виде, в каком их передал заказчик. В `data/customer/prepared` те же рейсы и расписание в формате утилиты оценки. Проверка case1 (для case2 и case3 меняется только файл трека):
+
+```bash
+docker compose run --rm --no-deps --user "$(id -u):$(id -g)" -v "$PWD/data:/data" plan \
+  transitlab-eval -csv /data/customer/case1.csv \
+  -forward "/data/customer/geometry_forward (LINESTRING).json" -reverse "/data/customer/geometry_reverse (LINESTRING).json" \
+  -trips /data/customer/prepared/trips.json -stops /data/customer/op_coordinates.csv -schedule /data/customer/prepared/schedule.json \
+  -device-tz UTC -threshold 100 -hold 15 -out /data/case1-report.json
+```
+
 Итог по 12 рейсам одинаков при порогах 100 и 150 м: 4 «Зачёт», 8 «Незачёт».
 
 Часовой пояс поля DeviceTime определён сверкой с расписанием: это UTC. Медианное расхождение с плановыми временами на конечных остановках 1,6 мин против 298,6 мин при местном времени.
@@ -241,10 +251,6 @@ flowchart LR
 | GitHub Actions, тег `v*` | Релиз с бинарными файлами для Linux, macOS и Windows |
 | GitHub Actions, push в `main` | Перенос ветки в GitLab хакатона без перезаписи истории |
 | GitLab CI | Тот же набор проверок, проверка уязвимостей, тесты и интеграционные тесты с PostGIS и NATS на раннере команды |
-
-## Данные и приватность
-
-Данные заказчика (треки, геометрия маршрутов, расписание, координаты остановок) в репозиторий не входят. Тесты и демонстрационный запуск используют только синтетические данные.
 
 ## Ограничения
 
