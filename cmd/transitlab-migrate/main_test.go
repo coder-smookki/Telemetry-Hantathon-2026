@@ -50,3 +50,16 @@ func TestRunReportsConnectionError(t *testing.T) {
 		t.Errorf("stderr = %q", stderr.String())
 	}
 }
+
+// TestUsageDoesNotPrintConnectionString проверяет, что справка и ошибка
+// разбора флагов не печатают строку подключения из DATABASE_URL с паролем.
+func TestUsageDoesNotPrintConnectionString(t *testing.T) {
+	const secret = "postgres://transitlab:S3cretPassw0rd@db.internal:5432/transitlab"
+	for _, args := range [][]string{{"-h"}, {"-no-such-flag", "status"}} {
+		var stdout, stderr bytes.Buffer
+		run(args, secret, &stdout, &stderr)
+		if strings.Contains(stdout.String()+stderr.String(), "S3cretPassw0rd") {
+			t.Fatalf("%v printed the connection string: %q", args, stderr.String())
+		}
+	}
+}

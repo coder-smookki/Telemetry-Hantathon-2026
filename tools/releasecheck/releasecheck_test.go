@@ -62,7 +62,7 @@ func checkTree(t *testing.T, files map[string]string) []Finding {
 	t.Helper()
 	dir := t.TempDir()
 	writeTree(t, dir, files)
-	list, mode, err := listFiles(dir, false)
+	list, mode, _, err := listFiles(dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,12 +212,46 @@ func TestContentLines(t *testing.T) {
 func TestWalkSkipsGitDir(t *testing.T) {
 	dir := t.TempDir()
 	writeTree(t, dir, map[string]string{".git/config": "x", "sub/.git": "gitdir: x", "a/b.txt": "x", "README.md": "x"})
-	got, mode, err := listFiles(dir, false)
+	got, mode, _, err := listFiles(dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"README.md", "a/b.txt"}; mode != "walk" || !slices.Equal(got, want) {
 		t.Fatalf("получено %v (%s), ожидалось %v (walk)", got, mode, want)
+	}
+}
+
+// TestWalkSkipsBuildDirs проверяет обход без git: каталоги node_modules на
+// любой глубине и каталоги сборки из .gitignore корня не проверяются и
+// считаются отдельно, поэтому длинное тире в исходнике web/src не теряется
+// среди тысяч находок в зависимостях и сборке.
+func TestWalkSkipsBuildDirs(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string]string{
+		".gitignore":                     "/bin/\n/web/dist/\n*.test\n!keep/\n",
+		"web/node_modules/pkg/index.js":  "// \u2014 dependency",
+		"web/node_modules/pkg/README.md": "x",
+		"web/dist/assets/index.js":       "x \u2014",
+		"bin/transitlab-api":             "binary",
+		"web/src/screens/Trips.tsx":      "export const a = '\u2014';\n",
+		"other/node_modules/lib/x.md":    "x",
+		"web/distribution/notes.txt":     "plain",
+	})
+	got, mode, skipped, err := listFiles(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{".gitignore", "web/distribution/notes.txt", "web/src/screens/Trips.tsx"}
+	if mode != "walk" || !slices.Equal(got, want) || skipped != 5 {
+		t.Fatalf("получено %v (%s, пропущено %d), ожидалось %v и 5 пропущенных", got, mode, skipped, want)
+	}
+	var out strings.Builder
+	n, err := run(dir, false, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n == 0 || !strings.Contains(out.String(), "web/src/screens/Trips.tsx") || strings.Contains(out.String(), "node_modules/pkg") || !strings.Contains(out.String(), "пропущено файлов в каталогах сборки") {
+		t.Fatalf("отчёт:\n%s", out.String())
 	}
 }
 
@@ -240,7 +274,7 @@ func TestGitListing(t *testing.T) {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}
 	}
-	got, mode, err := listFiles(dir, true)
+	got, mode, _, err := listFiles(dir, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +303,7 @@ func TestRunReport(t *testing.T) {
 }
 
 func TestOwnSourcePasses(t *testing.T) {
-	files, _, err := listFiles(".", false)
+	files, _, _, err := listFiles(".", false)
 	if err != nil {
 		t.Fatal(err)
 	}

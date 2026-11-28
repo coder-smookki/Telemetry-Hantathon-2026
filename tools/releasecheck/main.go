@@ -62,12 +62,15 @@ func run(root string, useGit bool, w io.Writer) (int, error) {
 	if !info.IsDir() {
 		return 0, fmt.Errorf("%s: не каталог", root)
 	}
-	files, mode, err := listFiles(root, useGit)
+	files, mode, skipped, err := listFiles(root, useGit)
 	if err != nil {
 		return 0, err
 	}
 	findings := check(root, files)
 	fmt.Fprintf(w, "releasecheck: каталог %s, список файлов: %s, файлов: %d\n", root, mode, len(files))
+	if skipped > 0 {
+		fmt.Fprintf(w, "releasecheck: пропущено файлов в каталогах сборки (node_modules и каталоги из .gitignore): %d\n", skipped)
+	}
 	for _, f := range findings {
 		fmt.Fprintln(w, f)
 	}

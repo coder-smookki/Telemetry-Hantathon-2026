@@ -43,7 +43,8 @@ func (m *measState) add(t time.Time, off float64) {
 }
 
 // vehicleRun - прогон одного ТС: рейсы, истинная траектория с шагом 1 с,
-// истинные события, созданные точки, разрывы связи и доставки.
+// истинные события и вхождения остановок, созданные точки, разрывы связи и
+// доставки.
 type vehicleRun struct {
 	id         string
 	trips      []*tripPlan
@@ -51,6 +52,7 @@ type vehicleRun struct {
 	start, end time.Time
 	samples    []TruthSample
 	events     []TruthEvent
+	stops      []TruthStop
 	points     []emitted
 	outages    []window
 	deliveries []Delivery
@@ -237,9 +239,9 @@ func (vr *vehicleRun) tripEvents(sc *Scenario) {
 			switch {
 			case math.IsInf(st.dwellS, 1):
 				vr.addEvent(TruthEvent{Type: TruthBreakdown, TripID: id, Start: from, End: to,
-					Notes: fmt.Sprintf("along_m=%.1f; trips_cancelled=%d", st.alongM, vr.cancelled)})
+					Notes: fmt.Sprintf("along_m=%.1f; trips_cancelled=%d", st.routeM, vr.cancelled)})
 			case st.dwellS >= 0:
-				vr.addEvent(TruthEvent{Type: TruthLongDwell, TripID: id, Start: from, End: to, Notes: fmt.Sprintf("along_m=%.1f", st.alongM)})
+				vr.addEvent(TruthEvent{Type: TruthLongDwell, TripID: id, Start: from, End: to, Notes: fmt.Sprintf("along_m=%.1f", st.routeM)})
 			}
 		}
 		if !tp.prof.broken && len(occ) > 0 && tp.occAlong[len(occ)-1] >= tp.line.Length()-1 {
@@ -258,7 +260,8 @@ func (vr *vehicleRun) tripEvents(sc *Scenario) {
 				skipped = append(skipped, fmt.Sprint(occ[o].Seq))
 			}
 			vr.deviationEvent(TruthShortcut, k, tp.departure, vr.end, thr, in,
-				fmt.Sprintf("injection=%d route_from_m=%.0f route_to_m=%.0f skipped_stop_seq=[%s]", sh.inj, sh.fromM, sh.toM, strings.Join(skipped, " ")))
+				fmt.Sprintf("injection=%d route_from_m=%.0f route_to_m=%.0f chord_m=%.0f saved_m=%.0f skipped_stop_seq=[%s]",
+					sh.inj, sh.fromM, sh.toM, sh.chordM, sh.savedM(), strings.Join(skipped, " ")))
 		}
 	}
 }

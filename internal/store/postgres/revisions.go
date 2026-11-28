@@ -16,28 +16,32 @@ import (
 
 // TopicTripRevised - тема outbox, в которую Commit пишет уведомление о новой
 // ревизии вердикта; payload - ports.Notification с Kind "trip.revised",
-// TripID, Version = номер ревизии и сводкой ревизии в Payload.
+// TenantID арендатора вердикта, TripID, Version = номер ревизии и сводкой
+// ревизии в Payload. Тройка (TenantID, TripID, Version) - ключ устранения
+// повторов у получателей.
 const TopicTripRevised = "trip.revised"
 
 const insertRevisionSQL = `
-INSERT INTO verdict_revisions (trip_id, revision, supersedes, lifecycle, status, result, input_revision,
+INSERT INTO verdict_revisions (tenant_id, trip_id, revision, supersedes, lifecycle, status, result, input_revision,
     evaluated_at, change_reason, payload)
-SELECT $1::text, $2::int, $3::int, $4::text, $5::text, $6::text, $7::bigint, $8::timestamptz, $9::text, $10::jsonb
+SELECT $11::text, $1::text, $2::int, $3::int, $4::text, $5::text, $6::text, $7::bigint, $8::timestamptz, $9::text, $10::jsonb
 WHERE $3::int IS NULL OR EXISTS (
-    SELECT 1 FROM verdict_revisions WHERE trip_id = $1::text AND revision = $3::int)
-ON CONFLICT (trip_id, revision) DO NOTHING`
+    SELECT 1 FROM verdict_revisions WHERE tenant_id = $11::text AND trip_id = $1::text AND revision = $3::int)
+ON CONFLICT (tenant_id, trip_id, revision) DO NOTHING`
 
 const insertOutboxSQL = `INSERT INTO outbox (topic, payload) VALUES ($1, $2::jsonb)`
 
 const selectLatestRevisionSQL = `
-SELECT payload FROM verdict_revisions WHERE trip_id = $1 ORDER BY revision DESC LIMIT 1`
+SELECT payload FROM verdict_revisions WHERE tenant_id = $1 AND trip_id = $2 ORDER BY revision DESC LIMIT 1`
 
 const selectRevisionHistorySQL = `
-SELECT payload FROM verdict_revisions WHERE trip_id = $1 ORDER BY revision`
+SELECT payload FROM verdict_revisions WHERE tenant_id = $1 AND trip_id = $2 ORDER BY revision`
 
 // revisionNotice - сводка ревизии в уведомлении trip.revised.
 type revisionNotice struct {
 	TripID       string               `json:"trip_id"`
+	TenantID     string               `json:"tenant_id,omitempty"`
+	VehicleID    string               `json:"vehicle_id,omitempty"`
 	Revision     int                  `json:"revision"`
 	Supersedes   *int                 `json:"supersedes,omitempty"`
 	Lifecycle    domain.Lifecycle     `json:"lifecycle"`
@@ -49,13 +53,14 @@ type revisionNotice struct {
 }
 
 // Commit реализует ports.RevisionStore: в одной транзакции сохраняет v как
-// ревизию expectedLatest+1 с Supersedes = expectedLatest (nil для первой) и
-// пишет уведомление TopicTripRevised в outbox. Номер принимается, только
-// если последняя сохранённая ревизия рейса равна expectedLatest (0 - ревизий
-// нет); иначе возвращается ошибка, оборачивающая ports.ErrRevisionConflict,
-// и ничего не сохраняется. Из конкурентных Commit с одним expectedLatest
-// успешен ровно один. Возвращает сохранённую ревизию; прошлые ревизии
-// неизменяемы (запрет UPDATE и DELETE в базе). ErrInvalidInput - при пустом
+// ревизию expectedLatest+1 цепочки (v.TenantID, v.TripID) с Supersedes =
+// expectedLatest (nil для первой) и пишет уведомление TopicTripRevised в
+// outbox. Номер принимается, только если последняя сохранённая ревизия
+// цепочки равна expectedLatest (0 - ревизий нет); иначе возвращается
+// ошибка, оборачивающая ports.ErrRevisionConflict, и ничего не сохраняется.
+// Из конкурентных Commit с одним expectedLatest успешен ровно один.
+// Возвращает сохранённую ревизию; прошлые ревизии неизменяемы (запрет
+// UPDATE и DELETE в базе). ErrInvalidInput - при пустых TenantID или
 // TripID, отрицательном expectedLatest, недопустимых Lifecycle, Status или
 // Result и при статусе FINAL с результатом UNKNOWN.
 func (s *Store) Commit(ctx context.Context, v domain.Verdict, expectedLatest int) (domain.Verdict, error) {
@@ -73,11 +78,14 @@ func (s *Store) Commit(ctx context.Context, v domain.Verdict, expectedLatest int
 		return domain.Verdict{}, fmt.Errorf("postgres: encode verdict %s: %w", v.TripID, err)
 	}
 	notice, err := json.Marshal(ports.Notification{
-		Kind:    TopicTripRevised,
-		TripID:  v.TripID,
-		Version: int64(v.Revision),
+		Kind:     TopicTripRevised,
+		TenantID: v.TenantID,
+		TripID:   v.TripID,
+		Version:  int64(v.Revision),
 		Payload: revisionNotice{
 			TripID:       v.TripID,
+			TenantID:     v.TenantID,
+			VehicleID:    v.VehicleID,
 			Revision:     v.Revision,
 			Supersedes:   v.Supersedes,
 			Lifecycle:    v.Lifecycle,
@@ -94,7 +102,7 @@ func (s *Store) Commit(ctx context.Context, v domain.Verdict, expectedLatest int
 	err = s.inTx(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, insertRevisionSQL,
 			v.TripID, v.Revision, v.Supersedes, string(v.Lifecycle), string(v.Status), string(v.Result),
-			v.InputRevision, v.EvaluatedAt.UTC(), v.ChangeReason, payload)
+			v.InputRevision, v.EvaluatedAt.UTC(), v.ChangeReason, payload, v.TenantID)
 		if err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23503" {
@@ -116,12 +124,12 @@ func (s *Store) Commit(ctx context.Context, v domain.Verdict, expectedLatest int
 	return v, nil
 }
 
-// Latest реализует ports.RevisionStore: возвращает ревизию рейса tripID с
-// наибольшим номером в том виде, в котором её сохранил Commit; второе
-// значение false, если ревизий нет.
-func (s *Store) Latest(ctx context.Context, tripID string) (domain.Verdict, bool, error) {
+// Latest реализует ports.RevisionStore: возвращает ревизию рейса tripID
+// арендатора tenantID с наибольшим номером в том виде, в котором её сохранил
+// Commit; второе значение false, если ревизий нет.
+func (s *Store) Latest(ctx context.Context, tenantID, tripID string) (domain.Verdict, bool, error) {
 	var payload []byte
-	err := s.pool.QueryRow(ctx, selectLatestRevisionSQL, tripID).Scan(&payload)
+	err := s.pool.QueryRow(ctx, selectLatestRevisionSQL, tenantID, tripID).Scan(&payload)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.Verdict{}, false, nil
 	}
@@ -136,9 +144,10 @@ func (s *Store) Latest(ctx context.Context, tripID string) (domain.Verdict, bool
 }
 
 // History реализует ports.RevisionStore: возвращает все ревизии рейса
-// tripID по возрастанию номера; пустой список, если ревизий нет.
-func (s *Store) History(ctx context.Context, tripID string) ([]domain.Verdict, error) {
-	rows, err := s.pool.Query(ctx, selectRevisionHistorySQL, tripID)
+// tripID арендатора tenantID по возрастанию номера; пустой список, если
+// ревизий нет.
+func (s *Store) History(ctx context.Context, tenantID, tripID string) ([]domain.Verdict, error) {
+	rows, err := s.pool.Query(ctx, selectRevisionHistorySQL, tenantID, tripID)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: revision history %s: %w", tripID, err)
 	}
@@ -164,6 +173,8 @@ func validateVerdict(v domain.Verdict, expectedLatest int) error {
 	switch {
 	case v.TripID == "":
 		return invalid("empty trip_id")
+	case v.TenantID == "":
+		return invalid("trip %s: empty tenant_id", v.TripID)
 	case expectedLatest < 0:
 		return invalid("trip %s: negative expected revision %d", v.TripID, expectedLatest)
 	}

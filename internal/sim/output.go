@@ -21,6 +21,7 @@ const (
 	FileObserved = "observed.jsonl"
 	FileTruth    = "truth_trajectory.csv"
 	FileEvents   = "truth_events.json"
+	FileStops    = "truth_stops.json"
 	FileManifest = "manifest.json"
 	FilePlan     = "plan.json"
 )
@@ -161,6 +162,8 @@ type Counts struct {
 	DriftPoints     int `json:"drift_points"`
 	TruthEvents     int `json:"truth_events"`
 	TruthDeviations int `json:"truth_deviations"`
+	TruthStops      int `json:"truth_stops"`
+	TruthStopVisits int `json:"truth_stop_visits"`
 }
 
 // FileDigest - имя, размер и SHA-256 выходного файла.
@@ -189,11 +192,13 @@ type Manifest struct {
 }
 
 // Output - результат прогона в памяти: доставки в порядке приёма,
-// истинная траектория, истинные события, манифест и использованный план.
+// истинная траектория, истинные события, истинные вхождения остановок,
+// манифест и использованный план.
 type Output struct {
 	Deliveries []Delivery
 	Truth      []TruthSample
 	Events     []TruthEvent
+	Stops      []TruthStop
 	Manifest   Manifest
 	Plan       domain.Plan
 }
@@ -236,6 +241,20 @@ func (o *Output) WriteEvents(w io.Writer) error {
 	return err
 }
 
+// WriteStops записывает truth_stops.json.
+func (o *Output) WriteStops(w io.Writer) error {
+	stops := o.Stops
+	if stops == nil {
+		stops = []TruthStop{}
+	}
+	b, err := json.MarshalIndent(stops, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(append(b, '\n'))
+	return err
+}
+
 // WriteManifest записывает manifest.json.
 func (o *Output) WriteManifest(w io.Writer) error {
 	b, err := json.MarshalIndent(o.Manifest, "", "  ")
@@ -248,7 +267,8 @@ func (o *Output) WriteManifest(w io.Writer) error {
 
 // WriteDir записывает выходные файлы в каталог dir (создаётся при
 // отсутствии): observed.jsonl, truth_trajectory.csv, truth_events.json,
-// plan.json при writePlan и manifest.json с дайджестами остальных файлов.
+// truth_stops.json, plan.json при writePlan и manifest.json с дайджестами
+// остальных файлов.
 func (o *Output) WriteDir(dir string, writePlan bool) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -257,7 +277,7 @@ func (o *Output) WriteDir(dir string, writePlan bool) error {
 		name  string
 		write func(io.Writer) error
 	}
-	files := []file{{FileObserved, o.WriteObserved}, {FileTruth, o.WriteTruth}, {FileEvents, o.WriteEvents}}
+	files := []file{{FileObserved, o.WriteObserved}, {FileTruth, o.WriteTruth}, {FileEvents, o.WriteEvents}, {FileStops, o.WriteStops}}
 	if writePlan {
 		files = append(files, file{FilePlan, func(w io.Writer) error {
 			b, err := json.MarshalIndent(o.Plan, "", "  ")

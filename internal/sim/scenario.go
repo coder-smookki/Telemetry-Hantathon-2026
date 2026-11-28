@@ -62,21 +62,24 @@ const maxBufferAgeS = 24 * 3600
 //
 // RunID входит в идентификаторы событий "sim:<run>/<vehicle>/<seq>".
 // TruthThresholdM - порог расстояния до трассы в метрах, по которому
-// определяются границы истинного схода (строго больше порога). Trips -
-// подмножество идентификаторов рейсов плана; пусто - все рейсы. Builtin
-// используется, только если план не передан явно.
+// определяются границы истинного схода (строго больше порога).
+// TruthStopRadiusM - радиус остановки в метрах (граница включительно), по
+// которому определяется истинное посещение остановки по правилу заказчика.
+// Trips - подмножество идентификаторов рейсов плана; пусто - все рейсы.
+// Builtin используется, только если план не передан явно.
 type Scenario struct {
-	RunID           string      `json:"run_id"`
-	Seed            uint64      `json:"seed"`
-	TruthThresholdM float64     `json:"truth_threshold_m"`
-	Trips           []string    `json:"trips,omitempty"`
-	Builtin         BuiltinPlan `json:"builtin_plan"`
-	Physics         Physics     `json:"physics"`
-	StartDelay      DelayRange  `json:"start_delay"`
-	Emission        Emission    `json:"emission"`
-	Transport       Transport   `json:"transport"`
-	Buffer          Buffer      `json:"buffer"`
-	Injections      []Injection `json:"injections,omitempty"`
+	RunID            string      `json:"run_id"`
+	Seed             uint64      `json:"seed"`
+	TruthThresholdM  float64     `json:"truth_threshold_m"`
+	TruthStopRadiusM float64     `json:"truth_stop_radius_m"`
+	Trips            []string    `json:"trips,omitempty"`
+	Builtin          BuiltinPlan `json:"builtin_plan"`
+	Physics          Physics     `json:"physics"`
+	StartDelay       DelayRange  `json:"start_delay"`
+	Emission         Emission    `json:"emission"`
+	Transport        Transport   `json:"transport"`
+	Buffer           Buffer      `json:"buffer"`
+	Injections       []Injection `json:"injections,omitempty"`
 }
 
 // BuiltinPlan задаёт встроенный синтетический план: число ТС, число
@@ -190,13 +193,15 @@ type Injection struct {
 }
 
 // DefaultScenario возвращает сценарий со стартовыми настройками: эмиссия
-// 5-30 с, шум GPS 4 м, буфер 2 ч, кинематика городского автобуса и
-// встроенный план из двух ТС по два кругорейса.
+// 5-30 с, шум GPS 4 м, буфер 2 ч, порог схода 100 м и радиус остановки
+// 200 м, кинематика городского автобуса и встроенный план из двух ТС по
+// два кругорейса.
 func DefaultScenario() Scenario {
 	return Scenario{
-		RunID:           "run1",
-		Seed:            1,
-		TruthThresholdM: 100,
+		RunID:            "run1",
+		Seed:             1,
+		TruthThresholdM:  100,
+		TruthStopRadiusM: 200,
 		Builtin: BuiltinPlan{
 			Vehicles:   2,
 			RoundTrips: 2,
@@ -264,6 +269,8 @@ func (s Scenario) Validate() error {
 		return bad("run_id is empty")
 	case s.TruthThresholdM <= 0:
 		return bad("truth_threshold_m must be positive")
+	case s.TruthStopRadiusM <= 0:
+		return bad("truth_stop_radius_m must be positive")
 	case p.MaxAccelMps2 <= 0 || p.MaxDecelMps2 <= 0:
 		return bad("acceleration limits must be positive")
 	case p.CruiseMinKmh <= 0 || p.CruiseMinKmh > p.CruiseMaxKmh || p.CruiseMaxKmh > p.LimitKmh:

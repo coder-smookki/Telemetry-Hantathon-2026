@@ -60,6 +60,7 @@ func render(t *testing.T, out *Output) map[string][]byte {
 		FileObserved: func(b *bytes.Buffer) error { return out.WriteObserved(b) },
 		FileTruth:    func(b *bytes.Buffer) error { return out.WriteTruth(b) },
 		FileEvents:   func(b *bytes.Buffer) error { return out.WriteEvents(b) },
+		FileStops:    func(b *bytes.Buffer) error { return out.WriteStops(b) },
 		FileManifest: func(b *bytes.Buffer) error { return out.WriteManifest(b) },
 	}
 	res := map[string][]byte{}
@@ -103,8 +104,8 @@ func TestDeterministicFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if len(ma.Files) != 4 {
-		t.Fatalf("manifest lists %d files, want 4", len(ma.Files))
+	if len(ma.Files) != 5 {
+		t.Fatalf("manifest lists %d files, want 5", len(ma.Files))
 	}
 	for i := range ma.Files {
 		if ma.Files[i] != mb.Files[i] {
@@ -244,7 +245,7 @@ func TestBufferDropOldest(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			b := &offlineBuffer{cfg: tc.cfg}
 			for _, p := range tc.push {
-				b.push(p)
+				b.push(p, p.t)
 			}
 			b.expire(item(tc.flushAt, 0).t)
 			got := seqs(b.drain())
@@ -274,7 +275,8 @@ func TestBufferAccountingProperty(t *testing.T) {
 		sec := 0
 		for i := 0; i < n; i++ {
 			sec += rapid.IntRange(1, 120).Draw(rt, "dt")
-			b.push(item(sec, rapid.IntRange(1, 50).Draw(rt, "size")))
+			p := item(sec, rapid.IntRange(1, 50).Draw(rt, "size"))
+			b.push(p, p.t)
 			if cfg.MaxRecords > 0 && len(b.items) > cfg.MaxRecords {
 				rt.Fatalf("buffer holds %d records over limit %d", len(b.items), cfg.MaxRecords)
 			}

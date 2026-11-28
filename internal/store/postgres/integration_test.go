@@ -130,12 +130,21 @@ func TestMigratorUpDownAndDrift(t *testing.T) {
 	if err != nil || len(done) != 1 || done[0].Version != migs[len(migs)-1].Version {
 		t.Fatalf("Down(1) = %v, %v", done, err)
 	}
-	var reg *string
-	if err := pool.QueryRow(ctx, "SELECT to_regclass('verdict_revisions')::text").Scan(&reg); err != nil || reg != nil {
-		t.Fatalf("verdict_revisions after Down = %v, %v; want dropped", reg, err)
+	if n := count(t, pool, "SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'verdict_revisions' AND column_name = 'tenant_id'"); n != 0 {
+		t.Fatalf("verdict_revisions.tenant_id after Down(1): %d columns, want dropped", n)
 	}
-	if done, err := m.Down(ctx, 5); err != nil || len(done) != len(migs)-1 {
+	if done, err := m.Down(ctx, 1); err != nil || len(done) != 1 {
+		t.Fatalf("second Down(1) = %v, %v", done, err)
+	}
+	var reg *string
+	if err := pool.QueryRow(ctx, "SELECT to_regclass(current_schema() || '.dirty_ranges')::text").Scan(&reg); err != nil || reg != nil {
+		t.Fatalf("dirty_ranges after Down(2) = %v, %v; want dropped", reg, err)
+	}
+	if done, err := m.Down(ctx, 5); err != nil || len(done) != len(migs)-2 {
 		t.Fatalf("Down(5) on remaining = %v, %v", done, err)
+	}
+	if err := pool.QueryRow(ctx, "SELECT to_regclass(current_schema() || '.verdict_revisions')::text").Scan(&reg); err != nil || reg != nil {
+		t.Fatalf("verdict_revisions after Down(5) = %v, %v; want dropped", reg, err)
 	}
 	if done, err := m.Up(ctx); err != nil || len(done) != len(migs) {
 		t.Fatalf("Up after Down = %v, %v", done, err)
@@ -478,6 +487,7 @@ func fixtureVerdict(tripID string, result domain.Tri) domain.Verdict {
 	actual := planned.Add(95*time.Second + 250*time.Millisecond)
 	return domain.Verdict{
 		TripID:           tripID,
+		TenantID:         "t1",
 		PatternID:        "rzv-2839-2-forward",
 		PlanVersion:      "plan-1",
 		PolicyID:         "default",
@@ -544,24 +554,24 @@ func TestCommitCompareAndSwap(t *testing.T) {
 	if err != nil || r3.Revision != 3 || *r3.Supersedes != 2 {
 		t.Fatalf("Commit #3 = %+v, %v", r3, err)
 	}
-	latest, ok, err := st.Latest(ctx, "trip-1")
+	latest, ok, err := st.Latest(ctx, "t1", "trip-1")
 	if err != nil || !ok {
 		t.Fatalf("Latest = %v, %v", ok, err)
 	}
 	if d := cmp.Diff(r3, latest); d != "" {
 		t.Fatalf("Latest (-committed +stored):\n%s", d)
 	}
-	history, err := st.History(ctx, "trip-1")
+	history, err := st.History(ctx, "t1", "trip-1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if d := cmp.Diff([]domain.Verdict{r1, r2, r3}, history); d != "" {
 		t.Fatalf("History (-want +got):\n%s", d)
 	}
-	if _, ok, err := st.Latest(ctx, "trip-none"); err != nil || ok {
+	if _, ok, err := st.Latest(ctx, "t1", "trip-none"); err != nil || ok {
 		t.Fatalf("Latest of unknown trip = %v, %v", ok, err)
 	}
-	if h, err := st.History(ctx, "trip-none"); err != nil || len(h) != 0 {
+	if h, err := st.History(ctx, "t1", "trip-none"); err != nil || len(h) != 0 {
 		t.Fatalf("History of unknown trip = %v, %v", h, err)
 	}
 
@@ -627,7 +637,7 @@ func TestCommitConcurrentSingleWinner(t *testing.T) {
 			t.Fatalf("expected %d: wins %d conflicts %d", expected, wins, conflicts)
 		}
 	}
-	history, err := st.History(ctx, "trip-race")
+	history, err := st.History(ctx, "t1", "trip-race")
 	if err != nil || len(history) != 3 {
 		t.Fatalf("History = %d, %v", len(history), err)
 	}
@@ -635,6 +645,84 @@ func TestCommitConcurrentSingleWinner(t *testing.T) {
 		if v.Revision != i+1 {
 			t.Errorf("history[%d].Revision = %d", i, v.Revision)
 		}
+	}
+}
+
+// TestRevisionsIsolatedByTenant проверяет, что цепочка ревизий в базе
+// принадлежит паре (арендатор, рейс): одинаковый рейс двух арендаторов
+// получает две цепочки с ревизией 1, чтение одного арендатора не видит
+// ревизий другого, а вердикт без арендатора отклоняется без записи.
+func TestRevisionsIsolatedByTenant(t *testing.T) {
+	ctx := context.Background()
+	st, _ := newTestStore(t)
+	a := fixtureVerdict("trip-shared", domain.TriPass)
+	b := fixtureVerdict("trip-shared", domain.TriFail)
+	b.TenantID = "t2"
+	if r, err := st.Commit(ctx, a, 0); err != nil || r.Revision != 1 {
+		t.Fatalf("tenant t1 commit = %+v, %v", r, err)
+	}
+	if r, err := st.Commit(ctx, b, 0); err != nil || r.Revision != 1 || r.Supersedes != nil {
+		t.Fatalf("tenant t2 must start its own chain: %+v, %v", r, err)
+	}
+	if got, ok, err := st.Latest(ctx, "t1", "trip-shared"); err != nil || !ok || got.TenantID != "t1" || got.Result != domain.TriPass {
+		t.Fatalf("tenant t1 latest = %+v, %v, %v", got, ok, err)
+	}
+	if h, err := st.History(ctx, "t2", "trip-shared"); err != nil || len(h) != 1 || h[0].TenantID != "t2" {
+		t.Fatalf("tenant t2 history = %+v, %v", h, err)
+	}
+	none := fixtureVerdict("trip-no-tenant", domain.TriPass)
+	none.TenantID = ""
+	if _, err := st.Commit(ctx, none, 0); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("verdict without tenant = %v, want ErrInvalidInput", err)
+	}
+}
+
+// TestRevisionTenantBackfill проверяет миграцию 0003 на данных, записанных
+// до неё: ревизии получают арендатора из payload (без арендатора в payload -
+// default), цепочки читаются по паре (арендатор, рейс), а запрет изменения
+// таблицы после миграции снова действует.
+func TestRevisionTenantBackfill(t *testing.T) {
+	ctx := context.Background()
+	st, pool := newTestStore(t)
+	migs, err := Migrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewMigrator(pool, migs)
+	if done, err := m.Down(ctx, 1); err != nil || len(done) != 1 || done[0].Name != "revision_tenant" {
+		t.Fatalf("Down(1) = %v, %v", done, err)
+	}
+	insert := `INSERT INTO verdict_revisions (trip_id, revision, supersedes, lifecycle, status, result, input_revision, evaluated_at, payload)
+VALUES ($1, $2, $3, 'IN_PROGRESS', 'PROVISIONAL', 'UNKNOWN', 1, now(), $4::jsonb)`
+	rows := []struct {
+		trip       string
+		revision   int
+		supersedes *int
+		payload    string
+	}{
+		{"old-t1", 1, nil, `{"trip_id":"old-t1","tenant_id":"t1","revision":1}`},
+		{"old-t1", 2, ptr(1), `{"trip_id":"old-t1","tenant_id":"t1","revision":2}`},
+		{"old-legacy", 1, nil, `{"trip_id":"old-legacy","tenant_id":"","revision":1}`},
+	}
+	for _, r := range rows {
+		if _, err := pool.Exec(ctx, insert, r.trip, r.revision, r.supersedes, r.payload); err != nil {
+			t.Fatalf("insert %s/%d: %v", r.trip, r.revision, err)
+		}
+	}
+	if done, err := m.Up(ctx); err != nil || len(done) != 1 {
+		t.Fatalf("Up = %v, %v", done, err)
+	}
+	if h, err := st.History(ctx, "t1", "old-t1"); err != nil || len(h) != 2 {
+		t.Fatalf("t1 chain after backfill = %+v, %v", h, err)
+	}
+	if _, ok, err := st.Latest(ctx, "default", "old-legacy"); err != nil || !ok {
+		t.Fatalf("legacy revision without tenant must belong to default: %v %v", ok, err)
+	}
+	if n := count(t, pool, "SELECT count(*) FROM verdict_revisions WHERE tenant_id = 't1'"); n != 2 {
+		t.Fatalf("t1 rows = %d, want 2", n)
+	}
+	if _, err := pool.Exec(ctx, "UPDATE verdict_revisions SET result = 'PASS'"); err == nil {
+		t.Fatal("append-only trigger is not active after the migration")
 	}
 }
 
@@ -651,7 +739,7 @@ func TestCommitRejectsInvalidVerdict(t *testing.T) {
 	if _, err := st.Commit(ctx, fixtureVerdict("trip-bad", domain.TriPass), -1); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("negative expected = %v, want ErrInvalidInput", err)
 	}
-	if h, err := st.History(ctx, "trip-bad"); err != nil || len(h) != 0 {
+	if h, err := st.History(ctx, "t1", "trip-bad"); err != nil || len(h) != 0 {
 		t.Fatalf("History = %v, %v; want empty", h, err)
 	}
 }

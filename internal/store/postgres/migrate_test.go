@@ -58,6 +58,45 @@ func TestEmbeddedMigrationsAreComplete(t *testing.T) {
 	}
 }
 
+// TestRevisionTenantMigration проверяет миграцию цепочки ревизий на ключ
+// (tenant_id, trip_id, revision): арендатор заполняется из payload с
+// отключением запрета изменения только на время заполнения, первичный и
+// внешний ключи включают арендатора, откат возвращает прежние ключи.
+func TestRevisionTenantMigration(t *testing.T) {
+	migs, err := Migrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m *Migration
+	for i := range migs {
+		if migs[i].Name == "revision_tenant" {
+			m = &migs[i]
+		}
+	}
+	if m == nil {
+		t.Fatal("migration revision_tenant not embedded")
+	}
+	for _, want := range []string{
+		"PRIMARY KEY (tenant_id, trip_id, revision)",
+		"FOREIGN KEY (tenant_id, trip_id, supersedes)",
+		"DISABLE TRIGGER verdict_revisions_append_only",
+		"ENABLE TRIGGER verdict_revisions_append_only",
+		"payload->>'tenant_id'",
+	} {
+		if !strings.Contains(m.Up, want) {
+			t.Errorf("up migration lacks %q", want)
+		}
+	}
+	if strings.Index(m.Up, "ENABLE TRIGGER") < strings.Index(m.Up, "UPDATE verdict_revisions") {
+		t.Error("append-only trigger must be enabled again after the backfill")
+	}
+	for _, want := range []string{"PRIMARY KEY (trip_id, revision)", "DROP COLUMN tenant_id"} {
+		if !strings.Contains(m.Down, want) {
+			t.Errorf("down migration lacks %q", want)
+		}
+	}
+}
+
 // TestLoadMigrationsValidation проверяет порядок версий и отказ при неполной
 // паре файлов, неверном имени, расхождении имён, пустом файле, нулевой и
 // повторной версии.

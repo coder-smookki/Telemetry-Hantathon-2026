@@ -56,15 +56,25 @@ func (l lateral) offset(rel float64) float64 {
 	return l.distM
 }
 
+// minChordM - наименьшая длина хорды срезки в метрах; более короткая хорда
+// (трасса возвращается почти в ту же точку) срезку не создаёт.
+const minChordM = 1.0
+
 // shortcut - внедрённая срезка: участок трассы [fromM, toM] заменён хордой
-// между точками (ax, ay) и (bx, by) в метрах проекции трассы; skipped -
-// пропущенные вхождения остановок.
+// длиной chordM между точками (ax, ay) и (bx, by) в метрах проекции трассы;
+// pathFrom - положение начала хорды вдоль фактического пути ТС (м);
+// skipped - пропущенные вхождения остановок.
 type shortcut struct {
 	inj            int
 	fromM, toM     float64
+	chordM         float64
+	pathFrom       float64
 	ax, ay, bx, by float64
 	skipped        []int
 }
+
+// savedM возвращает сокращение пути срезкой в метрах.
+func (sh shortcut) savedM() float64 { return sh.toM - sh.fromM - sh.chordM }
 
 // tripPlan - фактическое выполнение одного рейса ТС.
 type tripPlan struct {
@@ -84,11 +94,48 @@ type tripPlan struct {
 // appliesTo сообщает, относится ли событие сценария к рейсу tripID.
 func (in Injection) appliesTo(tripID string) bool { return in.TripID == "" || in.TripID == tripID }
 
+// toPath переводит положение s вдоль трассы (м) в положение вдоль
+// фактического пути ТС: после срезки путь короче трассы на её сокращение,
+// внутри срезанного участка положение пропорционально переносится на хорду.
+func (tp *tripPlan) toPath(s float64) float64 {
+	u := s
+	for _, sh := range tp.shortcuts {
+		switch {
+		case s >= sh.toM:
+			u -= sh.savedM()
+		case s > sh.fromM:
+			return sh.pathFrom + (s-sh.fromM)*sh.chordM/(sh.toM-sh.fromM)
+		}
+	}
+	return u
+}
+
+// fromPath переводит положение u вдоль фактического пути ТС (м) в
+// положение вдоль трассы и возвращает индекс срезки, на хорде которой
+// находится ТС (-1 - ТС на трассе). На хорде положение вдоль трассы
+// пропорционально пройденной доле хорды.
+func (tp *tripPlan) fromPath(u float64) (float64, int) {
+	shift := 0.0
+	for k, sh := range tp.shortcuts {
+		if u < sh.pathFrom {
+			break
+		}
+		if u <= sh.pathFrom+sh.chordM {
+			return sh.fromM + (u-sh.pathFrom)*(sh.toM-sh.fromM)/sh.chordM, k
+		}
+		shift += sh.savedM()
+	}
+	return u + shift, -1
+}
+
 // planTrip строит выполнение рейса trip по варианту pat: задержку
 // отправления (не раньше earliest), времена стоянок, крейсерские скорости
 // перегонов, случайные замедления, вынужденные остановки, срезки и боковые
-// сходы из событий сценария. Случайные величины берутся из потока r в
-// фиксированном порядке, поэтому выполнение воспроизводимо.
+// сходы из событий сценария. Профиль скорости строится вдоль фактического
+// пути: срезка заменяет участок трассы хордой, по которой ТС едет с
+// крейсерской скоростью перегона начала срезки без замедлений, поэтому
+// срезка сокращает путь и время рейса. Случайные величины берутся из
+// потока r в фиксированном порядке, поэтому выполнение воспроизводимо.
 func planTrip(sc *Scenario, r *rng, index int, trip domain.TripInstance, pat domain.RoutePattern, line *geo.Polyline, earliest time.Time) *tripPlan {
 	ph := sc.Physics
 	tp := &tripPlan{index: index, trip: trip, pattern: pat, line: line}
@@ -120,7 +167,7 @@ func planTrip(sc *Scenario, r *rng, index int, trip domain.TripInstance, pat dom
 	for i, along := range tp.occAlong {
 		dwell := float64(r.intRange(ph.DwellMinS, ph.DwellMaxS))
 		if along > 1 && along < length-1 {
-			base = append(base, stopPoint{alongM: along, dwellS: dwell, occ: i, inj: -1})
+			base = append(base, stopPoint{alongM: along, routeM: along, dwellS: dwell, occ: i, inj: -1})
 			bounds = append(bounds, along)
 		}
 	}
@@ -135,12 +182,15 @@ func planTrip(sc *Scenario, r *rng, index int, trip domain.TripInstance, pat dom
 		from := r.uniform(0, math.Max(length-ph.SlowdownLenM, 0))
 		slow = append(slow, zone{from, from + ph.SlowdownLenM})
 	}
-	limit := func(s float64) float64 {
+	cruiseAt := func(s float64) float64 {
 		k := sort.SearchFloat64s(bounds, s)
 		if k > 0 {
 			k--
 		}
-		v := math.Min(cruise[k], ph.LimitKmh/3.6)
+		return math.Min(cruise[k], ph.LimitKmh/3.6)
+	}
+	limit := func(s float64) float64 {
+		v := cruiseAt(s)
 		for _, z := range slow {
 			if s >= z.from && s <= z.to {
 				v = math.Min(v, ph.SlowdownKmh/3.6)
@@ -175,9 +225,18 @@ func planTrip(sc *Scenario, r *rng, index int, trip domain.TripInstance, pat dom
 				tp.notes = append(tp.notes, fmt.Sprintf("injection %d: shortcut skipped, no route left", j))
 				continue
 			}
+			overlap := false
+			for _, o := range tp.shortcuts {
+				overlap = overlap || (from < o.toM && to > o.fromM)
+			}
 			ax, ay := proj.Forward(line.PointAt(from))
 			bx, by := proj.Forward(line.PointAt(to))
-			sh := shortcut{inj: j, fromM: from, toM: to, ax: ax, ay: ay, bx: bx, by: by}
+			chord := math.Hypot(bx-ax, by-ay)
+			if overlap || chord < minChordM {
+				tp.notes = append(tp.notes, fmt.Sprintf("injection %d: shortcut skipped, overlaps another shortcut or degenerate chord", j))
+				continue
+			}
+			sh := shortcut{inj: j, fromM: from, toM: to, chordM: chord, ax: ax, ay: ay, bx: bx, by: by}
 			for _, p := range base {
 				if p.alongM > from && p.alongM < to {
 					sh.skipped = append(sh.skipped, p.occ)
@@ -194,8 +253,14 @@ func planTrip(sc *Scenario, r *rng, index int, trip domain.TripInstance, pat dom
 			if in.Type == InjectBreakdown {
 				dwell = math.Inf(1)
 			}
-			forced = append(forced, stopPoint{alongM: s, dwellS: dwell, occ: -1, inj: j})
+			forced = append(forced, stopPoint{alongM: s, routeM: s, dwellS: dwell, occ: -1, inj: j})
 		}
+	}
+	sort.SliceStable(tp.shortcuts, func(a, b int) bool { return tp.shortcuts[a].fromM < tp.shortcuts[b].fromM })
+	saved := 0.0
+	for k := range tp.shortcuts {
+		tp.shortcuts[k].pathFrom = tp.shortcuts[k].fromM - saved
+		saved += tp.shortcuts[k].savedM()
 	}
 	var points []stopPoint
 	for _, p := range base {
@@ -224,7 +289,17 @@ func planTrip(sc *Scenario, r *rng, index int, trip domain.TripInstance, pat dom
 		}
 	}
 	sort.SliceStable(points, func(i, j int) bool { return points[i].alongM < points[j].alongM })
-	tp.prof = buildProfile(points, length, limit, ph)
+	for i := range points {
+		points[i].alongM = tp.toPath(points[i].routeM)
+	}
+	limitPath := func(u float64) float64 {
+		s, k := tp.fromPath(u)
+		if k >= 0 {
+			return cruiseAt(tp.shortcuts[k].fromM)
+		}
+		return limit(s)
+	}
+	tp.prof = buildProfile(points, length-saved, limitPath, ph)
 	return tp
 }
 
@@ -267,21 +342,20 @@ func bearing(hx, hy float64) float64 {
 // sampleAt возвращает истинное состояние ТС в момент rel секунд от
 // отправления рейса (0 <= rel): координату, скорость (км/ч), курс (градусы),
 // положение вдоль трассы (м), расстояние до трассы (м) и состояние. Боковой
-// сход смещает точку по сглаженной нормали к трассе, срезка ведёт ТС по
-// хорде с той же продолжительностью, что и срезанный участок.
+// сход смещает точку по сглаженной нормали к трассе; на хорде срезки ТС
+// движется по прямой со скоростью профиля, а положение вдоль трассы
+// пропорционально пройденной доле хорды.
 func (tp *tripPlan) sampleAt(rel float64) (pos domain.LatLon, speedKmh, course, along, dist float64, state string) {
-	s, v, stop := tp.prof.state(rel)
+	u, v, stop := tp.prof.state(rel)
+	s, k := tp.fromPath(u)
 	x, y, hx, hy := tp.frame(s)
-	factor := 1.0
 	off := false
-	for _, sh := range tp.shortcuts {
-		if s > sh.fromM && s < sh.toM {
-			f := (s - sh.fromM) / (sh.toM - sh.fromM)
-			x, y = sh.ax+f*(sh.bx-sh.ax), sh.ay+f*(sh.by-sh.ay)
-			hx, hy = unit(sh.bx-sh.ax, sh.by-sh.ay)
-			factor = math.Hypot(sh.bx-sh.ax, sh.by-sh.ay) / (sh.toM - sh.fromM)
-			off = true
-		}
+	if k >= 0 {
+		sh := tp.shortcuts[k]
+		f := (u - sh.pathFrom) / sh.chordM
+		x, y = sh.ax+f*(sh.bx-sh.ax), sh.ay+f*(sh.by-sh.ay)
+		hx, hy = unit(sh.bx-sh.ax, sh.by-sh.ay)
+		off = true
 	}
 	lat := 0.0
 	for _, l := range tp.laterals {
@@ -306,5 +380,5 @@ func (tp *tripPlan) sampleAt(rel float64) (pos domain.LatLon, speedKmh, course, 
 	case stop >= 0 || v == 0:
 		state = StateDwell
 	}
-	return pos, v * factor * 3.6, bearing(hx, hy), s, dist, state
+	return pos, v * 3.6, bearing(hx, hy), s, dist, state
 }

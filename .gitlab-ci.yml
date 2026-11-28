@@ -21,8 +21,26 @@ check:
     - unformatted="$(gofmt -l $(git ls-files '*.go'))"; if [ -n "$unformatted" ]; then echo "$unformatted"; exit 1; fi
     - go vet ./...
     - go vet -tags postgres ./...
+    - go vet -tags postgres,integration ./...
     - go build -tags postgres ./...
     - go run ./tools/releasecheck .
+
+web:
+  stage: check
+  image: node:22.23.4-bookworm-slim
+  cache:
+    key: npm
+    paths:
+      - .npm
+  script:
+    - cd web
+    - npm ci --ignore-scripts --cache ../.npm
+    - npx openapi-typescript ../api/openapi.yaml -o /tmp/schema.d.ts
+    - cmp /tmp/schema.d.ts src/api/schema.d.ts
+    - npm run typecheck
+    - npm run lint
+    - npm test
+    - npm run build
 
 unit:
   stage: test
@@ -35,10 +53,14 @@ integration:
   services:
     - name: postgis/postgis:18-3.6
       alias: db
+    - name: nats:2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e
+      alias: nats
+      command: ["-js"]
   variables:
     POSTGRES_DB: transitlab
     POSTGRES_USER: transitlab
     POSTGRES_PASSWORD: transitlab
     DATABASE_URL: postgres://transitlab:transitlab@db:5432/transitlab?sslmode=disable
+    NATS_URL: nats://nats:4222
   script:
-    - go test -count=1 -race -tags postgres ./internal/store/postgres/... ./cmd/transitlab-migrate/... ./cmd/transitlab-api/...
+    - go test -count=1 -race -p 1 -tags postgres,integration ./internal/store/postgres/... ./cmd/transitlab-migrate/... ./cmd/transitlab-api/... ./internal/bus/... ./cmd/transitlab-ingest/...

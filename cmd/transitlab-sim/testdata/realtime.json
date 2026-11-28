@@ -1,0 +1,13 @@
+{
+  "run_id": "realtime",
+  "seed": 20261129,
+  "builtin_plan": {"vehicles": 10, "round_trips": 1, "headway_s": 300},
+  "transport": {"random_outages_per_vehicle": 1, "random_outage_min_s": 120, "random_outage_max_s": 900},
+  "injections": [
+    {"type": "lateral_deviation", "trip_id": "SYN-V2-01F", "at_s": 400, "duration_s": 120, "distance_m": 220},
+    {"type": "lateral_deviation", "trip_id": "SYN-V5-01R", "at_s": 300, "duration_s": 90, "distance_m": 180},
+    {"type": "shortcut", "trip_id": "SYN-V7-01F", "at_s": 300, "length_m": 1800},
+    {"type": "gps_spike", "trip_id": "SYN-V3-01F", "at_s": 500, "distance_m": 800},
+    {"type": "link_outage", "trip_id": "SYN-V9-01F", "at_s": 300, "duration_s": 1200}
+  ]
+}
