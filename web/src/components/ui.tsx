@@ -1,9 +1,10 @@
 /**
  * Общие элементы интерфейса: метка состояния, карточка, показатель,
- * состояния загрузки, пустого результата, ошибки и отсутствия доступа.
- * Состояние всегда передаётся текстом и значком, а не только цветом.
+ * модальный диалог, состояния загрузки, пустого результата, ошибки и
+ * отсутствия доступа. Состояние всегда передаётся текстом и значком, а не
+ * только цветом.
  */
-import type { ReactNode } from 'react';
+import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { ApiError, errorMessage } from '../api/client';
 import type { StateView, Tone } from '../domain/verdict';
 import { Icon, type IconName } from './Icon';
@@ -23,10 +24,14 @@ export function Tag({ children, tone = 'neutral' }: { children: ReactNode; tone?
   return <span className={`chip chip--${tone} chip--sm`}>{children}</span>;
 }
 
-/** Карточка с заголовком title, необязательным действием action и содержимым. */
-export function Card({ title, action, children, className = '', titleId }: { title?: ReactNode; action?: ReactNode; children: ReactNode; className?: string; titleId?: string }) {
+/**
+ * Карточка с заголовком title, необязательным действием action и
+ * содержимым; с id карточка принимает фокус программно (переход к ней по
+ * кнопке).
+ */
+export function Card({ title, action, children, className = '', titleId, id }: { title?: ReactNode; action?: ReactNode; children: ReactNode; className?: string; titleId?: string; id?: string }) {
   return (
-    <section className={`card ${className}`} aria-labelledby={title ? titleId : undefined}>
+    <section className={`card ${className}`} aria-labelledby={title ? titleId : undefined} id={id} tabIndex={id ? -1 : undefined}>
       {title || action ? (
         <header className="card__head">
           {title ? (
@@ -109,7 +114,7 @@ export function NoAccess({ onSignOut }: { onSignOut?: (() => void) | undefined }
     <div className="state state--error" role="alert">
       <Icon name="key" size={28} />
       <p className="state__title">Нет доступа</p>
-      <p className="state__text">Ключ принят, но его роль не позволяет просматривать рейсы и ТС. Нужен ключ с ролью viewer или dispatcher.</p>
+      <p className="state__text">Ключ принят, но его роль не позволяет просматривать рейсы и ТС. Нужен ключ диспетчера, руководителя или инженера данных.</p>
       {onSignOut ? (
         <div className="state__actions">
           <button type="button" className="btn btn--primary" onClick={onSignOut}>
@@ -131,5 +136,78 @@ export function PageHeader({ title, subtitle, aside }: { title: ReactNode; subti
       </div>
       {aside ? <div className="page-head__aside">{aside}</div> : null}
     </header>
+  );
+}
+
+/**
+ * Модальный диалог на элементе dialog: фокус удерживается внутри, Esc и
+ * кнопка закрытия вызывают onClose, после закрытия фокус возвращается к
+ * элементу, который открыл диалог.
+ */
+export function Dialog({ open, title, onClose, children, wide = false }: { open: boolean; title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
+  const ref = useRef<HTMLDialogElement | null>(null);
+  const opener = useRef<Element | null>(null);
+  const titleId = useId();
+  useEffect(() => {
+    const d = ref.current;
+    if (!d) {
+      return;
+    }
+    if (open && !d.open) {
+      opener.current = document.activeElement;
+      d.showModal();
+    }
+    if (!open && d.open) {
+      d.close();
+    }
+  }, [open]);
+  useEffect(() => {
+    const d = ref.current;
+    return () => {
+      if (d?.open) {
+        d.close();
+      }
+    };
+  }, []);
+  return (
+    <dialog
+      ref={ref}
+      className={`dialog ${wide ? 'dialog--wide' : ''}`}
+      aria-labelledby={titleId}
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
+      onClose={() => {
+        const el = opener.current;
+        if (el instanceof HTMLElement) {
+          el.focus();
+        }
+      }}
+    >
+      <div className="dialog__head">
+        <h2 className="dialog__title" id={titleId}>
+          {title}
+        </h2>
+        <button type="button" className="icon-btn dialog__close" aria-label="Закрыть" onClick={onClose}>
+          <Icon name="cross" />
+        </button>
+      </div>
+      {open ? children : null}
+    </dialog>
+  );
+}
+
+/** Сообщение о результате действия: успех или ошибка; объявляется экранным диктором. */
+export function ActionStatus({ status }: { status: { tone: 'pass' | 'fail'; text: string } | null }) {
+  return (
+    <p className={`action-status ${status ? `action-status--${status.tone}` : ''}`} role="status" aria-live="polite">
+      {status ? (
+        <>
+          <Icon name={status.tone === 'pass' ? 'check' : 'alert'} size={18} />
+          {status.text}
+        </>
+      ) : null}
+    </p>
   );
 }

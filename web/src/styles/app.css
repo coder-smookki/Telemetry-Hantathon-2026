@@ -1,22 +1,28 @@
 /*
- * Transit Lab: визуальный язык макетов Figma v2 (белые карточки со
- * скруглением, чёрные кнопки-пилюли, красный акцент, бирюзовые статусы)
- * с исправленным контрастом: вторичный текст #636360 (6:1 на белом),
- * белый текст только на #C4232F (5,8:1), бирюзовый текст #0B6E62 на
- * бледной плашке (5,3:1). Цвет всегда дублируется текстом и значком.
+ * Transit Lab: визуальный язык макетов Figma v2 (выгрузка 28.11, 20:19):
+ * белые карточки со скруглением, чёрные кнопки-пилюли, красный акцент,
+ * заголовки Wix Madefor Display, текст Wix Madefor Text, основной цвет
+ * текста #222222, вторичный #5C5C5A (6,7:1 на белом), зелёный статус
+ * #236B50 (5,5:1 на бледной плашке), белый текст только на #C4232F
+ * (5,8:1). Цвет всегда дублируется текстом и значком. Режим высокой
+ * контрастности (html[data-contrast='high']) усиливает текст, границы и
+ * фокус для больших мониторов диспетчерской.
  */
 :root {
   --font: 'Wix Madefor Display', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-text: 'Wix Madefor Text', 'Wix Madefor Display', system-ui, -apple-system, 'Segoe UI', sans-serif;
   --bg: #f7f7f5;
   --surface: #ffffff;
   --surface-2: #f3f3f3;
   --line: #e4e4e1;
-  --text: #111111;
-  --text-2: #636360;
+  --text: #222222;
+  --text-2: #5c5c5a;
   --brand: #ed1c24;
   --brand-strong: #c4232f;
-  --pass: #0b6e62;
+  --pass: #236b50;
   --pass-bg: #dbf3f0;
+  --dr: #5b3fc4;
+  --dr-bg: #eeeafb;
   --fail: #b3202b;
   --fail-bg: #fdecec;
   --unknown: #7a5200;
@@ -44,7 +50,7 @@ body {
 }
 
 body {
-  font-family: var(--font);
+  font-family: var(--font-text);
   font-size: 16px;
   line-height: 1.45;
   color: var(--text);
@@ -216,7 +222,8 @@ p {
 }
 
 .topbar__brand,
-.topbar__logout {
+.topbar__logout,
+.topbar__contrast {
   display: none;
 }
 
@@ -1239,7 +1246,7 @@ button.map-marker {
 
 .board__metrics {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
   gap: 20px;
 }
 
@@ -1366,10 +1373,6 @@ button.map-marker {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .board__metrics {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
   .board__row {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
@@ -1401,7 +1404,8 @@ button.map-marker {
 
   .bottom-nav {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
     position: fixed;
     left: 12px;
     right: 12px;
@@ -1463,5 +1467,710 @@ button.map-marker {
 @media (prefers-reduced-motion: reduce) {
   .spinner {
     animation: none;
+  }
+}
+
+/* Заголовки набираются Wix Madefor Display, текст - Wix Madefor Text */
+.logo,
+.page-head__title,
+.card__title,
+.metric__value,
+.dialog__title,
+.signin__title,
+.board,
+.verdict__label {
+  font-family: var(--font);
+}
+
+.topbar__search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 260px;
+  max-width: 420px;
+  min-height: 44px;
+  margin-right: auto;
+  padding: 0 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  color: var(--text-2);
+}
+
+.topbar__search:focus-within {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.topbar__input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 15px;
+  color: var(--text);
+}
+
+.topbar__input:focus {
+  outline: none;
+}
+
+.topbar__input::placeholder {
+  color: var(--text-2);
+}
+
+.role-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.role-card__avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--surface-2);
+}
+
+.role-card__body {
+  display: grid;
+}
+
+.role-card__label {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.role-card__role {
+  font-weight: 600;
+}
+
+.btn--sm {
+  min-height: 36px;
+  padding: 0 14px;
+  font-size: 14px;
+}
+
+.btn--pass {
+  background: var(--pass);
+  color: #ffffff;
+}
+
+.btn--pass:hover {
+  background: #1b5a43;
+}
+
+.btn--danger-outline {
+  background: var(--surface);
+  border-color: var(--brand-strong);
+  color: var(--fail);
+}
+
+.btn--danger-outline:hover {
+  background: var(--fail-bg);
+}
+
+.btn[aria-pressed='true'] {
+  background: var(--text);
+  border-color: var(--text);
+  color: #ffffff;
+}
+
+/* Пересчёт за период (инженер данных) */
+.range {
+  display: grid;
+  justify-items: end;
+  gap: 6px;
+}
+
+/* Действия карточки рейса */
+.actions {
+  display: grid;
+  gap: 12px;
+}
+
+.actions__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.banner--decision {
+  background: var(--unknown-bg);
+  color: var(--unknown);
+}
+
+.contact {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 18px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.contact__name {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+}
+
+.contact .muted {
+  margin: 0;
+}
+
+.action-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-weight: 600;
+  min-height: 0;
+}
+
+.action-status--pass {
+  color: var(--pass);
+}
+
+.action-status--fail {
+  color: var(--fail);
+}
+
+/* Диалог */
+.dialog {
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 24px 64px rgb(0 0 0 / 22%);
+}
+
+.dialog--wide {
+  width: min(760px, calc(100vw - 32px));
+}
+
+.dialog::backdrop {
+  background: rgb(17 17 17 / 45%);
+}
+
+.dialog__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.dialog__title {
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.dialog__body {
+  display: grid;
+  gap: 10px;
+}
+
+.dialog__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.presets {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.presets__list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.preset {
+  min-height: 36px;
+  padding: 6px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  font: inherit;
+  font-size: 14px;
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+}
+
+.preset:hover {
+  border-color: var(--text-2);
+}
+
+.textarea {
+  min-height: 104px;
+  padding: 12px 18px;
+  border-radius: var(--radius);
+  resize: vertical;
+  line-height: 1.45;
+}
+
+.field {
+  display: grid;
+  gap: 6px;
+}
+
+.field--inline {
+  grid-auto-flow: column;
+  align-items: center;
+}
+
+.field__counter {
+  justify-self: end;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.field__error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fail);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.form {
+  display: grid;
+  gap: 12px;
+}
+
+.form__row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.form__row--stack {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.field,
+.field .input {
+  min-width: 0;
+}
+
+/* Ручное решение и история */
+.manual {
+  display: grid;
+  gap: 6px;
+  padding: 14px 16px;
+  border: 2px solid var(--text);
+  border-radius: var(--radius);
+}
+
+.manual__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+}
+
+.manual__reason {
+  font-size: 15px;
+}
+
+.manual__auto {
+  font-size: 14px;
+  color: var(--text-2);
+}
+
+.revisions__item--manual {
+  border-left: 4px solid var(--text);
+}
+
+.revisions__manual {
+  font-size: 14px;
+}
+
+/* Альтернативная навигация в таблице остановок */
+.beacon {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--info-bg);
+  color: var(--info);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.row--warn td,
+.row--warn th {
+  background: var(--fail-bg);
+}
+
+.cell-sub--fail {
+  color: var(--fail);
+  font-weight: 600;
+}
+
+.legend__line--dr {
+  background: repeating-linear-gradient(90deg, var(--dr) 0 8px, transparent 8px 12px);
+}
+
+.legend__line--wifi {
+  background: repeating-linear-gradient(90deg, var(--info) 0 3px, transparent 3px 7px);
+}
+
+.legend__swatch--beacon {
+  background: var(--info-bg);
+  border: 2px solid var(--info);
+}
+
+.legend__swatch--interference {
+  background: #4a4a48;
+}
+
+.legend__swatch--spoof {
+  background: #ffffff;
+  border: 3px solid var(--brand-strong);
+}
+
+.legend__swatch--zone {
+  background: rgb(196 35 47 / 18%);
+  border: 2px dashed var(--brand-strong);
+}
+
+.legend__swatch--suggested {
+  background: var(--unknown-bg);
+  border: 2px dashed #8a5a00;
+}
+
+.suggestion {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 0;
+}
+
+.legend__swatch--draft {
+  background: var(--dr-bg);
+  border: 2px dashed var(--dr);
+}
+
+.map--pick {
+  cursor: crosshair;
+}
+
+/* Уведомления */
+.notify {
+  position: relative;
+}
+
+.notify__btn {
+  position: relative;
+}
+
+.notify__badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--brand-strong);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 22px;
+  text-align: center;
+}
+
+.notify__panel {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 10px);
+  z-index: 40;
+  width: min(420px, calc(100vw - 32px));
+  max-height: 70vh;
+  overflow: auto;
+  padding: 16px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 16px 48px rgb(0 0 0 / 16%);
+}
+
+.notify__head {
+  font-family: var(--font);
+  font-size: 18px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.notify__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.notify__system {
+  margin-top: 12px;
+  font-size: 14px;
+}
+
+.notice {
+  display: flex;
+  gap: 10px;
+  padding: 10px;
+  border-radius: var(--radius);
+  text-decoration: none;
+  color: inherit;
+}
+
+a.notice:hover {
+  background: var(--surface-2);
+}
+
+.notice__icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+}
+
+.notice__icon--deviation {
+  background: var(--fail-bg);
+  color: var(--fail);
+}
+
+.notice__icon--link-lost {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.notice__icon--decision {
+  background: var(--unknown-bg);
+  color: var(--unknown);
+}
+
+.notice__body {
+  display: grid;
+}
+
+.notice__title {
+  font-weight: 600;
+}
+
+.notice__text,
+.notice__time {
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.toasts {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 60;
+  display: grid;
+  gap: 10px;
+  width: min(400px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 14px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 6px solid var(--text);
+  border-radius: var(--radius);
+  box-shadow: 0 12px 32px rgb(0 0 0 / 16%);
+}
+
+.toast--deviation {
+  border-left-color: var(--brand-strong);
+}
+
+.toast--decision {
+  border-left-color: #b7791f;
+}
+
+.toast__body {
+  flex: 1;
+  min-width: 0;
+}
+
+.toast__title {
+  font-weight: 700;
+}
+
+.toast__text {
+  font-size: 14px;
+  color: var(--text-2);
+}
+
+.toast__link {
+  display: inline-block;
+  margin-top: 4px;
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.toast__close {
+  width: 36px;
+  height: 36px;
+  flex: none;
+}
+
+/* Сводка руководителя */
+.metrics--summary {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.share {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.share__bar {
+  display: inline-block;
+  width: 80px;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.share__fill {
+  display: block;
+  height: 100%;
+  background: var(--pass);
+}
+
+/* Высокая контрастность для больших мониторов */
+:root[data-contrast='high'] {
+  --text: #000000;
+  --text-2: #2b2b2b;
+  --line: #6b6b68;
+  --surface-2: #eeeeee;
+  --pass: #145c40;
+  --fail: #9e1622;
+  --unknown: #5c3d00;
+  --focus: #0033cc;
+}
+
+:root[data-contrast='high'] body {
+  background: #ffffff;
+  font-size: 17px;
+}
+
+:root[data-contrast='high'] .card,
+:root[data-contrast='high'] .sidebar,
+:root[data-contrast='high'] .topbar,
+:root[data-contrast='high'] .chip,
+:root[data-contrast='high'] .input,
+:root[data-contrast='high'] .btn--outline,
+:root[data-contrast='high'] .nav__link {
+  border-width: 2px;
+  border-color: var(--line);
+  box-shadow: none;
+}
+
+:root[data-contrast='high'] .chip {
+  border-style: solid;
+  border-color: currentcolor;
+}
+
+:root[data-contrast='high'] :focus-visible {
+  outline-width: 4px;
+}
+
+@media (max-width: 1180px) {
+  .metrics--summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 860px) {
+  .topbar__brand {
+    margin-right: auto;
+  }
+
+  .topbar .notify {
+    order: 1;
+  }
+
+  .topbar__contrast {
+    order: 2;
+  }
+
+  .topbar__logout {
+    order: 3;
+  }
+
+  .topbar .freshness {
+    order: 4;
+    flex-basis: 100%;
+  }
+
+  .topbar__search {
+    order: 5;
+    flex-basis: 100%;
+    max-width: none;
+    margin-right: 0;
+  }
+
+  .topbar {
+    flex-wrap: wrap;
+  }
+
+  .topbar__contrast {
+    display: inline-flex;
+  }
+
+  .form__row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .toasts {
+    right: 16px;
+    bottom: 96px;
+  }
+
+  .actions__row .btn {
+    flex: 1 1 auto;
   }
 }

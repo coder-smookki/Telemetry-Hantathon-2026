@@ -145,10 +145,10 @@ func TestEngineTenantIsolationEndToEnd(t *testing.T) {
 	}
 	h := srv.routes()
 	start := testNow.Add(time.Hour)
-	if rec := do(t, h, http.MethodPost, "/api/v1/telemetry?source_id=src-a", keyDispatcher, MediaJSON, pointsJSON(start, 5, "a")); rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"revised":["T1"]`) {
+	if rec := do(t, h, http.MethodPost, "/api/v1/telemetry?source_id=src-a", keyEngineer, MediaJSON, pointsJSON(start, 5, "a")); rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"revised":["T1"]`) {
 		t.Fatalf("t1 ingest %d %s", rec.Code, rec.Body)
 	}
-	if rec := do(t, h, http.MethodPost, "/api/v1/telemetry?source_id=src-b", keyDispatchB, MediaJSON, pointsJSON(start, 5, "b")); rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"accepted":5`) || !strings.Contains(rec.Body.String(), `"revised":[]`) {
+	if rec := do(t, h, http.MethodPost, "/api/v1/telemetry?source_id=src-b", keyEngineerB, MediaJSON, pointsJSON(start, 5, "b")); rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"accepted":5`) || !strings.Contains(rec.Body.String(), `"revised":[]`) {
 		t.Fatalf("t2 ingest %d %s", rec.Code, rec.Body)
 	}
 	got1 := readStream(t, c1, func(m streamMsg, _ []byte) bool { return m.Type == KindTripRevised })
@@ -186,8 +186,8 @@ func TestEngineTenantIsolationEndToEnd(t *testing.T) {
 		{"/api/v1/trips/T1", keyViewerB, 404, []string{CodeTripNotFound}},
 		{"/api/v1/trips/T1/revisions", keyViewerB, 404, []string{CodeTripNotFound}},
 		{"/api/v1/trips/T1", keyViewer, 200, []string{`"vehicle_id":"BUS1"`, `"tenant_id":"t1"`, `"gaps":[]`, `"dwells":[]`, `"quality_events":[]`}},
-		{"/api/v1/review", keyDispatchB, 200, []string{`"total":5`, "tenant without plan"}},
-		{"/api/v1/review", keyDispatcher, 200, []string{`"total":0`}},
+		{"/api/v1/review", keyEngineerB, 200, []string{`"total":5`, "tenant without plan"}},
+		{"/api/v1/review", keyEngineer, 200, []string{`"total":0`}},
 		{"/api/v1/vehicles", keyViewer, 200, []string{`"tenant_id":"t1"`}},
 		{"/api/v1/vehicles/BUS1/outages", keyViewerB, 200, []string{`"items":[]`}},
 	}

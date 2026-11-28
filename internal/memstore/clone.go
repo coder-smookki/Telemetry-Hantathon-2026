@@ -15,6 +15,7 @@ func CloneObservation(o domain.Observation) domain.Observation {
 	o.BearingDeg = clonePtr(o.BearingDeg)
 	o.AltitudeM = clonePtr(o.AltitudeM)
 	o.AccuracyM = clonePtr(o.AccuracyM)
+	o.OdometerM = clonePtr(o.OdometerM)
 	if o.Flags != nil {
 		o.Flags = append([]domain.QualityFlag(nil), o.Flags...)
 	}
@@ -22,10 +23,15 @@ func CloneObservation(o domain.Observation) domain.Observation {
 }
 
 // CloneVerdict возвращает глубокую копию вердикта, включая причины
-// критериев, посещения остановок, нарушения и доказательные события
-// (разрывы наблюдений, стоянки, события качества GPS).
+// критериев, посещения остановок, нарушения, доказательные события
+// (разрывы наблюдений, стоянки, события качества ГЛОНАСС/GPS) и ручное
+// решение диспетчера.
 func CloneVerdict(v domain.Verdict) domain.Verdict {
 	v.Supersedes = clonePtr(v.Supersedes)
+	if v.Manual != nil {
+		m := *v.Manual
+		v.Manual = &m
+	}
 	v.ReasonCodes = cloneStrings(v.ReasonCodes)
 	v.A.Reasons = cloneStrings(v.A.Reasons)
 	v.B.Reasons = cloneStrings(v.B.Reasons)

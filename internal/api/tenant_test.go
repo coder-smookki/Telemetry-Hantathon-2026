@@ -85,7 +85,7 @@ func TestTenantIsolationREST(t *testing.T) {
 		{http.MethodGet, "/api/v1/vehicles/D1/outages", keyViewer, 200, `"items":[]`},
 		{http.MethodGet, "/api/v1/vehicles/D7/outages", keyViewer, 404, CodeVehicleNotFound},
 		{http.MethodGet, "/api/v1/vehicles/D7/outages", keyViewerB, 200, `"t2/D7/link/1"`},
-		{http.MethodGet, "/api/v1/review", keyDispatcher, 200, `"r1"`},
+		{http.MethodGet, "/api/v1/review", keyEngineer, 200, `"r1"`},
 		{http.MethodPost, "/api/v1/lifecycle/advance", keyDispatcher, 200, `"revised":["A1"]`},
 		{http.MethodPost, "/api/v1/lifecycle/advance", keyDispatchB, 200, `"revised":["B1"]`},
 	}
@@ -216,7 +216,7 @@ func TestTenantIsolationWS(t *testing.T) {
 	eng.notify(t, ports.Notification{Kind: KindTripRevised, TenantID: "t2", TripID: "B1", Version: 5, Payload: domain.Verdict{TripID: "B1", TenantID: "t2", Revision: 5}})
 	eng.notify(t, ports.Notification{Kind: KindPositionDelta, TenantID: "t2", DeviceID: "D2", Version: 3, Payload: t2pos("D2", 3)})
 	eng.notify(t, ports.Notification{Kind: KindPositionDelta, TenantID: "t1", DeviceID: "D1", Version: 5, Payload: pos("D1", 5)})
-	env.waitSeq(t, 11)
+	env.waitSeq(t, 5)
 	r1, _, err := env.dial(t, keyViewer, last.Cursor)
 	if err != nil {
 		t.Fatal(err)
@@ -330,14 +330,15 @@ func TestHubSeqGap(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer h.detach(sub)
+	th := sub.owner
 	publish := func(seq uint64, device string) {
-		h.publish(ports.Notification{Kind: KindPositionDelta, TenantID: "t1", Seq: seq, DeviceID: device})
+		th.publish(ports.Notification{Kind: KindPositionDelta, TenantID: "t1", Seq: seq, DeviceID: device})
 	}
 	publish(1, "D1")
 	publish(2, "D2")
-	h.mu.Lock()
-	before := h.cursorLocked()
-	h.mu.Unlock()
+	th.mu.Lock()
+	before := th.cursorLocked()
+	th.mu.Unlock()
 	if overflow, _ := h.state(sub); overflow || len(sub.queue) != 2 {
 		t.Fatalf("contiguous seq: overflow %v queue %d", overflow, len(sub.queue))
 	}
@@ -353,9 +354,9 @@ func TestHubSeqGap(t *testing.T) {
 	if st := h.snapshotStats(); st.Gaps != 1 || st.Lost != 6 || st.Stale != 1 {
 		t.Fatalf("stats %+v", st)
 	}
-	h.mu.Lock()
-	_, _, known := h.changesSinceLocked(before, "t1")
-	h.mu.Unlock()
+	th.mu.Lock()
+	_, _, known := th.changesSinceLocked(before, "t1")
+	th.mu.Unlock()
 	if known {
 		t.Fatal("cursor issued before the gap is still known")
 	}
@@ -364,9 +365,9 @@ func TestHubSeqGap(t *testing.T) {
 		t.Fatal("resync failed")
 	}
 	publish(10, "D4")
-	h.mu.Lock()
-	devices, _, known := h.changesSinceLocked(cursor, "t1")
-	h.mu.Unlock()
+	th.mu.Lock()
+	devices, _, known := th.changesSinceLocked(cursor, "t1")
+	th.mu.Unlock()
 	if !known || !cmp.Equal(devices, []string{"D4"}) {
 		t.Fatalf("after resync: %v %v", devices, known)
 	}
@@ -387,7 +388,7 @@ func TestReviewEndpoint(t *testing.T) {
 	eng.review = append(eng.review, ports.ReviewItem{TenantID: "t2", DeviceID: "D1", EventID: "foreign", Outcome: ports.ReviewUnassigned})
 	h := newTestAPI(t, leakyEngine{eng}, nil)
 	page := func(query string) (ReviewPage, int) {
-		rec := do(t, h, http.MethodGet, "/api/v1/review?"+query, keyDispatcher, "", "")
+		rec := do(t, h, http.MethodGet, "/api/v1/review?"+query, keyEngineer, "", "")
 		var p ReviewPage
 		_ = json.Unmarshal(rec.Body.Bytes(), &p)
 		return p, rec.Code
@@ -429,7 +430,7 @@ func TestReviewEndpoint(t *testing.T) {
 		"device_id=a%20b":    CodeInvalidParameter,
 		"limit=0":            CodeInvalidParameter,
 	} {
-		rec := do(t, h, http.MethodGet, "/api/v1/review?"+query, keyDispatcher, "", "")
+		rec := do(t, h, http.MethodGet, "/api/v1/review?"+query, keyEngineer, "", "")
 		if rec.Code != http.StatusBadRequest || decodeError(t, rec.Body.Bytes()).Code != code {
 			t.Fatalf("%s: %d %s, want 400 %s", query, rec.Code, rec.Body, code)
 		}
@@ -461,5 +462,58 @@ func TestOutagesEndpoint(t *testing.T) {
 	}
 	if rec := do(t, h, http.MethodGet, "/api/v1/vehicles/NOPE/outages", keyViewer, "", ""); rec.Code != http.StatusNotFound || decodeError(t, rec.Body.Bytes()).Code != CodeVehicleNotFound {
 		t.Fatalf("unknown vehicle: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// TestHubTenantIsolation проверяет концентраторы арендаторов без сети:
+// каждый арендатор подписан на ядро отдельно, а переполнение очереди и
+// пропуск номеров уведомлений одного арендатора не помечают подписчиков
+// другого и не сдвигают его курсор.
+func TestHubTenantIsolation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	eng := newFakeEngine()
+	h := newHub(ctx, eng, func() time.Time { return testNow }, 16, 2, nil)
+	subA, attA, err := h.attach("", "t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.detach(subA)
+	subB, _, err := h.attach("", "t2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.detach(subB)
+	if subA.owner == subB.owner || h.forTenant("t1") != subA.owner {
+		t.Fatal("tenants share a hub")
+	}
+	eng.mu.Lock()
+	tenants := []string{}
+	for _, s := range eng.subs {
+		tenants = append(tenants, s.tenant)
+	}
+	eng.mu.Unlock()
+	if !cmp.Equal(tenants, []string{"t1", "t2"}) {
+		t.Fatalf("engine subscriptions %v", tenants)
+	}
+	thB := subB.owner
+	for seq := uint64(1); seq <= 5; seq++ {
+		thB.publish(ports.Notification{Kind: KindPositionDelta, TenantID: "t2", Seq: seq, DeviceID: "D1", Version: int64(seq)})
+	}
+	thB.publish(ports.Notification{Kind: KindPositionDelta, TenantID: "t2", Seq: 9, DeviceID: "D1", Version: 9})
+	if overflow, _ := h.state(subB); !overflow {
+		t.Fatal("t2 subscriber must be marked for resync")
+	}
+	if overflow, _ := h.state(subA); overflow || len(subA.queue) != 0 {
+		t.Fatalf("t1 subscriber affected by t2: overflow %v queue %d", overflow, len(subA.queue))
+	}
+	subA.owner.mu.Lock()
+	cursor := subA.owner.cursorLocked()
+	subA.owner.mu.Unlock()
+	if cursor != attA.cursor {
+		t.Fatalf("t1 cursor moved from %q to %q", attA.cursor, cursor)
+	}
+	if st := h.snapshotStats(); st.Gaps != 1 || st.Lost != 3 {
+		t.Fatalf("stats %+v", st)
 	}
 }

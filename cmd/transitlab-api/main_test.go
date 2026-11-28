@@ -23,6 +23,7 @@ import (
 const (
 	testDispatcherKey = "dispatcher-key-0123456789"
 	testViewerKey     = "viewer-key-0123456789abc"
+	testEngineerKey   = "engineer-key-0123456789ab"
 )
 
 func testPlan(t *testing.T) (domain.Plan, string) {
@@ -142,7 +143,7 @@ func TestBuildPolicy(t *testing.T) {
 // без ключа, матрица ролей при приёме и чтении, корректное завершение.
 func TestRunServesAndStops(t *testing.T) {
 	p, planPath := testPlan(t)
-	keys := writeKeys(t, `{"`+testDispatcherKey+`": {"role": "dispatcher", "tenant_id": "default"}, "`+testViewerKey+`": {"role": "viewer", "tenant_id": "default"}}`)
+	keys := writeKeys(t, `{"`+testDispatcherKey+`": {"role": "dispatcher", "tenant_id": "default"}, "`+testViewerKey+`": {"role": "viewer", "tenant_id": "default"}, "`+testEngineerKey+`": {"role": "engineer", "tenant_id": "default", "name": "eng"}}`)
 	cfg := config{Listen: "127.0.0.1:0", PlanPath: planPath, KeysPath: keys, TenantID: "default", PolicyID: "test",
 		ThresholdM: 100, HoldS: 15, FinalizeGraceS: -1, AdvanceEvery: time.Hour, ShutdownTimeout: 5 * time.Second}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -172,8 +173,14 @@ func TestRunServesAndStops(t *testing.T) {
 		{"health", http.MethodGet, "/healthz", "", "", nil, http.StatusOK},
 		{"no key", http.MethodGet, "/api/v1/trips", "", "", nil, http.StatusUnauthorized},
 		{"viewer cannot ingest", http.MethodPost, "/api/v1/telemetry?source_id=sim", testViewerKey, api.MediaJSON, body, http.StatusForbidden},
-		{"dispatcher ingests", http.MethodPost, "/api/v1/telemetry?source_id=sim", testDispatcherKey, api.MediaJSON, body, http.StatusAccepted},
+		{"dispatcher cannot ingest", http.MethodPost, "/api/v1/telemetry?source_id=sim", testDispatcherKey, api.MediaJSON, body, http.StatusForbidden},
+		{"engineer ingests", http.MethodPost, "/api/v1/telemetry?source_id=sim", testEngineerKey, api.MediaJSON, body, http.StatusAccepted},
 		{"viewer reads trips", http.MethodGet, "/api/v1/trips", testViewerKey, "", nil, http.StatusOK},
+		{"viewer reads summary", http.MethodGet, "/api/v1/summary", testViewerKey, "", nil, http.StatusOK},
+		{"engineer reads audit", http.MethodGet, "/api/v1/audit?action=history.reload", testEngineerKey, "", nil, http.StatusOK},
+		{"engineer recomputes", http.MethodPost, "/api/v1/trips/" + trip.TripID + "/recompute", testEngineerKey, "", nil, http.StatusOK},
+		{"dispatcher decides", http.MethodPost, "/api/v1/trips/" + trip.TripID + "/decision", testDispatcherKey, api.MediaJSON, []byte(`{"result":"PASS","reason":"проверено"}`), http.StatusOK},
+		{"viewer cannot decide", http.MethodPost, "/api/v1/trips/" + trip.TripID + "/decision", testViewerKey, api.MediaJSON, []byte(`{"result":"PASS","reason":"x"}`), http.StatusForbidden},
 	}
 	for _, tc := range cases {
 		req, err := http.NewRequest(tc.method, base+tc.path, bytes.NewReader(tc.body))
@@ -195,7 +202,10 @@ func TestRunServesAndStops(t *testing.T) {
 		if resp.StatusCode != tc.want {
 			t.Fatalf("%s: status %d, want %d: %s", tc.name, resp.StatusCode, tc.want, raw)
 		}
-		if tc.name == "dispatcher ingests" {
+		if tc.name == "engineer reads audit" && !bytes.Contains(raw, []byte(`"actor":"eng"`)) {
+			t.Fatalf("history reload not audited: %s", raw)
+		}
+		if tc.name == "engineer ingests" {
 			var res ports.IngestResult
 			if err := json.Unmarshal(raw, &res); err != nil || res.Accepted != 1 {
 				t.Fatalf("ingest result %s (%v)", raw, err)

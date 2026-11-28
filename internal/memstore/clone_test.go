@@ -40,6 +40,8 @@ func fullVerdict() domain.Verdict {
 		Gaps:          []domain.Event{fullEvent("T1/gap/1", domain.EventObservationGap)},
 		Dwells:        []domain.Event{fullEvent("T1/dwell/1", domain.EventLongDwell)},
 		QualityEvents: []domain.Event{fullEvent("T1/spike/1", domain.EventPositionSpike)},
+		Manual:        &domain.ManualDecision{TripID: "T1", TenantID: "t", Result: domain.TriPass, Reason: "r", DecidedBy: "disp", DecidedAt: t0},
+		AutoResult:    domain.TriFail,
 	}
 }
 

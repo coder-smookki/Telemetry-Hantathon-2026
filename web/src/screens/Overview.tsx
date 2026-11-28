@@ -1,19 +1,24 @@
 /**
  * Обзор "Город в движении": счётчики рейсов, live-карта парка, таблица
- * ТС (текстовая замена карты) и список рейсов, которым нужно внимание.
- * Все данные приходят из потока изменений WebSocket.
+ * ТС (текстовая замена карты) и список рейсов, которым нужно внимание
+ * (сначала ждущие решения диспетчера). Все данные приходят из потока
+ * изменений WebSocket. Кнопка «Во весь экран» открывает тот же обзор для
+ * большого экрана диспетчерской.
  */
 import { useMemo } from 'react';
 import type { LivePosition, TripSummary } from '../api/types';
-import { useLive } from '../app/context';
+import { useLive, useSession } from '../app/context';
 import { formatRoute, navigate } from '../app/router';
+import { useAsync } from '../app/useAsync';
 import { Icon } from '../components/Icon';
-import { MapCanvas, type MapMarker } from '../components/MapCanvas';
+import { MapCanvas, type MapMarker, type PolygonLayer } from '../components/MapCanvas';
 import { Card, Chip, Empty, Loading, Metric, PageHeader } from '../components/ui';
 import { formatAgo, formatTime, formatWindow, plural } from '../domain/format';
 import { toLngLat } from '../domain/geometry';
+import { circlePolygon, zoneState } from '../domain/zones';
 import { attentionRank, needsAttention, reasonText, resultView, statusView } from '../domain/verdict';
 import { isPositionStale } from '../live/freshness';
+import { needsDecision } from '../live/notify';
 import { sortedFleet, sortedTrips } from '../live/store';
 import { validLatLon } from '../api/client';
 
@@ -31,13 +36,40 @@ export function overviewCounts(trips: TripSummary[], fleet: LivePosition[], serv
   const failed = finished.filter((t) => t.result === 'FAIL').length;
   const attention = trips.filter(needsAttention);
   const failing = attention.filter((t) => t.result === 'FAIL').length;
+  const decisions = trips.filter(needsDecision).length;
   const staleVehicles = fleet.filter((p) => isPositionStale(p, serverNow)).length;
-  return { total: trips.length, inProgress, finished: finished.length, passed, failed, attention: attention.length, failing, staleVehicles, vehicles: fleet.length };
+  return { total: trips.length, inProgress, finished: finished.length, passed, failed, attention: attention.length, failing, decisions, staleVehicles, vehicles: fleet.length };
+}
+
+/** Открывает обзор во весь экран: маршрут без навигации и полноэкранный режим браузера, если он доступен. */
+export function openFullscreen(): void {
+  navigate({ name: 'board' });
+  const el = document.documentElement;
+  if (typeof el.requestFullscreen === 'function') {
+    el.requestFullscreen().catch(() => undefined);
+  }
 }
 
 /** Экран обзора. */
 export function Overview() {
   const { state, now } = useLive();
+  const { client, caps } = useSession();
+  const zones = useAsync(`overview-zones:${String(caps.zones)}`, (signal) => (caps.zones ? client.zones(signal) : Promise.resolve({ items: [], suggestions: [] })));
+  const zoneList = zones.data?.items;
+  const activeKey = (zoneList ?? []).filter((z) => zoneState(z, now) === 'active').map((z) => z.id).join('\n');
+  const polygons: PolygonLayer[] = useMemo(() => {
+    const active = new Set(activeKey.split('\n'));
+    return [
+      {
+        id: 'zones',
+        polygons: (zoneList ?? []).filter((z) => active.has(z.id) && validLatLon(z.center)).map((z) => circlePolygon(z.center, z.radius_m)),
+        fill: '#C4232F',
+        opacity: 0.14,
+        outline: '#C4232F',
+      },
+    ];
+  }, [zoneList, activeKey]);
+  const activeZones = activeKey === '' ? 0 : activeKey.split('\n').length;
   const trips = useMemo(() => sortedTrips(state.trips), [state.trips]);
   const fleet = useMemo(() => sortedFleet(state.fleet), [state.fleet]);
   const serverNow = now + state.serverOffsetMs;
@@ -76,10 +108,16 @@ export function Overview() {
   }, [fleet, trips, staleKey]);
   const fit = useMemo(() => markers.map((m) => m.lngLat), [markers]);
 
+  const fullscreen = (
+    <button type="button" className="btn btn--outline" onClick={openFullscreen}>
+      <Icon name="fullscreen" size={18} />
+      Во весь экран
+    </button>
+  );
   if (!state.hasSnapshot) {
     return (
       <>
-        <PageHeader title="Город в движении" subtitle="Диспетчерская: рейсы и ТС в реальном времени" />
+        <PageHeader title="Город в движении" subtitle="Диспетчерская: рейсы и ТС в реальном времени" aside={fullscreen} />
         <Loading text="Подключаемся к потоку данных" />
       </>
     );
@@ -87,10 +125,15 @@ export function Overview() {
 
   return (
     <>
-      <PageHeader title="Город в движении" subtitle="Диспетчерская: рейсы и ТС в реальном времени" />
+      <PageHeader title="Город в движении" subtitle="Диспетчерская: рейсы и ТС в реальном времени" aside={fullscreen} />
       <div className="metrics" role="group" aria-label="Сводка">
         <Metric variant="dark" label="В пути" value={counts.inProgress} note={`из ${counts.total} ${plural(counts.total, 'рейса', 'рейсов', 'рейсов')} плана`} />
-        <Metric variant="accent" label="Требуют внимания" value={counts.attention} note={`${counts.failing} с незачётом, ${counts.attention - counts.failing} с вопросами к данным`} />
+        <Metric
+          variant="accent"
+          label="Требуют внимания"
+          value={counts.attention}
+          note={`${String(counts.decisions)} ждут решения, ${String(counts.failing)} с незачётом, ${String(Math.max(0, counts.attention - counts.failing - counts.decisions))} с вопросами к данным`}
+        />
         <Metric label="Завершено" value={counts.finished} note={`${counts.passed} зачтено, ${counts.failed} не зачтено`} />
         <Metric label="Связь с ТС" value={`${counts.vehicles - counts.staleVehicles}/${counts.vehicles}`} note={counts.staleVehicles > 0 ? `${counts.staleVehicles} без свежих данных` : 'все ТС передают данные'} />
       </div>
@@ -98,7 +141,7 @@ export function Overview() {
         <Card title="Транспортная сеть" titleId="network-title" className="card--wide">
           {markers.length > 0 ? (
             <>
-              <MapCanvas ariaLabel="Карта положения ТС" markers={markers} fit={fit} fitKey={fit.length > 0 ? 'fleet' : ''} height={380} />
+              <MapCanvas ariaLabel="Карта положения ТС" markers={markers} polygons={polygons} fit={fit} fitKey={fit.length > 0 ? 'fleet' : ''} height={380} />
               <ul className="legend" aria-label="Обозначения карты">
                 <li>
                   <span className="legend__swatch legend__swatch--active" aria-hidden="true" />
@@ -112,6 +155,12 @@ export function Overview() {
                   <span className="legend__swatch legend__swatch--stale" aria-hidden="true" />
                   Нет свежих данных
                 </li>
+                {caps.zones ? (
+                  <li>
+                    <span className="legend__swatch legend__swatch--zone" aria-hidden="true" />
+                    Зона помех ГЛОНАСС/GPS (действует: {activeZones})
+                  </li>
+                ) : null}
               </ul>
             </>
           ) : (
@@ -124,7 +173,7 @@ export function Overview() {
             {attention.length} {plural(attention.length, 'рейс', 'рейса', 'рейсов')}
           </p>
           {attention.length === 0 ? (
-            <Empty title="Всё в порядке" text="Нет рейсов с незачётом или нехваткой данных." icon="check" />
+            <Empty title="Всё в порядке" text="Нет рейсов с незачётом, нехваткой данных или ждущих решения." icon="check" />
           ) : (
             <ul className="attention">
               {attention.slice(0, 8).map((t) => (
@@ -136,6 +185,7 @@ export function Overview() {
                     <span className="attention__body">
                       <span className="attention__title">
                         {t.trip_id} <Chip view={resultView(t.result, t.lifecycle)} size="sm" /> <Chip view={statusView(t.status)} size="sm" />
+                        {needsDecision(t) ? <Chip view={{ label: 'Ждёт решения', tone: 'warn', glyph: 'alert' }} size="sm" /> : null}
                       </span>
                       <span className="attention__meta">
                         {t.vehicle_id || 'ТС не назначено'}, план {formatWindow(t.planned_start, t.planned_end)}

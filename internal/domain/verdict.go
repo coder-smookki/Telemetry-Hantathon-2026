@@ -39,8 +39,11 @@ type EventType string
 // Типы событий контроля. LINK_OUTAGE определяется по времени приёма,
 // OBSERVATION_GAP - по времени измерения. События качества GPS
 // (POSITION_SPIKE, GROSS_POSITION_ERROR, COORD_INVALID, SPEED_INVALID,
-// SPEED_SUSPECT) объясняют, какие наблюдения не использованы как
-// доказательство, и сами по себе не являются причинами незачёта.
+// SPEED_SUSPECT, GNSS_INTERFERENCE, LOW_ACCURACY) объясняют, какие
+// наблюдения не использованы как доказательство, и сами по себе не
+// являются причинами незачёта. ODOMETER_DETOUR - объезд между остановками
+// по одометру, ROUTE_NOT_COMPLETED - рейс не дошёл до конечной (при
+// включённом требовании полноты маршрута).
 const (
 	EventOffRoute         EventType = "OFF_ROUTE"
 	EventMissedStop       EventType = "MISSED_STOP"
@@ -57,9 +60,17 @@ const (
 	EventGrossPosition    EventType = "GROSS_POSITION_ERROR"
 	EventCoordInvalid     EventType = "COORD_INVALID"
 	EventLongDwell        EventType = "LONG_DWELL"
+	EventGNSSInterference EventType = "GNSS_INTERFERENCE"
+	EventLowAccuracy      EventType = "LOW_ACCURACY"
+	EventOdometerDetour   EventType = "ODOMETER_DETOUR"
+	EventRouteIncomplete  EventType = "ROUTE_NOT_COMPLETED"
 )
 
-// Коды причин решения.
+// Коды причин решения. MANUAL_CREDIT и MANUAL_FAIL - ручное решение
+// диспетчера; GNSS_INTERFERENCE и GNSS_GROUP_SPOOF - участок в зоне помех
+// или групповой подмены ГЛОНАСС/GPS без других доказательств (критерий C
+// UNKNOWN); ODOMETER_DETOUR - объезд по одометру; ROUTE_NOT_COMPLETED -
+// завершённый рейс не дошёл до конечной.
 const (
 	ReasonOffRoute              = "OFF_ROUTE"
 	ReasonCheckpointMissed      = "CHECKPOINT_MISSED"
@@ -71,6 +82,12 @@ const (
 	ReasonPolicyInvalid         = "POLICY_INVALID"
 	ReasonNoCheckpoints         = "NO_CHECKPOINTS_CONFIGURED"
 	ReasonNoSchedule            = "NO_SCHEDULE"
+	ReasonManualCredit          = "MANUAL_CREDIT"
+	ReasonManualFail            = "MANUAL_FAIL"
+	ReasonGNSSInterference      = "GNSS_INTERFERENCE"
+	ReasonGNSSGroupSpoof        = "GNSS_GROUP_SPOOF"
+	ReasonOdometerDetour        = "ODOMETER_DETOUR"
+	ReasonRouteNotCompleted     = "ROUTE_NOT_COMPLETED"
 )
 
 // TimeBound - интервал неопределённости момента: истинный момент лежит между
@@ -120,8 +137,19 @@ const (
 	VisitUnknown    VisitStatus = "UNKNOWN"
 )
 
+// VisitMethod - чем доказано посещение остановки.
+type VisitMethod string
+
+// Способы доказательства посещения: VisitByRadius - наблюдение положения в
+// радиусе остановки, VisitByBeacon - связь с Bluetooth-маяком остановки.
+const (
+	VisitByRadius VisitMethod = "radius"
+	VisitByBeacon VisitMethod = "beacon"
+)
+
 // StopVisit - результат сопоставления вхождения остановки с наблюдениями.
-// DeltaS = фактическое - плановое время в секундах.
+// DeltaS = фактическое - плановое время в секундах. Method - чем доказано
+// посещение (пусто - посещение не доказано).
 type StopVisit struct {
 	Seq          int         `json:"seq"`
 	StopID       string      `json:"stop_id"`
@@ -133,6 +161,7 @@ type StopVisit struct {
 	DeltaS       *int        `json:"delta_s,omitempty"`
 	MinDistanceM *float64    `json:"min_distance_m,omitempty"`
 	Evidence     []string    `json:"evidence,omitempty"`
+	Method       VisitMethod `json:"method,omitempty"`
 }
 
 // Coverage - полнота наблюдений рейса. ObservedS - суммарная длительность
@@ -197,36 +226,41 @@ type StopCounts struct {
 // арендатора и ТС рейса (доступ к вердикту проверяется по арендатору).
 // Gaps, Dwells и QualityEvents - доказательная часть карточки рейса:
 // разрывы наблюдений, длительные стоянки и события качества GPS; сами по
-// себе они не являются причинами незачёта.
+// себе они не являются причинами незачёта. Manual - действующее ручное
+// решение диспетчера (nil - нет): тогда Result равен решению диспетчера, а
+// AutoResult хранит автоматический итог; без ручного решения AutoResult
+// пуст.
 type Verdict struct {
-	TripID           string        `json:"trip_id"`
-	TenantID         string        `json:"tenant_id"`
-	VehicleID        string        `json:"vehicle_id,omitempty"`
-	PatternID        string        `json:"pattern_id"`
-	PlanVersion      string        `json:"plan_version"`
-	PolicyID         string        `json:"policy_id"`
-	PolicyVersion    int           `json:"policy_version"`
-	AlgorithmVersion string        `json:"algorithm_version"`
-	Revision         int           `json:"revision"`
-	Supersedes       *int          `json:"supersedes,omitempty"`
-	ChangeReason     string        `json:"change_reason,omitempty"`
-	Lifecycle        Lifecycle     `json:"lifecycle"`
-	Status           VerdictStatus `json:"status"`
-	Result           Tri           `json:"result"`
-	ReasonCodes      []string      `json:"reason_codes"`
-	A                Criterion     `json:"criterion_a"`
-	B                Criterion     `json:"criterion_b"`
-	C                Criterion     `json:"criterion_c"`
-	Combined         Tri           `json:"combined"`
-	StopCounts       StopCounts    `json:"stop_counts"`
-	Stops            []StopVisit   `json:"stops"`
-	Violations       []Event       `json:"violations"`
-	Gaps             []Event       `json:"gaps"`
-	Dwells           []Event       `json:"dwells"`
-	QualityEvents    []Event       `json:"quality_events"`
-	Coverage         Coverage      `json:"coverage"`
-	EvidenceComplete bool          `json:"evidence_complete"`
-	InputRevision    int64         `json:"input_revision"`
-	InputWatermark   time.Time     `json:"input_watermark"`
-	EvaluatedAt      time.Time     `json:"evaluated_at"`
+	TripID           string          `json:"trip_id"`
+	TenantID         string          `json:"tenant_id"`
+	VehicleID        string          `json:"vehicle_id,omitempty"`
+	PatternID        string          `json:"pattern_id"`
+	PlanVersion      string          `json:"plan_version"`
+	PolicyID         string          `json:"policy_id"`
+	PolicyVersion    int             `json:"policy_version"`
+	AlgorithmVersion string          `json:"algorithm_version"`
+	Revision         int             `json:"revision"`
+	Supersedes       *int            `json:"supersedes,omitempty"`
+	ChangeReason     string          `json:"change_reason,omitempty"`
+	Lifecycle        Lifecycle       `json:"lifecycle"`
+	Status           VerdictStatus   `json:"status"`
+	Result           Tri             `json:"result"`
+	ReasonCodes      []string        `json:"reason_codes"`
+	A                Criterion       `json:"criterion_a"`
+	B                Criterion       `json:"criterion_b"`
+	C                Criterion       `json:"criterion_c"`
+	Combined         Tri             `json:"combined"`
+	StopCounts       StopCounts      `json:"stop_counts"`
+	Stops            []StopVisit     `json:"stops"`
+	Violations       []Event         `json:"violations"`
+	Gaps             []Event         `json:"gaps"`
+	Dwells           []Event         `json:"dwells"`
+	QualityEvents    []Event         `json:"quality_events"`
+	Coverage         Coverage        `json:"coverage"`
+	EvidenceComplete bool            `json:"evidence_complete"`
+	InputRevision    int64           `json:"input_revision"`
+	InputWatermark   time.Time       `json:"input_watermark"`
+	EvaluatedAt      time.Time       `json:"evaluated_at"`
+	Manual           *ManualDecision `json:"manual,omitempty"`
+	AutoResult       Tri             `json:"auto_result,omitempty"`
 }

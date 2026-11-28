@@ -5,8 +5,12 @@
 // критические стоянки и события качества GPS. По умолчанию все рейсы
 // считаются завершёнными (FINAL); с флагом -as-of оценка выполняется на
 // момент времени: учитываются только точки не позже него, рейс до планового
-// окончания плюс FinalizeGraceS остаётся незавершённым (PROVISIONAL).
-// Результат печатается таблицей и сохраняется в JSON.
+// окончания плюс FinalizeGraceS остаётся незавершённым (PROVISIONAL). Флаг
+// -route-completion включает требование полноты маршрута
+// (Policy.RouteCompletionRequired, по умолчанию выключено). Контроль рейса
+// выполняется routecontrol.ControlTrip: трасса, остановки и объезд по
+// одометру (в CSV CTRL-RZV одометра нет). Результат печатается таблицей и
+// сохраняется в JSON.
 package main
 
 import (
@@ -95,16 +99,18 @@ func main() {
 	threshold := flag.Float64("threshold", 100, "порог схода, м")
 	hold := flag.Int("hold", 15, "минимальная длительность схода, с")
 	asOf := flag.String("as-of", "", "момент оценки RFC 3339; пусто - все рейсы завершены")
+	completion := flag.Bool("route-completion", false, "требовать полноту маршрута: завершённый рейс, не дошедший до конечной, не выполняет критерий C")
 	out := flag.String("out", "", "путь к JSON-отчёту")
 	flag.Parse()
-	if err := run(*csvPath, *fwdPath, *revPath, *tripsPath, *stopsPath, *schedPath, *tz, *threshold, *hold, *asOf, *out); err != nil {
+	if err := run(*csvPath, *fwdPath, *revPath, *tripsPath, *stopsPath, *schedPath, *tz, *threshold, *hold, *asOf, *completion, *out); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(csvPath, fwdPath, revPath, tripsPath, stopsPath, schedPath, tz string, threshold float64, hold int, asOfText, out string) error {
+func run(csvPath, fwdPath, revPath, tripsPath, stopsPath, schedPath, tz string, threshold float64, hold int, asOfText string, completion bool, out string) error {
 	pol := domain.DefaultPolicy("ctrl-rzv-cp1", threshold)
 	pol.TraceHoldS = hold
+	pol.RouteCompletionRequired = completion
 	loc, err := parseTZ(tz)
 	if err != nil {
 		return err
@@ -230,16 +236,23 @@ func run(csvPath, fwdPath, revPath, tripsPath, stopsPath, schedPath, tz string, 
 		}
 		lifecycle, evalEnd := lifecycleAt(t, ws, we, asOf, pol)
 		finished := lifecycle == domain.LifecycleFinished
-		tr := routecontrol.DetectTrace(routecontrol.TraceInput{TripID: t.TripID, Line: line, Obs: obs, Policy: pol, WindowStart: ws, WindowEnd: evalEnd, PlannedStart: t.PlannedStart, Finished: finished})
+		occ := stops[t.Direction]
+		var planned []time.Time
+		if len(occ) > 0 {
+			planned = sched.plannedUTC(t.Direction, roundTrip[t.Direction], len(occ), t.PlannedStart)
+		}
+		ctl := routecontrol.ControlTrip(routecontrol.TripInput{
+			Trace: routecontrol.TraceInput{TripID: t.TripID, Line: line, Obs: obs, Policy: pol, WindowStart: ws, WindowEnd: evalEnd, PlannedStart: t.PlannedStart, Finished: finished},
+			Stops: occ, Planned: planned,
+		})
+		tr := ctl.Trace
 		assigned += tr.Coverage.TotalPoints
 		rep.Gross += tr.GrossErrors
 		trp := tripReport{tripSpec: t, VehicleID: tripVehicle(obs, ws, we), WindowStart: ws, WindowEnd: we, Lifecycle: lifecycle, Trace: tr}
 		cTrace := domain.Criterion{Enabled: true, State: tr.Trace, Reasons: tr.Reasons}
 		combined := domain.TriPass
-		if occ := stops[t.Direction]; len(occ) > 0 {
-			planned := sched.plannedUTC(t.Direction, roundTrip[t.Direction], len(occ), t.PlannedStart)
-			trp.Stops = routecontrol.MatchStops(routecontrol.StopInput{Line: line, Stops: occ, Planned: planned, Obs: obs, Policy: pol,
-				WindowStart: ws, WindowEnd: evalEnd, Finished: finished, CoverageKnown: tr.Trace != domain.TriUnknown})
+		if len(occ) > 0 {
+			trp.Stops = ctl.Stops
 			trp.A = policy.EvaluateCheckpoints(trp.Stops, pol.CheckpointEnabled)
 			trp.B, trp.Counts = policy.EvaluateStops(trp.Stops, pol)
 			trp.StopSharePct, trp.OnTimeSharePct = sharePct(trp.Counts.Visited, trp.Counts.Total), sharePct(trp.Counts.OnTime, trp.Counts.Total)

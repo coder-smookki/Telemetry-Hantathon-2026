@@ -9,10 +9,15 @@
 /** Имя записи с ключом доступа. */
 const STORAGE_KEY = 'transitlab.apiKey';
 
-/** Хранилище ключа доступа. */
+/** Имя записи с последней определённой ролью ключа (не секрет, нужна без сети). */
+const ROLE_KEY = 'transitlab.role';
+
+/** Хранилище ключа доступа и последней известной роли. */
 export interface SessionStore {
   load(): string | null;
   save(key: string, remember: boolean): void;
+  loadRole(): string | null;
+  saveRole(role: string): void;
   clear(): void;
 }
 
@@ -41,9 +46,17 @@ export function createSessionStore(session: StorageLike | null, local: StorageLi
       return null;
     }
   };
+  const readRole = (s: StorageLike | null): string | null => {
+    try {
+      return s?.getItem(ROLE_KEY) ?? null;
+    } catch {
+      return null;
+    }
+  };
   const remove = (s: StorageLike | null) => {
     try {
       s?.removeItem(STORAGE_KEY);
+      s?.removeItem(ROLE_KEY);
     } catch {
       return;
     }
@@ -55,6 +68,15 @@ export function createSessionStore(session: StorageLike | null, local: StorageLi
       remove(local);
       try {
         (remember ? local : session)?.setItem(STORAGE_KEY, key);
+      } catch {
+        return;
+      }
+    },
+    loadRole: () => (read(session) !== null ? readRole(session) : readRole(local)),
+    saveRole: (role) => {
+      const target = read(session) !== null ? session : local;
+      try {
+        target?.setItem(ROLE_KEY, role);
       } catch {
         return;
       }

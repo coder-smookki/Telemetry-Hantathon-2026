@@ -33,11 +33,12 @@ type ringEntry struct {
 	tripID   string
 }
 
-// subscriber - очередь уведомлений одного соединения WebSocket. signal
-// будит соединение при переполнении очереди, пропуске уведомлений ядра или
-// остановке потока; поля overflow и closed защищены мьютексом
-// концентратора.
+// subscriber - очередь уведомлений одного соединения WebSocket. owner -
+// концентратор арендатора соединения. signal будит соединение при
+// переполнении очереди, пропуске уведомлений ядра или остановке потока;
+// поля overflow и closed защищены мьютексом концентратора арендатора.
 type subscriber struct {
+	owner    *tenantHub
 	epoch    string
 	queue    chan hubEvent
 	signal   chan struct{}
@@ -69,17 +70,97 @@ type hubStats struct {
 	Stale uint64
 }
 
-// hub - концентратор уведомлений: одна подписка на ядро, нумерация
-// уведомлений в пределах эпохи, кольцевой журнал последних уведомлений и
-// раздача по очередям подписчиков без блокировки. Эпоха меняется при каждом
-// перезапуске подписки, поэтому курсоры прежней эпохи считаются
-// неизвестными. По номеру Seq уведомлений ядра концентратор обнаруживает
-// уведомления, которые ядро не доставило ему из-за переполнения канала:
-// после пропуска журнал до него недействителен, а все подписчики получают
-// новый снимок.
+// gapWarnEvery - наименьший промежуток между предупреждениями журнала о
+// потерянных уведомлениях одного арендатора; пропуски между ними только
+// считаются и попадают в следующее предупреждение.
+const gapWarnEvery = 10 * time.Second
+
+// hub - концентраторы уведомлений по арендаторам. У каждого арендатора
+// своя подписка на ядро (ports.Engine.Subscribe с арендатором), своя эпоха,
+// нумерация, журнал и подписчики: всплеск уведомлений, переполнение или
+// пропуск номеров у одного арендатора не вызывает пересинхронизации у
+// другого, а курсор одного арендатора не раскрывает число уведомлений
+// другого. Концентратор арендатора создаётся при первом подключении его
+// WebSocket; число концентраторов ограничено числом арендаторов ключей.
 type hub struct {
+	ctx        context.Context
+	engine     ports.Engine
+	now        func() time.Time
+	replaySize int
+	queueSize  int
+	log        *slog.Logger
+
+	mu      sync.Mutex
+	tenants map[string]*tenantHub
+}
+
+// newHub создаёт концентраторы поверх engine. ctx ограничивает жизнь
+// подписок, now задаёт часы для имени эпохи, replaySize - глубину журнала
+// уведомлений одного арендатора, queueSize - размер очереди одного
+// подписчика, log - журнал предупреждений о потерянных уведомлениях.
+func newHub(ctx context.Context, engine ports.Engine, now func() time.Time, replaySize, queueSize int, log *slog.Logger) *hub {
+	return &hub{ctx: ctx, engine: engine, now: now, replaySize: replaySize, queueSize: queueSize, log: log, tenants: map[string]*tenantHub{}}
+}
+
+// forTenant возвращает концентратор арендатора tenantID, создавая его при
+// первом обращении.
+func (h *hub) forTenant(tenantID string) *tenantHub {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	th, ok := h.tenants[tenantID]
+	if !ok {
+		th = newTenantHub(h.ctx, h.engine, tenantID, h.now, h.replaySize, h.queueSize, h.log)
+		h.tenants[tenantID] = th
+	}
+	return th
+}
+
+// attach регистрирует подписчика арендатора tenantID в концентраторе
+// этого арендатора (см. tenantHub.attach).
+func (h *hub) attach(from, tenantID string) (*subscriber, attachment, error) {
+	return h.forTenant(tenantID).attach(from)
+}
+
+// detach удаляет подписчика из концентратора его арендатора.
+func (h *hub) detach(sub *subscriber) { sub.owner.detach(sub) }
+
+// state возвращает признаки переполнения и закрытия подписчика.
+func (h *hub) state(sub *subscriber) (overflow, closed bool) { return sub.owner.state(sub) }
+
+// resync готовит новый снимок подписчика (см. tenantHub.resync).
+func (h *hub) resync(sub *subscriber) (string, bool) { return sub.owner.resync(sub) }
+
+// snapshotStats возвращает сумму счётчиков концентраторов всех арендаторов.
+func (h *hub) snapshotStats() hubStats {
+	h.mu.Lock()
+	list := make([]*tenantHub, 0, len(h.tenants))
+	for _, th := range h.tenants {
+		list = append(list, th)
+	}
+	h.mu.Unlock()
+	var out hubStats
+	for _, th := range list {
+		st := th.snapshotStats()
+		out.Gaps += st.Gaps
+		out.Lost += st.Lost
+		out.Stale += st.Stale
+	}
+	return out
+}
+
+// tenantHub - концентратор уведомлений одного арендатора: одна подписка на
+// уведомления арендатора в ядре, нумерация уведомлений в пределах эпохи,
+// кольцевой журнал последних уведомлений и раздача по очередям подписчиков
+// без блокировки. Эпоха меняется при каждом перезапуске подписки, поэтому
+// курсоры прежней эпохи считаются неизвестными. По номеру Seq уведомлений
+// ядра концентратор обнаруживает уведомления, которые ядро не доставило
+// ему из-за переполнения канала: после пропуска журнал до него
+// недействителен, а все подписчики арендатора получают новый снимок.
+// Предупреждение о пропуске пишется в журнал не чаще gapWarnEvery.
+type tenantHub struct {
 	ctx       context.Context
 	engine    ports.Engine
+	tenant    string
 	now       func() time.Time
 	queueSize int
 	log       *slog.Logger
@@ -95,16 +176,17 @@ type hub struct {
 	head       int
 	count      int
 	subs       map[*subscriber]struct{}
+	lastWarn   time.Time
+	quietGaps  uint64
 }
 
-// newHub создаёт концентратор поверх engine. ctx ограничивает жизнь
-// подписки, now задаёт часы для имени эпохи, replaySize - глубину журнала
-// уведомлений, queueSize - размер очереди одного подписчика, log - журнал
-// предупреждений о потерянных уведомлениях.
-func newHub(ctx context.Context, engine ports.Engine, now func() time.Time, replaySize, queueSize int, log *slog.Logger) *hub {
-	return &hub{
+// newTenantHub создаёт концентратор арендатора tenant поверх engine с
+// параметрами newHub.
+func newTenantHub(ctx context.Context, engine ports.Engine, tenant string, now func() time.Time, replaySize, queueSize int, log *slog.Logger) *tenantHub {
+	return &tenantHub{
 		ctx:       ctx,
 		engine:    engine,
+		tenant:    tenant,
 		now:       now,
 		queueSize: queueSize,
 		log:       log,
@@ -113,17 +195,18 @@ func newHub(ctx context.Context, engine ports.Engine, now func() time.Time, repl
 	}
 }
 
-// startLocked подписывается на ядро, если подписки нет, и начинает новую
-// эпоху с пустым журналом. Вызывается под мьютексом. Ошибка подписки или
-// отменённый контекст возвращаются без изменения состояния.
-func (h *hub) startLocked() error {
+// startLocked подписывается на уведомления арендатора в ядре, если
+// подписки нет, и начинает новую эпоху с пустым журналом. Вызывается под
+// мьютексом. Ошибка подписки или отменённый контекст возвращаются без
+// изменения состояния.
+func (h *tenantHub) startLocked() error {
 	if h.running {
 		return nil
 	}
 	if err := h.ctx.Err(); err != nil {
 		return err
 	}
-	ch, err := h.engine.Subscribe(h.ctx)
+	ch, err := h.engine.Subscribe(h.ctx, h.tenant)
 	if err != nil {
 		return err
 	}
@@ -140,7 +223,7 @@ func (h *hub) startLocked() error {
 
 // run раздаёт уведомления из канала ядра до его закрытия или отмены
 // контекста, после чего останавливает эпоху epoch.
-func (h *hub) run(ch <-chan ports.Notification, epoch string) {
+func (h *tenantHub) run(ch <-chan ports.Notification, epoch string) {
 	for {
 		select {
 		case <-h.ctx.Done():
@@ -163,7 +246,7 @@ func (h *hub) run(ch <-chan ports.Notification, epoch string) {
 // подписчиков (gapLocked). Уведомления без номера (Seq = 0) не
 // проверяются. Подписчик с полной очередью помечается переполненным и до
 // пересинхронизации уведомления не получает.
-func (h *hub) publish(n ports.Notification) {
+func (h *tenantHub) publish(n ports.Notification) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if n.Seq != 0 {
@@ -199,9 +282,10 @@ func (h *hub) publish(n ports.Notification) {
 // gapLocked обрабатывает пропуск lost уведомлений ядра: номер потока
 // продвигается на одну позицию без записи и журнал очищается, поэтому ни
 // один курсор, выданный до пропуска, не считается известным; каждый
-// подписчик помечается переполненным и получает новый снимок. Вызывается
-// под мьютексом.
-func (h *hub) gapLocked(lost uint64) {
+// подписчик арендатора помечается переполненным и получает новый снимок.
+// Предупреждение пишется не чаще gapWarnEvery и сообщает число пропусков
+// без предупреждения после предыдущего. Вызывается под мьютексом.
+func (h *tenantHub) gapLocked(lost uint64) {
 	h.stats.Gaps++
 	h.stats.Lost += lost
 	h.seq++
@@ -213,14 +297,22 @@ func (h *hub) gapLocked(lost uint64) {
 		sub.overflow = true
 		wake(sub.signal)
 	}
-	if h.log != nil {
-		h.log.Warn("api: engine notifications lost, forcing resync", "lost", lost, "after_seq", h.engineSeq, "subscribers", len(h.subs))
+	if h.log == nil {
+		return
 	}
+	now := h.now()
+	if !h.lastWarn.IsZero() && now.Sub(h.lastWarn) < gapWarnEvery {
+		h.quietGaps++
+		return
+	}
+	h.log.Warn("api: engine notifications lost, forcing resync", "tenant", h.tenant, "lost", lost, "after_seq", h.engineSeq,
+		"subscribers", len(h.subs), "gaps_since_last_warning", h.quietGaps)
+	h.lastWarn, h.quietGaps = now, 0
 }
 
 // stop завершает эпоху epoch: подписка считается остановленной, все
 // подписчики помечаются закрытыми и будятся. Устаревшая эпоха игнорируется.
-func (h *hub) stop(epoch string) {
+func (h *tenantHub) stop(epoch string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if !h.running || h.epoch != epoch {
@@ -233,17 +325,18 @@ func (h *hub) stop(epoch string) {
 	}
 }
 
-// attach регистрирует нового подписчика арендатора tenantID и атомарно с
-// регистрацией определяет, можно ли продолжить поток с курсора клиента
-// from: курсор должен принадлежать текущей эпохе и не выходить за журнал.
-// Ошибка - подписка на ядро недоступна.
-func (h *hub) attach(from, tenantID string) (*subscriber, attachment, error) {
+// attach регистрирует нового подписчика арендатора концентратора и
+// атомарно с регистрацией определяет, можно ли продолжить поток с курсора
+// клиента from: курсор должен принадлежать текущей эпохе и не выходить за
+// журнал. Ошибка - подписка на ядро недоступна.
+func (h *tenantHub) attach(from string) (*subscriber, attachment, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if err := h.startLocked(); err != nil {
 		return nil, attachment{}, err
 	}
 	sub := &subscriber{
+		owner:  h,
 		epoch:  h.epoch,
 		queue:  make(chan hubEvent, h.queueSize),
 		signal: make(chan struct{}, 1),
@@ -253,7 +346,7 @@ func (h *hub) attach(from, tenantID string) (*subscriber, attachment, error) {
 	if from == "" {
 		return sub, att, nil
 	}
-	devices, trips, ok := h.changesSinceLocked(from, tenantID)
+	devices, trips, ok := h.changesSinceLocked(from, h.tenant)
 	if !ok {
 		att.resync = true
 		return sub, att, nil
@@ -265,21 +358,21 @@ func (h *hub) attach(from, tenantID string) (*subscriber, attachment, error) {
 }
 
 // detach удаляет подписчика.
-func (h *hub) detach(sub *subscriber) {
+func (h *tenantHub) detach(sub *subscriber) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.subs, sub)
 }
 
 // state возвращает признаки переполнения и закрытия подписчика.
-func (h *hub) state(sub *subscriber) (overflow, closed bool) {
+func (h *tenantHub) state(sub *subscriber) (overflow, closed bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return sub.overflow, sub.closed
 }
 
 // snapshotStats возвращает копию счётчиков концентратора.
-func (h *hub) snapshotStats() hubStats {
+func (h *tenantHub) snapshotStats() hubStats {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.stats
@@ -288,7 +381,7 @@ func (h *hub) snapshotStats() hubStats {
 // resync очищает очередь переполненного подписчика, снимает признак
 // переполнения и возвращает текущую позицию потока для нового снимка;
 // второе значение false, если подписчик закрыт.
-func (h *hub) resync(sub *subscriber) (string, bool) {
+func (h *tenantHub) resync(sub *subscriber) (string, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if sub.closed {
@@ -302,7 +395,7 @@ func (h *hub) resync(sub *subscriber) (string, bool) {
 }
 
 // cursorLocked возвращает курсор текущей позиции потока "эпоха.номер".
-func (h *hub) cursorLocked() string {
+func (h *tenantHub) cursorLocked() string {
 	return formatCursor(h.epoch, h.seq)
 }
 
@@ -311,7 +404,7 @@ func (h *hub) cursorLocked() string {
 // уведомлений после курсора cursor; ok = false, если курсор не
 // разбирается, относится к другой эпохе, опережает поток или старше
 // журнала.
-func (h *hub) changesSinceLocked(cursor, tenantID string) (devices, trips []string, ok bool) {
+func (h *tenantHub) changesSinceLocked(cursor, tenantID string) (devices, trips []string, ok bool) {
 	epoch, seqText, found := strings.Cut(cursor, ".")
 	if !found || epoch != h.epoch {
 		return nil, nil, false

@@ -145,12 +145,19 @@ func writePlan(sc scenario, out string) error {
 	return os.WriteFile(out, raw, 0o644)
 }
 
-// connect подключается к NATS и возвращает соединение и JetStream.
+// connect подключается к NATS с учётными данными из окружения
+// (AuthOptions: NATS_USER и NATS_PASSWORD или NATS_CREDS; инструменту
+// нагрузки нужен пользователь администратора, потому что он пересоздаёт
+// потоки) и возвращает соединение и JetStream.
 func connect(natsURL string) (*nats.Conn, jetstream.JetStream, error) {
 	if natsURL == "" {
 		return nil, nil, errors.New("set -nats-url or NATS_URL")
 	}
-	nc, err := nats.Connect(natsURL, nats.Name("transitlab-load"))
+	auth, err := bus.AuthOptions(natsURL, os.Getenv)
+	if err != nil {
+		return nil, nil, err
+	}
+	nc, err := nats.Connect(natsURL, append([]nats.Option{nats.Name("transitlab-load")}, auth...)...)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -5,6 +5,7 @@
 package routecontrol
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"time"
@@ -15,8 +16,13 @@ import (
 
 // AlgorithmVersion - версия алгоритма контроля трассы, фиксируемая в решениях.
 // trace-2: привязка с учётом прогресса, правило отлёта с быстрым возвратом,
-// события качества GPS и идентификаторы событий по содержимому.
-const AlgorithmVersion = "trace-2"
+// события качества GPS и идентификаторы событий по содержимому. trace-3:
+// зоны помех ГЛОНАСС/GPS (участок зоны оценивается как разрыв наблюдений,
+// причина - код зоны только для её части разрыва), точки счисления пути и
+// Wi-Fi с заявленной точностью (двустороннее правило: точка, круг
+// погрешности которой пересекает порог, не доказательство), явный конец
+// рейса, объезд по одометру и требование полноты маршрута.
+const AlgorithmVersion = "trace-3"
 
 const (
 	distEpsM           = 1e-6
@@ -36,7 +42,12 @@ const (
 // ошибкой положения и исключается из доказательств без объявления схода;
 // 0 означает значение по умолчанию 5000 м. Finished - рейс завершён: окно
 // оценки окончательно, и открытые интервалы без наблюдений в начале и в
-// конце окна становятся событиями OBSERVATION_GAP.
+// конце окна становятся событиями OBSERVATION_GAP. Zones - зоны помех
+// ГЛОНАСС/GPS арендатора: спутниковые точки в действующей зоне не
+// используются как доказательство. EndAlongM - явное положение конца рейса
+// вдоль линии в метрах (RoutePattern.EndAlongM; 0 - не задано, прибытие по
+// прежнему правилу; больше длины линии - конец линии): при явном конце
+// прибытие засчитывается только по прогрессу до него.
 type TraceInput struct {
 	TripID       string
 	Line         *geo.Polyline
@@ -47,6 +58,8 @@ type TraceInput struct {
 	PlannedStart time.Time
 	GrossErrorM  float64
 	Finished     bool
+	Zones        []domain.InterferenceZone
+	EndAlongM    float64
 }
 
 // PointDistance - расстояние наблюдения до плановой линии и привязка вдоль
@@ -100,24 +113,53 @@ type episode struct {
 // trackProgress): расстояние точки - расстояние до участка линии,
 // допустимого по уже пройденному пути, поэтому проезд вдоль другой части
 // самопересекающейся линии вне порядка следования считается сходом; до
-// этого точки проверяются по расстоянию до всей линии. Кандидат схода начинается с первой точки, удалённой от линии
-// строго больше TraceThresholdM; выход - при расстоянии не больше
-// TraceThresholdM - TraceExitHysteresisM. Сход подтверждается, если точек не
-// меньше двух и длительность не меньше TraceHoldS: наблюдённая (режим
-// OBSERVED_SPAN) или оценка по середине интервала неопределённости (режим
+// этого точки проверяются по расстоянию до всей линии. Кандидат схода
+// начинается с первой точки, удалённой от линии строго больше
+// TraceThresholdM; выход - при расстоянии не больше TraceThresholdM -
+// TraceExitHysteresisM. Сход подтверждается, если точек не меньше двух и
+// длительность не меньше TraceHoldS: наблюдённая (режим OBSERVED_SPAN) или
+// оценка по середине интервала неопределённости (режим
 // ESTIMATED_DURATION); при TraceHoldS = 0 достаточно одной точки. Отлёт с
 // возвратом быстрее VehicleMaxKmh признаётся выбросом положения (событие
 // качества), а не сходом. Разрыв наблюдений длиннее ObservationGapS
 // закрывает сход на последней точке и не продлевает нарушение через
 // неизвестный интервал. Рейс считается завершённым при первом прибытии на
 // конечную точку линии после прохождения половины длины: последующие
-// манёвры на конечной не оцениваются. Критерий C: FAIL при подтверждённом
-// сходе, UNKNOWN при разрыве длиннее TraceMaxGapS или покрытии ниже
-// CoverageMinPct от планового начала до прибытия (или конца окна), иначе
-// PASS. События качества GPS и стоянки не влияют на критерий C.
+// манёвры на конечной не оцениваются; при явном EndAlongM прибытие - по
+// прогрессу до этого положения.
+//
+// Точки счисления пути и Wi-Fi - доказательство со своей точностью acc по
+// двустороннему правилу: точка вне трассы, если d - acc больше порога, на
+// трассе, если d + acc не больше порога (выход из схода - не больше порога
+// минус гистерезис); точка, круг погрешности которой пересекает порог, не
+// доказывает ни того, ни другого и исключается (событие LOW_ACCURACY), её
+// интервал оценивается как разрыв наблюдений. Точка с точностью хуже
+// AltMaxAccuracyM или без неё не используется (LOW_ACCURACY). Спутниковые
+// точки в действующей зоне помех не используются (событие
+// GNSS_INTERFERENCE), а интервал, в котором они лежат, оценивается как
+// обычный разрыв: исключённые точки не делают решение строже, чем их
+// отсутствие. Причина зоны (GNSS_INTERFERENCE или GNSS_GROUP_SPOOF для зоны
+// групповой подмены) указывается, только когда критерий C стал неизвестным
+// и в этом участвует интервал с точками зоны; часть интервала до первой и
+// после последней точки зоны (с запасом половины ObservationGapS) - обычный
+// разрыв и при длине больше TraceMaxGapS или нехватке покрытия даёт причину
+// OBSERVATION_GAP.
+//
+// Критерий C: FAIL при подтверждённом сходе (и, при
+// RouteCompletionRequired, завершённом рейсе, не дошедшем до конечной без
+// разрыва наблюдений в конце: событие ROUTE_NOT_COMPLETED); UNKNOWN при
+// разрыве длиннее TraceMaxGapS или покрытии ниже CoverageMinPct от
+// планового начала до прибытия (или конца окна); иначе PASS. События
+// качества GPS и стоянки не влияют на критерий C.
 func DetectTrace(in TraceInput) (res TraceResult) {
 	pol := in.Policy
+	filter := newEvidenceFilter(pol, in.Zones)
+	gapS := float64(pol.ObservationGapS)
 	var window, pts []domain.Observation
+	var hits []zoneHit
+	zoned := map[string]string{}
+	imprecise := map[string]bool{}
+	unsure := map[string]bool{}
 	res = TraceResult{Trace: domain.TriPass}
 	for _, o := range in.Obs {
 		if o.EventTime.Before(in.WindowStart) || o.EventTime.After(in.WindowEnd) {
@@ -125,19 +167,41 @@ func DetectTrace(in TraceInput) (res TraceResult) {
 		}
 		window = append(window, o)
 		res.Coverage.TotalPoints++
-		if o.UsableForGeometry() {
-			pts = append(pts, o)
-		}
 		if o.ReceivedAt.After(res.Coverage.LastReceivedAt) {
 			res.Coverage.LastReceivedAt = o.ReceivedAt
 		}
+		if !o.UsableForGeometry() {
+			continue
+		}
+		if r := filter.zoneReason(o); r != "" {
+			zoned[o.EventID] = r
+			hits = append(hits, zoneHit{at: o.EventTime, reason: r})
+			continue
+		}
+		if filter.imprecise(o) {
+			imprecise[o.EventID] = true
+			continue
+		}
+		pts = append(pts, o)
 	}
 	ids := eventIDs{}
 	gross := map[string]bool{}
 	excursion := map[string]bool{}
 	defer func() {
-		res.QualityEvents = qualityEvents(in.TripID, in.Line, window, excursion, gross, float64(pol.ObservationGapS), ids)
+		res.QualityEvents = qualityEvents(in.TripID, in.Line, window, qualityMarks{excursion: excursion, gross: gross, zoned: zoned, imprecise: imprecise, ambiguous: unsure}, gapS, ids)
 	}()
+	spanStart := in.PlannedStart
+	if spanStart.IsZero() || spanStart.Before(in.WindowStart) {
+		spanStart = in.WindowStart
+	}
+	unknownNoEvidence := func() {
+		res.Trace = domain.TriUnknown
+		sp := splitGap(hits, spanStart, in.WindowEnd, gapS)
+		res.Reasons = sp.reasons
+		if len(res.Reasons) == 0 || sp.ordinaryGapS > 0 {
+			res.Reasons = append(res.Reasons, domain.ReasonInsufficientEvidence)
+		}
+	}
 	grossM := in.GrossErrorM
 	if grossM <= 0 {
 		grossM = defaultGrossErrorM
@@ -157,12 +221,10 @@ func DetectTrace(in TraceInput) (res TraceResult) {
 	pts = kept
 	res.Coverage.UsablePoints = len(pts)
 	if len(pts) == 0 {
-		res.Trace = domain.TriUnknown
-		res.Reasons = append(res.Reasons, domain.ReasonInsufficientEvidence)
+		unknownNoEvidence()
 		return res
 	}
-	params := newTrackParams(pol, in.Line.Length(), in.PlannedStart)
-	gapS := float64(pol.ObservationGapS)
+	params := newTrackParams(pol, in.Line.Length(), in.PlannedStart, in.EndAlongM)
 	var tr tracking
 	for pass := 0; ; pass++ {
 		tr = trackProgress(in.Line, pts, glob, params)
@@ -187,8 +249,7 @@ func DetectTrace(in TraceInput) (res TraceResult) {
 		}
 		pts, glob = p2, g2
 		if len(pts) == 0 {
-			res.Trace = domain.TriUnknown
-			res.Reasons = append(res.Reasons, domain.ReasonInsufficientEvidence)
+			unknownNoEvidence()
 			return res
 		}
 	}
@@ -197,18 +258,37 @@ func DetectTrace(in TraceInput) (res TraceResult) {
 	arrived := tr.arrival >= 0
 	pts, glob, locs := pts[:end], glob[:end], tr.locs
 	res.ProgressM, res.Arrived, res.ProgressControlled = tr.progressM, arrived, tr.started
+	var unsureAt []time.Time
+	pts, glob, locs, unsureAt = dropAmbiguous(pts, glob, locs, pol.TraceThresholdM, unsure)
+	res.Coverage.UsablePoints -= len(unsureAt)
+	if len(pts) == 0 {
+		unknownNoEvidence()
+		return res
+	}
 	for i, o := range pts {
 		res.Distances = append(res.Distances, PointDistance{EventID: o.EventID, EventTime: o.EventTime, DistanceM: locs[i].DistanceM, AlongM: locs[i].AlongM})
 	}
 	res.Coverage.FirstEventTime = pts[0].EventTime
 	res.Coverage.LastEventTime = pts[len(pts)-1].EventTime
-	maxGap := 0.0
+	maxGapS := float64(pol.TraceMaxGapS)
+	var g gapTally
+	attribute := func(from, to time.Time, dt float64) (string, gapSplit) {
+		sp := g.add(hits, from, to, dt, gapS, maxGapS)
+		var notes []string
+		if len(sp.reasons) > 0 {
+			notes = append(notes, "точки в зоне помех ГЛОНАСС/GPS исключены из доказательств")
+		}
+		if within(unsureAt, from, to) {
+			notes = append(notes, "альтернативные точки с кругом погрешности через порог схода не доказывают положение")
+		}
+		return joinNotes(notes...), sp
+	}
 	for i := 1; i < len(pts); i++ {
 		dt := pts[i].EventTime.Sub(pts[i-1].EventTime).Seconds()
 		if dt > gapS {
 			res.Coverage.UnknownS += dt
 			res.Coverage.GapCount++
-			maxGap = math.Max(maxGap, dt)
+			note, _ := attribute(pts[i-1].EventTime, pts[i].EventTime, dt)
 			res.Gaps = append(res.Gaps, domain.Event{
 				ID:                ids.next(in.TripID, "gap", pts[i-1].EventTime),
 				Type:              domain.EventObservationGap,
@@ -219,14 +299,11 @@ func DetectTrace(in TraceInput) (res TraceResult) {
 				MaxDurationS:      dt,
 				Confirmed:         true,
 				Evidence:          []string{pts[i-1].EventID, pts[i].EventID},
+				Note:              note,
 			})
 		} else {
 			res.Coverage.ObservedS += dt
 		}
-	}
-	spanStart := in.PlannedStart
-	if spanStart.IsZero() || spanStart.Before(in.WindowStart) {
-		spanStart = in.WindowStart
 	}
 	if pts[0].EventTime.Before(spanStart) {
 		spanStart = pts[0].EventTime
@@ -238,33 +315,178 @@ func DetectTrace(in TraceInput) (res TraceResult) {
 	first, last := pts[0], pts[len(pts)-1]
 	lead := first.EventTime.Sub(spanStart).Seconds()
 	trail := spanEnd.Sub(last.EventTime).Seconds()
-	for _, edge := range []float64{lead, trail} {
-		if edge > gapS {
-			res.Coverage.UnknownS += edge
-			maxGap = math.Max(maxGap, edge)
-		}
+	leadNote, trailNote := "", ""
+	var trailSplit gapSplit
+	if lead > gapS {
+		res.Coverage.UnknownS += lead
+		leadNote, _ = attribute(spanStart, first.EventTime, lead)
+	}
+	if trail > gapS {
+		res.Coverage.UnknownS += trail
+		trailNote, trailSplit = attribute(last.EventTime, spanEnd, trail)
 	}
 	if in.Finished && lead > gapS {
-		ev := openGap(in.TripID, spanStart, first.EventTime, first.EventID, "открытый разрыв: нет наблюдений от начала рейса до первой точки", ids)
+		ev := openGap(in.TripID, spanStart, first.EventTime, first.EventID, joinNotes("открытый разрыв: нет наблюдений от начала рейса до первой точки", leadNote), ids)
 		res.Gaps = append([]domain.Event{ev}, res.Gaps...)
 		res.Coverage.GapCount++
 	}
 	if in.Finished && trail > gapS {
-		res.Gaps = append(res.Gaps, openGap(in.TripID, last.EventTime, spanEnd, last.EventID, "открытый разрыв: нет наблюдений от последней точки до конца окна рейса", ids))
+		res.Gaps = append(res.Gaps, openGap(in.TripID, last.EventTime, spanEnd, last.EventID, joinNotes("открытый разрыв: нет наблюдений от последней точки до конца окна рейса", trailNote), ids))
 		res.Coverage.GapCount++
 	}
 	res.collectEpisodes(in, pts, locs, glob, ids)
-	res.collectDwells(in, pts, locs, glob, ids)
+	res.collectDwells(in, pts, locs, glob, params, ids)
+	incompleteUnknown := false
+	if in.Finished && pol.RouteCompletionRequired && !arrived {
+		if rest := params.endM - res.ProgressM; rest > params.skipM {
+			if trail > gapS {
+				incompleteUnknown = true
+			} else {
+				res.Deviations = append(res.Deviations, routeIncomplete(in, last, res.ProgressM, params.endM, ids))
+			}
+		}
+	}
 	spanS := spanEnd.Sub(spanStart).Seconds()
+	gapRule := g.maxGapS > maxGapS
+	coverRule := spanS > 0 && 100*res.Coverage.ObservedS/spanS < pol.CoverageMinPct
+	ordinaryRule := g.maxOrdinaryS > maxGapS || (spanS-g.zoneS > 0 && 100*res.Coverage.ObservedS/(spanS-g.zoneS) < pol.CoverageMinPct)
 	switch {
 	case len(res.Deviations) > 0:
 		res.Trace = domain.TriFail
-		res.Reasons = append(res.Reasons, domain.ReasonOffRoute)
-	case maxGap > float64(pol.TraceMaxGapS) || (spanS > 0 && 100*res.Coverage.ObservedS/spanS < pol.CoverageMinPct):
+		res.Reasons = deviationReasons(res.Deviations)
+	case gapRule || coverRule || incompleteUnknown:
 		res.Trace = domain.TriUnknown
-		res.Reasons = append(res.Reasons, domain.ReasonObservationGap)
+		var reasons []string
+		switch {
+		case coverRule:
+			reasons = append(reasons, g.zoneReasons...)
+		case gapRule:
+			reasons = append(reasons, g.longZoneReasons...)
+		}
+		if incompleteUnknown {
+			for _, r := range trailSplit.reasons {
+				reasons = appendOnce(reasons, r)
+			}
+			ordinaryRule = ordinaryRule || len(trailSplit.reasons) == 0 || trailSplit.ordinaryGapS > 0
+		}
+		if ordinaryRule || len(reasons) == 0 {
+			reasons = append(reasons, domain.ReasonObservationGap)
+		}
+		res.Reasons = reasons
 	}
 	return res
+}
+
+// gapTally - накопленные по интервалам без доказательств величины решения
+// по критерию C: наибольший интервал целиком (правило TraceMaxGapS
+// действует одинаково, были ли точки исключены зоной или их не было),
+// наибольший обычный участок и время участков зон (для выбора причины), коды
+// причин зон всех интервалов и интервалов длиннее TraceMaxGapS.
+type gapTally struct {
+	maxGapS         float64
+	maxOrdinaryS    float64
+	zoneS           float64
+	zoneReasons     []string
+	longZoneReasons []string
+}
+
+// add учитывает интервал [from, to] длительностью dt без доказательств и
+// возвращает его разбиение на участки зон и обычный разрыв (splitGap).
+func (g *gapTally) add(hits []zoneHit, from, to time.Time, dt, gapS, maxGapS float64) gapSplit {
+	g.maxGapS = math.Max(g.maxGapS, dt)
+	sp := splitGap(hits, from, to, gapS)
+	g.maxOrdinaryS = math.Max(g.maxOrdinaryS, sp.maxOrdinaryS)
+	g.zoneS += sp.zoneS
+	for _, r := range sp.reasons {
+		g.zoneReasons = appendOnce(g.zoneReasons, r)
+		if dt > maxGapS {
+			g.longZoneReasons = appendOnce(g.longZoneReasons, r)
+		}
+	}
+	return sp
+}
+
+// dropAmbiguous исключает из доказательств точки альтернативных источников,
+// круг погрешности которых пересекает порог схода thr по привязке locs с
+// учётом прогресса: такая точка не доказывает ни сход, ни движение по
+// трассе, и её интервал оценивается как разрыв наблюдений. Исключённые
+// отмечаются в marks; возвращаются оставшиеся точки, их привязки и моменты
+// исключённых.
+func dropAmbiguous(pts []domain.Observation, glob, locs []geo.Location, thr float64, marks map[string]bool) ([]domain.Observation, []geo.Location, []geo.Location, []time.Time) {
+	var at []time.Time
+	keep := 0
+	for i, o := range pts {
+		if ambiguous(locs[i].DistanceM, accuracyMargin(o), thr) {
+			marks[o.EventID] = true
+			at = append(at, o.EventTime)
+			continue
+		}
+		pts[keep], glob[keep], locs[keep] = o, glob[i], locs[i]
+		keep++
+	}
+	return pts[:keep], glob[:keep], locs[:keep], at
+}
+
+// within сообщает, есть ли среди моментов ts (по возрастанию) момент
+// строго внутри интервала (from, to).
+func within(ts []time.Time, from, to time.Time) bool {
+	for _, t := range ts {
+		if t.After(from) && t.Before(to) {
+			return true
+		}
+	}
+	return false
+}
+
+// deviationReasons возвращает коды причин невыполнения критерия C по типам
+// подтверждённых нарушений в порядке первого появления.
+func deviationReasons(devs []domain.Event) []string {
+	var out []string
+	for _, d := range devs {
+		switch d.Type {
+		case domain.EventOdometerDetour:
+			out = appendOnce(out, domain.ReasonOdometerDetour)
+		case domain.EventRouteIncomplete:
+			out = appendOnce(out, domain.ReasonRouteNotCompleted)
+		default:
+			out = appendOnce(out, domain.ReasonOffRoute)
+		}
+	}
+	return out
+}
+
+// routeIncomplete строит событие ROUTE_NOT_COMPLETED завершённого рейса,
+// который не дошёл до конечной: непройденный участок трассы от прогресса
+// progressM до конца рейса endM; начало - последняя точка-доказательство,
+// конец - конец окна рейса.
+func routeIncomplete(in TraceInput, last domain.Observation, progressM, endM float64, ids eventIDs) domain.Event {
+	from, to := progressM, endM
+	dur := in.WindowEnd.Sub(last.EventTime).Seconds()
+	return domain.Event{
+		ID:                ids.next(in.TripID, "incomplete", last.EventTime),
+		Type:              domain.EventRouteIncomplete,
+		TripID:            in.TripID,
+		Start:             domain.TimeBound{Earliest: last.EventTime, Latest: last.EventTime},
+		End:               domain.TimeBound{Earliest: in.WindowEnd, Latest: in.WindowEnd},
+		ObservedDurationS: dur,
+		MaxDurationS:      dur,
+		RouteFromM:        &from,
+		RouteToM:          &to,
+		Confirmed:         true,
+		Evidence:          []string{last.EventID},
+		Note:              fmt.Sprintf("рейс не дошёл до конечной: не пройдено %.0f м трассы", endM-progressM),
+	}
+}
+
+// joinNotes объединяет непустые пояснения через "; ".
+func joinNotes(notes ...string) string {
+	var keep []string
+	for _, n := range notes {
+		if n != "" {
+			keep = append(keep, n)
+		}
+	}
+	return strings.Join(keep, "; ")
 }
 
 func (res *TraceResult) collectEpisodes(in TraceInput, pts []domain.Observation, locs, glob []geo.Location, ids eventIDs) {
@@ -280,25 +502,27 @@ func (res *TraceResult) collectEpisodes(in TraceInput, pts []domain.Observation,
 	}
 	for i := range pts {
 		d := locs[i].DistanceM
+		acc := accuracyMargin(pts[i])
+		off := d - acc
 		gapBefore := i > 0 && pts[i].EventTime.Sub(pts[i-1].EventTime).Seconds() > gapS
 		if ep != nil && gapBefore {
 			ep.closedByGap = true
 			closeEp(i)
 		}
 		if ep == nil {
-			if d > thr+distEpsM {
+			if off > thr+distEpsM {
 				ep = &episode{first: i, last: i, lastAbove: i, prevOn: i - 1, maxD: d, minAl: locs[i].AlongM, maxAl: locs[i].AlongM, afterGapStart: gapBefore || i == 0}
 				ep.evidence = append(ep.evidence, pts[i].EventID)
 				ep.outOfSequence = nearOtherPart(d, glob[i], thr)
 			}
 			continue
 		}
-		if d <= exit+distEpsM {
+		if d+acc <= exit+distEpsM {
 			closeEp(i)
 			continue
 		}
 		ep.last = i
-		if d <= thr+distEpsM {
+		if off <= thr+distEpsM {
 			continue
 		}
 		ep.lastAbove = i
@@ -397,12 +621,11 @@ func (res *TraceResult) addEpisode(in TraceInput, pts []domain.Observation, ep *
 	res.Unconfirmed = append(res.Unconfirmed, ev)
 }
 
-func (res *TraceResult) collectDwells(in TraceInput, pts []domain.Observation, locs, glob []geo.Location, ids eventIDs) {
+func (res *TraceResult) collectDwells(in TraceInput, pts []domain.Observation, locs, glob []geo.Location, p trackParams, ids eventIDs) {
 	limit := float64(in.Policy.LongDwellS)
 	if limit <= 0 {
 		return
 	}
-	length := in.Line.Length()
 	start := -1
 	flush := func(end int) {
 		if start < 0 || end <= start {
@@ -412,7 +635,7 @@ func (res *TraceResult) collectDwells(in TraceInput, pts []domain.Observation, l
 		dur := pts[end].EventTime.Sub(pts[start].EventTime).Seconds()
 		al := locs[start].AlongM
 		g := glob[start].AlongM
-		atTerminal := al <= terminalRadiusM || al >= length-terminalRadiusM || g <= terminalRadiusM || g >= length-terminalRadiusM
+		atTerminal := al <= terminalRadiusM || p.nearEnd(al) || g <= terminalRadiusM || p.nearEnd(g)
 		if dur >= limit && !atTerminal {
 			res.Dwells = append(res.Dwells, domain.Event{
 				ID:                ids.next(in.TripID, "dwell", pts[start].EventTime),

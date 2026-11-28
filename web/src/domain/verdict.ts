@@ -5,8 +5,9 @@
  * человеку. Цвет никогда не единственный признак: у каждого состояния есть
  * текст и значок.
  */
-import type { ControlEvent, Criterion, EventType, Lifecycle, StopStatus, Tri, TripSummary, Verdict, VerdictStatus } from '../api/types';
-import { formatDistance, formatDuration, plural } from './format';
+import type { ControlEvent, Criterion, EventType, Lifecycle, ManualDecision, StopStatus, Tri, TripSummary, Verdict, VerdictStatus } from '../api/types';
+import { MANUAL_CODES, needsDecision } from '../live/notify';
+import { formatDateTime, formatDistance, formatDuration, plural } from './format';
 
 /** Тон состояния для цветового кодирования: зачёт, незачёт, неизвестно, предупреждение, нейтральный. */
 export type Tone = 'pass' | 'fail' | 'unknown' | 'warn' | 'neutral';
@@ -98,10 +99,16 @@ const REASONS: Record<string, string> = {
   STOP_SHARE_BELOW_MIN: 'Посещено меньше требуемой доли остановок',
   STOP_OUT_OF_WINDOW: 'Остановка пройдена вне окна допуска',
   INSUFFICIENT_EVIDENCE: 'Недостаточно данных, чтобы доказать выполнение',
-  OBSERVATION_GAP: 'Длинный разрыв в данных GPS',
+  OBSERVATION_GAP: 'Длинный разрыв в данных ГЛОНАСС/GPS',
   POLICY_INVALID: 'Ошибка настройки политики зачёта',
   NO_CHECKPOINTS_CONFIGURED: 'Контрольные пункты не настроены',
   NO_SCHEDULE: 'Нет планового расписания',
+  MANUAL_CREDIT: 'Ручной зачёт диспетчера',
+  MANUAL_FAIL: 'Ручной незачёт диспетчера',
+  GNSS_INTERFERENCE: 'Помехи ГЛОНАСС/GPS: точки в зоне помех не учтены',
+  GNSS_GROUP_SPOOF: 'Групповая подмена ГЛОНАСС/GPS',
+  ODOMETER_DETOUR: 'Объезд по одометру: пробег между остановками больше плана',
+  ROUTE_NOT_COMPLETED: 'Маршрут пройден не полностью',
 };
 
 /** Текст кода причины; неизвестный код показывается как есть. */
@@ -129,7 +136,12 @@ const EVENT_TYPES: Record<string, EventKindView | undefined> = {
   CHECKPOINT_MISSED: { label: 'Пропуск контрольного пункта', category: 'violation', tone: 'fail' },
   CHECKPOINT_EARLY: { label: 'КП пройден раньше допуска', category: 'violation', tone: 'fail' },
   CHECKPOINT_LATE: { label: 'Опоздание на КП', category: 'violation', tone: 'fail' },
-  OBSERVATION_GAP: { label: 'Разрыв данных GPS', category: 'quality', tone: 'unknown' },
+  ODOMETER_DETOUR: { label: 'Объезд по одометру', category: 'violation', tone: 'fail' },
+  ROUTE_NOT_COMPLETED: { label: 'Маршрут не пройден до конца', category: 'violation', tone: 'fail' },
+  OBSERVATION_GAP: { label: 'Разрыв данных ГЛОНАСС/GPS', category: 'quality', tone: 'unknown' },
+  GNSS_INTERFERENCE: { label: 'Помехи ГЛОНАСС/GPS (зона помех)', category: 'quality', tone: 'unknown' },
+  GNSS_GROUP_SPOOF: { label: 'Групповая подмена ГЛОНАСС/GPS', category: 'quality', tone: 'warn' },
+  LOW_ACCURACY: { label: 'Низкая точность альтернативных координат', category: 'quality', tone: 'unknown' },
   LINK_OUTAGE: { label: 'Потеря связи', category: 'quality', tone: 'unknown' },
   POSITION_SPIKE: { label: 'Выброс координат', category: 'quality', tone: 'warn' },
   SPEED_INVALID: { label: 'Недостоверная скорость', category: 'quality', tone: 'warn' },
@@ -172,13 +184,27 @@ const VALUE_LABELS: Record<string, string> = {
   FINISHED: 'завершён',
 };
 
-/** Подписи поводов пересчёта. */
+/**
+ * Подписи поводов пересчёта (engine.changeReason): новые и поздние данные,
+ * данные в запасе окна рейса, завершение рейса, изменение зон помех и
+ * пересчёт по запросу.
+ */
 const TRIGGERS: Record<string, string> = {
   'trip finished': 'рейс завершён',
   'late data': 'поздние данные',
   'new data': 'новые данные',
+  'data near the trip window': 'данные рядом с окном рейса',
+  'interference zone changed': 'изменились зоны помех ГЛОНАСС/GPS',
   recompute: 'пересчёт',
 };
+
+/**
+ * Поводы ревизий ручного решения (engine: triggerManual*): ядро пишет их
+ * по-русски, а после двоеточия - причину диспетчера (ручной зачёт и
+ * незачёт) или список изменений (отмена).
+ */
+const MANUAL_TRIGGERS = new Set(['ручной зачёт', 'ручной незачёт']);
+const MANUAL_REVOKE = 'ручное решение отменено';
 
 /** Разобранная причина пересмотра: поводы и изменения на русском языке. */
 export interface ChangeReasonView {
@@ -236,8 +262,22 @@ function describeChange(part: string): string {
   if (part === 'violation bounds changed') {
     return 'уточнены границы нарушений';
   }
+  if (part === 'evidence bounds changed') {
+    return 'уточнены границы доказательств';
+  }
   if (part === 'initial evaluation') {
     return 'первая оценка';
+  }
+  if (part === 'manual decision changed') {
+    return 'изменилось ручное решение';
+  }
+  const auto = /^auto ([A-Z]+)->([A-Z]+)$/.exec(part);
+  if (auto) {
+    return `автоматический итог: ${valueLabel(auto[1] ?? '')} -> ${valueLabel(auto[2] ?? '')}`;
+  }
+  const kept = /^manual ([A-Z]+) kept$/.exec(part);
+  if (kept) {
+    return `ручное решение «${valueLabel(kept[1] ?? '')}» остаётся в силе`;
   }
   return part;
 }
@@ -245,7 +285,9 @@ function describeChange(part: string): string {
 /**
  * Разбирает причину пересмотра ревизии, которую формирует ядро:
  * "<поводы через запятую>: <изменения через точку с запятой>", например
- * "late data: FAIL->PASS; C FAIL->PASS; reasons [OFF_ROUTE]->[]".
+ * "late data: FAIL->PASS; C FAIL->PASS; reasons [OFF_ROUTE]->[]". У ревизии
+ * ручного зачёта или незачёта после двоеточия - причина диспетчера: она
+ * показывается одной строкой как есть, без разбора на изменения.
  */
 export function parseChangeReason(reason: string | null | undefined): ChangeReasonView {
   if (!reason) {
@@ -254,7 +296,10 @@ export function parseChangeReason(reason: string | null | undefined): ChangeReas
   const idx = reason.indexOf(': ');
   const head = idx >= 0 ? reason.slice(0, idx) : '';
   const tail = idx >= 0 ? reason.slice(idx + 2) : reason;
-  const triggers = head === '' ? [] : head.split(', ').map((t) => TRIGGERS[t] ?? t);
+  if (MANUAL_TRIGGERS.has(head)) {
+    return { triggers: [head], changes: tail.trim() === '' ? [] : [`причина: ${tail.trim()}`] };
+  }
+  const triggers = head === '' ? [] : head === MANUAL_REVOKE ? [head] : head.split(', ').map((t) => TRIGGERS[t] ?? t);
   const changes = tail
     .split('; ')
     .map((p) => p.trim())
@@ -292,8 +337,12 @@ export function explainVerdict(v: Verdict): string[] {
     const ok = cps.filter((s) => s.status === 'ON_TIME').length;
     lines.push(`Контрольные пункты: в окне допуска ${ok} из ${cps.length}.`);
   }
-  if ((v.reason_codes ?? []).includes('INSUFFICIENT_EVIDENCE') && v.status === 'FINAL') {
-    lines.push('Рейс завершён, а выполнение не доказано: по правилу это незачёт с причиной "недостаточно данных".');
+  if ((v.reason_codes ?? []).includes('INSUFFICIENT_EVIDENCE') && v.status === 'FINAL' && !v.manual) {
+    lines.push('Рейс завершён, а выполнение не доказано: по правилу это незачёт с причиной "недостаточно данных". Итог может принять диспетчер ручным решением.');
+  }
+  if (v.manual) {
+    const auto = v.auto_result ? resultView(v.auto_result, v.lifecycle).label : 'не сохранён';
+    lines.unshift(`${manualView(v.manual).label} диспетчера заменяет автоматический итог (${auto}); новые данные его не меняют, пока решение не отменят.`);
   }
   return lines;
 }
@@ -307,21 +356,51 @@ export function eventDuration(e: ControlEvent): string {
   return observed;
 }
 
-/** Сводка рейса требует внимания: незачёт, нет данных или неполные доказательства. */
+/**
+ * Сводка рейса требует внимания: незачёт, нет данных, неполные
+ * доказательства или нужно решение диспетчера. Рейс с ручным решением
+ * уже разобран и внимания не требует.
+ */
 export function needsAttention(t: TripSummary): boolean {
-  if (t.lifecycle === 'SCHEDULED') {
+  if (t.lifecycle === 'SCHEDULED' || isManual(t)) {
     return false;
   }
-  return t.result === 'FAIL' || t.reason_codes.length > 0;
+  return t.result === 'FAIL' || t.reason_codes.length > 0 || needsDecision(t);
 }
 
-/** Порядок важности сводки для списка внимания: незачёт в пути, затем окончательный незачёт, затем прочее. */
+/**
+ * Порядок важности сводки для списка внимания: рейс ждёт решения
+ * диспетчера, затем незачёт в пути, окончательный незачёт и прочее.
+ */
 export function attentionRank(t: TripSummary): number {
-  if (t.result === 'FAIL' && t.lifecycle === 'IN_PROGRESS') {
+  if (needsDecision(t)) {
     return 0;
   }
-  if (t.result === 'FAIL') {
+  if (t.result === 'FAIL' && t.lifecycle === 'IN_PROGRESS') {
     return 1;
   }
-  return 2;
+  if (t.result === 'FAIL') {
+    return 2;
+  }
+  return 3;
+}
+
+/** У рейса есть ручное решение диспетчера (по кодам причин сводки). */
+export function isManual(t: Pick<TripSummary, 'reason_codes'>): boolean {
+  return t.reason_codes.some((c) => MANUAL_CODES.includes(c));
+}
+
+/** Подпись ручного решения: "Ручной зачёт" или "Ручной незачёт". */
+export function manualView(m: Pick<ManualDecision, 'result'>): StateView {
+  return m.result === 'PASS' ? { label: 'Ручной зачёт', tone: 'pass', glyph: 'check' } : { label: 'Ручной незачёт', tone: 'fail', glyph: 'cross' };
+}
+
+/** Строка "кто, когда, почему" о ручном решении m. */
+export function manualLine(m: ManualDecision): string {
+  return `${manualView(m).label}: ${m.decided_by || 'диспетчер'}, ${formatDateTime(m.decided_at)}. Причина: «${m.reason}»`;
+}
+
+/** Итог ревизии с учётом ручного решения: подпись ручного решения или автоматического итога. */
+export function verdictResultView(v: Pick<Verdict, 'result' | 'lifecycle' | 'manual'>): StateView {
+  return v.manual ? manualView(v.manual) : resultView(v.result, v.lifecycle);
 }

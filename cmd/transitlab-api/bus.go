@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"transitlab/internal/bus"
+	"transitlab/internal/domain"
 	"transitlab/internal/ports"
 )
 
@@ -36,7 +38,7 @@ var errBusAdvance = fmt.Errorf("%w: trips are finished by transitlab-ingest in b
 type busEngine struct {
 	ports.Engine
 	publish   func(ctx context.Context, msgs []ports.RawMessage, receivedAt time.Time) (ports.IngestResult, error)
-	subscribe func(ctx context.Context) (<-chan ports.Notification, error)
+	subscribe func(ctx context.Context, tenantID string) (<-chan ports.Notification, error)
 }
 
 // Ingest публикует пачку в поток сырья: Accepted - число сообщений, впервые
@@ -45,15 +47,44 @@ func (b busEngine) Ingest(ctx context.Context, msgs []ports.RawMessage, received
 	return b.publish(ctx, msgs, receivedAt)
 }
 
-// Subscribe возвращает уведомления trip.revised, ретранслированные рабочим
-// процессом приёма из outbox.
-func (b busEngine) Subscribe(ctx context.Context) (<-chan ports.Notification, error) {
-	return b.subscribe(ctx)
+// Subscribe возвращает уведомления trip.revised арендатора tenantID,
+// ретранслированные рабочим процессом приёма из outbox: у каждого
+// арендатора своя подписка на поток событий со своей нумерацией.
+func (b busEngine) Subscribe(ctx context.Context, tenantID string) (<-chan ports.Notification, error) {
+	return b.subscribe(ctx, tenantID)
 }
 
 // Advance не выполняется в режиме брокера и возвращает errBusAdvance.
 func (b busEngine) Advance(context.Context, time.Time) ([]string, error) {
 	return nil, errBusAdvance
+}
+
+// errBusRecompute возвращается пересчётом по запросу и изменением зон помех
+// в режиме брокера: пересчёт ведёт рабочий процесс приёма, ядро чтения этого
+// процесса не знает завершённых рейсов и зафиксировало бы конкурирующие
+// ревизии. Ручное решение в этом режиме выполняется: его ревизия строится
+// из последней ревизии через compare-and-swap, и пересчёт рабочего процесса
+// сохраняет решение.
+var errBusRecompute = fmt.Errorf("%w: recomputes and interference zones are handled by transitlab-ingest in bus mode", ports.ErrNotSupported)
+
+// RecomputeTrip не выполняется в режиме брокера и возвращает errBusRecompute.
+func (b busEngine) RecomputeTrip(context.Context, string, string, ports.Actor) (domain.Verdict, bool, error) {
+	return domain.Verdict{}, false, errBusRecompute
+}
+
+// RecomputeRange не выполняется в режиме брокера и возвращает errBusRecompute.
+func (b busEngine) RecomputeRange(context.Context, string, time.Time, time.Time, ports.Actor) (ports.RecomputeResult, error) {
+	return ports.RecomputeResult{}, errBusRecompute
+}
+
+// AddZone не выполняется в режиме брокера и возвращает errBusRecompute.
+func (b busEngine) AddZone(context.Context, domain.InterferenceZone, ports.Actor) (domain.InterferenceZone, []string, error) {
+	return domain.InterferenceZone{}, nil, errBusRecompute
+}
+
+// RemoveZone не выполняется в режиме брокера и возвращает errBusRecompute.
+func (b busEngine) RemoveZone(context.Context, string, string, ports.Actor) (domain.InterferenceZone, []string, error) {
+	return domain.InterferenceZone{}, nil, errBusRecompute
 }
 
 // busLink - соединение с NATS режима брокера: публикатор потока сырья и
@@ -87,13 +118,23 @@ func checkIngestMode(cfg config) error {
 }
 
 // connectBus подключается к NATS по url (переподключение без ограничения
-// числа попыток), создаёт отсутствующие потоки топологии по умолчанию, не
-// меняя настроек существующих (пределы потоков задаёт рабочий процесс
-// приёма, см. bus.Ensure), и возвращает соединение режима брокера для
-// арендатора tenant. Ошибка возвращается, если сервер недоступен или потоки
-// не созданы; соединение при этом закрывается.
+// числа попыток) с учётными данными пользователя API из окружения
+// (bus.AuthOptions: NATS_USER и NATS_PASSWORD или NATS_CREDS, не в адресе)
+// и приставкой ответов bus.InboxAPI,
+// создаёт отсутствующие потоки топологии по умолчанию, не меняя настроек
+// существующих (пределы потоков задаёт рабочий процесс приёма, см.
+// bus.Ensure; пользователю API с минимальными правами создание потоков
+// запрещено, поэтому первым запускается рабочий процесс), и возвращает
+// соединение режима брокера для арендатора tenant. Ошибка возвращается,
+// если учётные данные заданы неверно, сервер недоступен или потоки не
+// созданы; соединение при этом закрывается.
 func connectBus(ctx context.Context, url, tenant string) (*busLink, error) {
-	nc, err := nats.Connect(url, nats.Name("transitlab-api"), nats.MaxReconnects(-1), nats.ReconnectWait(time.Second))
+	auth, err := bus.AuthOptions(url, os.Getenv)
+	if err != nil {
+		return nil, err
+	}
+	opts := append([]nats.Option{nats.Name("transitlab-api"), nats.CustomInboxPrefix(bus.InboxAPI), nats.MaxReconnects(-1), nats.ReconnectWait(time.Second)}, auth...)
+	nc, err := nats.Connect(url, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("nats connect: %w", err)
 	}
@@ -115,8 +156,8 @@ func (l *busLink) wrap(eng ports.Engine) ports.Engine {
 	return busEngine{
 		Engine:  eng,
 		publish: l.pub.Ingest,
-		subscribe: func(ctx context.Context) (<-chan ports.Notification, error) {
-			feed, err := bus.SubscribeRevisions(ctx, l.js, l.topo, bus.FeedOptions{TenantID: l.tenant})
+		subscribe: func(ctx context.Context, tenantID string) (<-chan ports.Notification, error) {
+			feed, err := bus.SubscribeRevisions(ctx, l.js, l.topo, bus.FeedOptions{TenantID: tenantID})
 			if err != nil {
 				return nil, err
 			}

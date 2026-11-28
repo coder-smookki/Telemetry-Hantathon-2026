@@ -159,8 +159,10 @@ func (d *deadlineRecorder) SetWriteDeadline(time.Time) error { d.writes++; retur
 
 // TestWebResponsesAreHardened проверяет заголовки защиты и сроки ввода-вывода
 // ответов клиента: index.html, файл assets/ и отсутствующий файл несут
-// Content-Security-Policy без встраивания в чужие фреймы и
-// X-Frame-Options: DENY, и для каждого ответа заданы сроки чтения и записи.
+// Content-Security-Policy без встраивания в чужие фреймы, с запросами и
+// WebSocket только к своему адресу и тайлам (без схем ws: и wss: для любого
+// хоста) и X-Frame-Options: DENY, и для каждого ответа заданы сроки чтения
+// и записи.
 func TestWebResponsesAreHardened(t *testing.T) {
 	fsys, err := openWeb(writeWebDir(t))
 	if err != nil {
@@ -173,6 +175,9 @@ func TestWebResponsesAreHardened(t *testing.T) {
 		csp := rec.Header().Get("Content-Security-Policy")
 		if !strings.Contains(csp, "frame-ancestors 'none'") || !strings.Contains(csp, "script-src 'self'") || rec.Header().Get("X-Frame-Options") != "DENY" {
 			t.Errorf("%s: CSP %q, X-Frame-Options %q", p, csp, rec.Header().Get("X-Frame-Options"))
+		}
+		if !strings.Contains(csp, "connect-src 'self' https://tile.openstreetmap.org;") || strings.Contains(csp, " ws:") || strings.Contains(csp, " wss:") {
+			t.Errorf("%s: connect-src allows WebSocket or requests to any host: %q", p, csp)
 		}
 		if rec.reads != 1 || rec.writes != 1 {
 			t.Errorf("%s: read deadlines %d, write deadlines %d, want 1 and 1", p, rec.reads, rec.writes)

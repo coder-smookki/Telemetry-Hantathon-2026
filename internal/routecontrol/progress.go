@@ -32,8 +32,10 @@ const (
 
 // trackParams - параметры отслеживания прогресса одного рейса: порог,
 // допустимый откат, допуск пропуска, наибольшая скорость, длина линии,
-// радиус конечной, предел разрыва наблюдений (ObservationGapS) и плановое
-// начало рейса (нулевое - не задано).
+// радиус конечной, предел разрыва наблюдений (ObservationGapS), плановое
+// начало рейса (нулевое - не задано), положение конца рейса вдоль линии
+// endM и признак явного конца explicit (EndAlongM задан; значение больше
+// длины линии ограничивается длиной).
 type trackParams struct {
 	thr      float64
 	backM    float64
@@ -43,9 +45,11 @@ type trackParams struct {
 	terminal float64
 	gapS     float64
 	planned  time.Time
+	endM     float64
+	explicit bool
 }
 
-func newTrackParams(pol domain.Policy, length float64, planned time.Time) trackParams {
+func newTrackParams(pol domain.Policy, length float64, planned time.Time, endAlongM float64) trackParams {
 	p := trackParams{
 		thr:      pol.TraceThresholdM,
 		backM:    pol.TraceBacktrackM,
@@ -55,6 +59,10 @@ func newTrackParams(pol domain.Policy, length float64, planned time.Time) trackP
 		terminal: terminalRadiusM,
 		gapS:     float64(pol.ObservationGapS),
 		planned:  planned,
+		endM:     length,
+	}
+	if endAlongM > 0 {
+		p.endM, p.explicit = math.Min(endAlongM, length), true
 	}
 	if p.backM <= 0 {
 		p.backM = defaultBacktrackM
@@ -137,7 +145,11 @@ type tracking struct {
 // длины. Прибытие - первая точка на трассе после прохождения половины
 // линии, у которой прогресс или привязка ко всей линии лежит в пределах
 // terminalRadiusM от конца, либо прибытие во время разрыва наблюдений (см.
-// arrivedInGap).
+// arrivedInGap). При явном конце рейса (EndAlongM) «конец» - это положение
+// endM, «половина» - половина endM, а привязка ко всей линии засчитывается,
+// только если лежит в пределах terminalRadiusM от endM и внутри окна
+// прогресса: проезд мимо более раннего участка рядом с концом петли не
+// прибытие.
 func trackProgress(line *geo.Polyline, pts []domain.Observation, glob []geo.Location, p trackParams) tracking {
 	beam := []*hypothesis{{lastOn: -1, arrived: -1}}
 	var best *hypothesis
@@ -183,22 +195,23 @@ func (h *hypothesis) extend(line *geo.Polyline, pts []domain.Observation, glob [
 	pt := *pts[i].Pos
 	g := glob[i]
 	if !h.started {
-		zone, _ := line.Candidates(pt, 0, p.departureZone(pts[i].EventTime), p.thr+distEpsM, mergeAlongM)
+		zoneM := p.departureZone(pts[i].EventTime)
+		zone, _ := line.Candidates(pt, 0, zoneM, p.thr+distEpsM, mergeAlongM)
 		if zone = withoutEndZone(zone, p); len(zone) > 0 {
 			out := make([]*hypothesis, 0, len(zone))
 			for _, c := range zone {
 				n := &hypothesis{started: true, s0: c.AlongM, s: c.AlongM, lastOn: i, lastNear: i, cost: h.cost, arrived: -1, node: &trackNode{prev: h.node, loc: c, on: true}}
-				n.checkArrival(g, i, p)
+				n.checkArrival(g, i, zoneM, p)
 				out = append(out, n)
 			}
 			return out
 		}
 		on := g.DistanceM <= p.thr+distEpsM
-		n := &hypothesis{seenHalf: h.seenHalf || (on && g.AlongM >= p.length/2), lastOn: -1, cost: h.cost, arrived: -1, node: &trackNode{prev: h.node, loc: g, on: on}}
+		n := &hypothesis{seenHalf: h.seenHalf || (on && g.AlongM >= p.endM/2), lastOn: -1, cost: h.cost, arrived: -1, node: &trackNode{prev: h.node, loc: g, on: on}}
 		if !on {
 			n.cost += offCostPerS * attributed
 		}
-		if on && n.seenHalf && g.AlongM >= p.length-p.terminal {
+		if on && n.seenHalf && p.nearEnd(g.AlongM) {
 			n.arrived = i
 		}
 		return []*hypothesis{n}
@@ -220,7 +233,7 @@ func (h *hypothesis) extend(line *geo.Polyline, pts []domain.Observation, glob [
 	for _, c := range cands {
 		skipped := math.Max(0, c.AlongM-h.s-chord-chordSlackM)
 		n := &hypothesis{started: true, s0: h.s0, s: math.Max(h.s, c.AlongM), lastOn: i, lastNear: i, cost: h.cost + skipped, arrived: -1, node: &trackNode{prev: h.node, loc: c, on: true}}
-		n.checkArrival(g, i, p)
+		n.checkArrival(g, i, hi, p)
 		out = append(out, n)
 	}
 	return out
@@ -273,11 +286,11 @@ func (p trackParams) departureZone(at time.Time) float64 {
 // после разрыва вдали от линии гипотезы не даёт: сход после разрыва у
 // конца линии не скрывается.
 func (h *hypothesis) arrivedInGap(pts []domain.Observation, g geo.Location, i int, p trackParams) *hypothesis {
-	if i == 0 || p.gapS <= 0 || h.s < p.length/2 || g.DistanceM > p.thr+distEpsM {
+	if i == 0 || p.gapS <= 0 || h.s < p.endM/2 || g.DistanceM > p.thr+distEpsM {
 		return nil
 	}
 	gap := pts[i].EventTime.Sub(pts[i-1].EventTime).Seconds()
-	rest := math.Max(0, p.length-h.s)
+	rest := math.Max(0, p.endM-h.s)
 	if gap <= p.gapS || rest > p.skipM+p.vmaxMps*gap {
 		return nil
 	}
@@ -290,14 +303,27 @@ func (h *hypothesis) off(loc geo.Location, attributed float64, near int) *hypoth
 	return &hypothesis{started: true, s0: h.s0, s: h.s, lastOn: h.lastOn, lastNear: near, cost: h.cost + offCostPerS*attributed, arrived: -1, node: &trackNode{prev: h.node, loc: loc, on: false}}
 }
 
-// checkArrival отмечает прибытие на конечную точку линии.
-func (h *hypothesis) checkArrival(g geo.Location, i int, p trackParams) {
-	if h.s < p.length/2 {
+// checkArrival отмечает прибытие на конечную точку рейса; hi - верхняя
+// граница окна прогресса точки i (для явного конца рейса привязка ко всей
+// линии засчитывается только внутри окна).
+func (h *hypothesis) checkArrival(g geo.Location, i int, hi float64, p trackParams) {
+	if h.s < p.endM/2 {
 		return
 	}
-	if h.s >= p.length-p.terminal || (g.DistanceM <= p.thr+distEpsM && g.AlongM >= p.length-p.terminal) {
+	whole := g.DistanceM <= p.thr+distEpsM && p.nearEnd(g.AlongM) && (!p.explicit || g.AlongM <= hi)
+	if h.s >= p.endM-p.terminal || whole {
 		h.arrived = i
 	}
+}
+
+// nearEnd сообщает, что положение alongM вдоль линии лежит в зоне конца
+// рейса: не ближе terminalRadiusM до конца, а при явном конце - ещё и не
+// дальше terminalRadiusM за ним.
+func (p trackParams) nearEnd(alongM float64) bool {
+	if alongM < p.endM-p.terminal {
+		return false
+	}
+	return !p.explicit || alongM <= p.endM+p.terminal
 }
 
 // withoutEndZone исключает начало контроля в зоне конечной точки, если есть
@@ -305,7 +331,7 @@ func (h *hypothesis) checkArrival(g geo.Location, i int, p trackParams) {
 func withoutEndZone(cands []geo.Location, p trackParams) []geo.Location {
 	var keep []geo.Location
 	for _, c := range cands {
-		if c.AlongM < p.length-p.terminal {
+		if !p.nearEnd(c.AlongM) {
 			keep = append(keep, c)
 		}
 	}

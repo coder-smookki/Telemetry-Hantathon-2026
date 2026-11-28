@@ -4,6 +4,7 @@ package policy
 
 import (
 	"errors"
+	"strings"
 
 	"transitlab/internal/domain"
 )
@@ -18,11 +19,21 @@ var ErrNoCheckpoints = errors.New("policy: checkpoint criterion enabled but no c
 // ErrInvalidParameter возвращается при недопустимом числовом параметре.
 var ErrInvalidParameter = errors.New("policy: invalid parameter")
 
+// ErrManualResult возвращается, если итог ручного решения не PASS и не FAIL.
+var ErrManualResult = errors.New("policy: manual decision result must be PASS or FAIL")
+
+// ErrManualReason возвращается, если у ручного решения нет причины.
+var ErrManualReason = errors.New("policy: manual decision needs a reason")
+
 // Validate проверяет политику p для варианта маршрута pattern. Включённый
 // критерий без КП - ошибка настройки, а не автоматическое выполнение.
 // Настройки привязки с учётом прогресса и скорость автобуса не могут быть
 // отрицательными (ноль - значение по умолчанию); режим подтверждения схода -
-// пустой, OBSERVED_SPAN или ESTIMATED_DURATION.
+// пустой, OBSERVED_SPAN или ESTIMATED_DURATION. Настройки альтернативных
+// доказательств не отрицательны; отношение объезда по одометру - ноль или
+// не меньше 1; режим объезда - пустой, FAIL, EVENT или OFF; групповая
+// подмена требует не меньше двух устройств (ноль - по умолчанию); явный
+// конец рейса варианта не отрицателен.
 func Validate(p domain.Policy, pattern domain.RoutePattern) error {
 	if !p.CheckpointEnabled && !p.StopEnabled {
 		return ErrBothCriteriaDisabled
@@ -31,7 +42,8 @@ func Validate(p domain.Policy, pattern domain.RoutePattern) error {
 		p.EarlyToleranceS < 0 || p.LateToleranceS < 0 || p.TraceHoldS < 0 || p.ObservationGapS <= 0 ||
 		(p.Combine != domain.CombineOR && p.Combine != domain.CombineAND) ||
 		p.VehicleMaxKmh < 0 || p.TraceBacktrackM < 0 || p.TraceSkipToleranceM < 0 ||
-		(p.TraceConfirmMode != "" && p.TraceConfirmMode != domain.ConfirmObservedSpan && p.TraceConfirmMode != domain.ConfirmEstimatedDuration) {
+		(p.TraceConfirmMode != "" && p.TraceConfirmMode != domain.ConfirmObservedSpan && p.TraceConfirmMode != domain.ConfirmEstimatedDuration) ||
+		!validAlternative(p) || (pattern.EndAlongM != nil && *pattern.EndAlongM < 0) {
 		return ErrInvalidParameter
 	}
 	if p.CheckpointEnabled {
@@ -43,6 +55,65 @@ func Validate(p domain.Policy, pattern domain.RoutePattern) error {
 		return ErrNoCheckpoints
 	}
 	return nil
+}
+
+// validAlternative проверяет настройки альтернативных доказательств и
+// обнаружения групповой подмены.
+func validAlternative(p domain.Policy) bool {
+	switch p.OdometerDetourMode {
+	case "", domain.OdometerDetourFail, domain.OdometerDetourEvent, domain.OdometerDetourOff:
+	default:
+		return false
+	}
+	return p.AltMaxAccuracyM >= 0 && p.OdometerDetourMinExcessM >= 0 &&
+		(p.OdometerDetourRatio == 0 || p.OdometerDetourRatio >= 1) &&
+		(p.SpoofMinDevices == 0 || p.SpoofMinDevices >= 2) &&
+		p.SpoofRadiusM >= 0 && p.SpoofWindowS >= 0 && p.SpoofMinOffRouteM >= 0
+}
+
+// ValidateManual проверяет ручное решение диспетчера: итог только PASS или
+// FAIL, причина не пустая.
+func ValidateManual(m domain.ManualDecision) error {
+	if m.Result != domain.TriPass && m.Result != domain.TriFail {
+		return ErrManualResult
+	}
+	if strings.TrimSpace(m.Reason) == "" {
+		return ErrManualReason
+	}
+	return nil
+}
+
+// ApplyManual применяет ручное решение m к автоматическому вердикту v и
+// возвращает результат. С решением: AutoResult - автоматический итог,
+// Result - итог диспетчера, Manual - копия решения, первой причиной
+// становится MANUAL_CREDIT (PASS) или MANUAL_FAIL (FAIL), автоматические
+// причины сохраняются после неё как доказательство пересмотра; статус,
+// критерии и доказательства не меняются. Без решения (m = nil) ручные поля и
+// причины снимаются, итог возвращается к автоматическому. Повторное
+// применение к уже изменённому вердикту не теряет автоматический итог.
+func ApplyManual(v domain.Verdict, m *domain.ManualDecision) domain.Verdict {
+	auto := v.Result
+	if v.Manual != nil && v.AutoResult != "" {
+		auto = v.AutoResult
+	}
+	reasons := make([]string, 0, len(v.ReasonCodes)+1)
+	for _, r := range v.ReasonCodes {
+		if r != domain.ReasonManualCredit && r != domain.ReasonManualFail {
+			reasons = append(reasons, r)
+		}
+	}
+	if m == nil {
+		v.Result, v.Manual, v.AutoResult, v.ReasonCodes = auto, nil, "", reasons
+		return v
+	}
+	code := domain.ReasonManualFail
+	if m.Result == domain.TriPass {
+		code = domain.ReasonManualCredit
+	}
+	d := *m
+	v.AutoResult, v.Result, v.Manual = auto, m.Result, &d
+	v.ReasonCodes = append([]string{code}, reasons...)
+	return v
 }
 
 // CombineAB объединяет включённые критерии A и B по режиму mode в трёхзначной

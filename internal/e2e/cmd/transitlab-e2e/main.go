@@ -324,22 +324,38 @@ func snapshotCommand(ctx context.Context, args []string) error {
 }
 
 // connFlags регистрирует флаги подключения -url, -key (или переменная
-// TRANSITLAB_E2E_KEY) и -source в наборе fs.
+// TRANSITLAB_E2E_KEY), -ingest-key (или TRANSITLAB_E2E_INGEST_KEY) и
+// -source в наборе fs. Ключи не берутся из окружения как значения по
+// умолчанию флагов: справка печатает значения по умолчанию, и ключ попал бы
+// в stderr; окружение читает client.
 func connFlags(fs *flag.FlagSet) *connValues {
 	v := &connValues{}
 	fs.StringVar(&v.url, "url", "http://127.0.0.1:8080", "базовый адрес transitlab-api")
-	fs.StringVar(&v.key, "key", os.Getenv("TRANSITLAB_E2E_KEY"), "ключ доступа с ролью dispatcher")
+	fs.StringVar(&v.key, "key", "", "ключ доступа с ролью dispatcher (завершение рейсов, чтение); пусто - переменная TRANSITLAB_E2E_KEY")
+	fs.StringVar(&v.ingestKey, "ingest-key", "", "ключ приёма телематики с ролью ingest (закреплён за -source) или engineer; пусто - переменная TRANSITLAB_E2E_INGEST_KEY, без неё -key")
 	fs.StringVar(&v.source, "source", "sim", "source_id телематики")
 	return v
 }
 
 // connValues - разобранные параметры подключения.
 type connValues struct {
-	url, key, source string
+	url, key, ingestKey, source string
 }
 
-// client возвращает клиент API по параметрам подключения.
-func (v *connValues) client() *e2e.Client { return e2e.NewClient(v.url, v.key) }
+// client возвращает клиент API по параметрам подключения; незаданные ключи
+// берутся из TRANSITLAB_E2E_KEY и TRANSITLAB_E2E_INGEST_KEY.
+func (v *connValues) client() *e2e.Client {
+	key, ingest := v.key, v.ingestKey
+	if key == "" {
+		key = os.Getenv("TRANSITLAB_E2E_KEY")
+	}
+	if ingest == "" {
+		ingest = os.Getenv("TRANSITLAB_E2E_INGEST_KEY")
+	}
+	c := e2e.NewClient(v.url, key)
+	c.IngestKey = ingest
+	return c
+}
 
 // loadPlan читает план из path; пустой path при vehicles > 0 даёт
 // встроенный план vehicles ТС по rounds кругорейсов. Ошибка возвращается

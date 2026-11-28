@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -15,13 +16,16 @@ import (
 	"transitlab/internal/ports"
 )
 
-// Ключи доступа тестов.
+// Ключи доступа тестов. keyViewer - ключ с прежним именем роли viewer
+// (руководитель), keyManager - с основным именем manager.
 const (
 	keyViewer     = "viewer-key-0000000001"
 	keyViewerB    = "viewer-key-tenant-b-01"
+	keyManager    = "manager-key-000000001"
 	keyDispatcher = "dispatcher-key-000001"
 	keyDispatchB  = "dispatcher-key-tenant-b"
-	keyIngest     = "ingest-key-000000001"
+	keyEngineer   = "engineer-key-00000001"
+	keyEngineerB  = "engineer-key-tenant-b-1"
 	keyIngestSrc  = "ingest-key-bound-src1"
 	keyShort      = "short"
 )
@@ -45,8 +49,16 @@ type fakeEngine struct {
 	outages    map[string][]domain.Event
 	review     []ports.ReviewItem
 	subErr     error
-	subs       []chan ports.Notification
+	subs       []*fakeSub
 	subCalls   int
+
+	opErr       error
+	actors      []ports.Actor
+	ranges      [][2]time.Time
+	dates       []string
+	zones       []domain.InterferenceZone
+	suggestions []ports.ZoneSuggestion
+	audit       []ports.AuditRecord
 }
 
 // newFakeEngine возвращает пустое ядро.
@@ -145,23 +157,33 @@ func (f *fakeEngine) Fleet(context.Context) ([]ports.LivePosition, error) {
 	return out, nil
 }
 
-// Subscribe возвращает канал, закрываемый при отмене ctx.
-func (f *fakeEngine) Subscribe(ctx context.Context) (<-chan ports.Notification, error) {
+// fakeSub - подписка фальшивого ядра: арендатор, канал и признак
+// закрытия канала.
+type fakeSub struct {
+	tenant string
+	ch     chan ports.Notification
+	closed bool
+}
+
+// Subscribe возвращает канал уведомлений арендатора tenantID, закрываемый
+// при отмене ctx.
+func (f *fakeEngine) Subscribe(ctx context.Context, tenantID string) (<-chan ports.Notification, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.subCalls++
 	if f.subErr != nil {
 		return nil, f.subErr
 	}
-	ch := make(chan ports.Notification, 64)
-	f.subs = append(f.subs, ch)
+	sub := &fakeSub{tenant: tenantID, ch: make(chan ports.Notification, 64)}
+	f.subs = append(f.subs, sub)
 	go func() {
 		<-ctx.Done()
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		close(ch)
+		sub.closed = true
+		close(sub.ch)
 	}()
-	return ch, nil
+	return sub.ch, nil
 }
 
 // setPosition обновляет live-положение устройства.
@@ -185,20 +207,30 @@ func (f *fakeEngine) setOutages(tenantID, deviceID string, evs ...domain.Event) 
 	f.outages[tenantID+"/"+deviceID] = evs
 }
 
-// notify отправляет уведомление последнему подписчику.
+// notify отправляет уведомление последнему открытому подписчику каждого
+// арендатора, которому оно адресовано, как ядро: уведомление арендатора -
+// только подписчику этого арендатора, уведомление без арендатора -
+// подписчикам всех арендаторов (так проверяется, что соединение само
+// узнаёт арендатора у ядра).
 func (f *fakeEngine) notify(t *testing.T, n ports.Notification) {
 	t.Helper()
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	if len(f.subs) == 0 {
-		f.mu.Unlock()
 		t.Fatal("no subscribers")
 	}
-	ch := f.subs[len(f.subs)-1]
-	f.mu.Unlock()
-	select {
-	case ch <- n:
-	case <-time.After(2 * time.Second):
-		t.Fatal("notification not consumed")
+	seen := map[string]bool{}
+	for i := len(f.subs) - 1; i >= 0; i-- {
+		sub := f.subs[i]
+		if sub.closed || seen[sub.tenant] || (n.TenantID != "" && n.TenantID != sub.tenant) {
+			continue
+		}
+		seen[sub.tenant] = true
+		select {
+		case sub.ch <- n:
+		case <-time.After(2 * time.Second):
+			t.Fatal("notification not consumed")
+		}
 	}
 }
 
@@ -207,10 +239,12 @@ func testKeys() map[string]Key {
 	return map[string]Key{
 		keyViewer:     {Role: RoleViewer, TenantID: "t1"},
 		keyViewerB:    {Role: RoleViewer, TenantID: "t2"},
-		keyDispatcher: {Role: RoleDispatcher, TenantID: "t1"},
-		keyDispatchB:  {Role: RoleDispatcher, TenantID: "t2"},
-		keyIngest:     {Role: RoleIngest, TenantID: "t1"},
-		keyIngestSrc:  {Role: RoleIngest, TenantID: "t1", SourceID: "src-1"},
+		keyManager:    {Role: RoleManager, TenantID: "t1"},
+		keyDispatcher: {Role: RoleDispatcher, TenantID: "t1", Name: "disp-1"},
+		keyDispatchB:  {Role: RoleDispatcher, TenantID: "t2", Name: "disp-b"},
+		keyEngineer:   {Role: RoleEngineer, TenantID: "t1", Name: "eng-1"},
+		keyEngineerB:  {Role: RoleEngineer, TenantID: "t2"},
+		keyIngestSrc:  {Role: RoleIngest, TenantID: "t1", SourceID: "src-1", Devices: []string{"D1", "D2"}},
 		keyShort:      {Role: RoleDispatcher, TenantID: "t1"},
 	}
 }
@@ -247,4 +281,168 @@ func do(t *testing.T, h http.Handler, method, target, key, contentType, body str
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec
+}
+
+// latestOf возвращает последнюю ревизию рейса арендатора tenantID или
+// ports.ErrNotFound. Вызывается под f.mu.
+func (f *fakeEngine) latestOf(tenantID, tripID string) (domain.Verdict, error) {
+	vs := f.verdicts[tripID]
+	if len(vs) == 0 || vs[len(vs)-1].TenantID != tenantID {
+		return domain.Verdict{}, ports.ErrNotFound
+	}
+	return vs[len(vs)-1], nil
+}
+
+// Decide добавляет ревизию с ручным решением поверх последней ревизии.
+func (f *fakeEngine) Decide(_ context.Context, d domain.ManualDecision, a ports.Actor) (domain.Verdict, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.actors = append(f.actors, a)
+	if f.opErr != nil {
+		return domain.Verdict{}, f.opErr
+	}
+	v, err := f.latestOf(d.TenantID, d.TripID)
+	if err != nil {
+		return v, err
+	}
+	d.DecidedBy = a.ID
+	v.AutoResult, v.Result, v.Manual = v.Result, d.Result, &d
+	v.Revision++
+	f.verdicts[d.TripID] = append(f.verdicts[d.TripID], v)
+	return v, nil
+}
+
+// RevokeDecision добавляет ревизию без ручного решения.
+func (f *fakeEngine) RevokeDecision(_ context.Context, tenantID, tripID string, a ports.Actor) (domain.Verdict, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.actors = append(f.actors, a)
+	v, err := f.latestOf(tenantID, tripID)
+	if err != nil {
+		return v, err
+	}
+	if v.Manual == nil {
+		return domain.Verdict{}, ports.ErrNoDecision
+	}
+	v.Result, v.AutoResult, v.Manual = v.AutoResult, "", nil
+	v.Revision++
+	f.verdicts[tripID] = append(f.verdicts[tripID], v)
+	return v, nil
+}
+
+// RecomputeTrip возвращает последнюю ревизию рейса без изменений.
+func (f *fakeEngine) RecomputeTrip(_ context.Context, tenantID, tripID string, a ports.Actor) (domain.Verdict, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.actors = append(f.actors, a)
+	v, err := f.latestOf(tenantID, tripID)
+	return v, false, err
+}
+
+// RecomputeRange запоминает интервал и возвращает рейсы арендатора.
+func (f *fakeEngine) RecomputeRange(_ context.Context, tenantID string, from, to time.Time, a ports.Actor) (ports.RecomputeResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.actors = append(f.actors, a)
+	if !from.Before(to) {
+		return ports.RecomputeResult{}, fmt.Errorf("%w: need from < to", ports.ErrInvalid)
+	}
+	f.ranges = append(f.ranges, [2]time.Time{from, to})
+	res := ports.RecomputeResult{Trips: []string{}, Revised: []string{}}
+	for _, t := range f.trips {
+		if t.TenantID == tenantID {
+			res.Trips = append(res.Trips, t.TripID)
+		}
+	}
+	return res, nil
+}
+
+// Summary запоминает дату и возвращает число рейсов арендатора.
+func (f *fakeEngine) Summary(_ context.Context, tenantID, date string) (ports.DaySummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.dates = append(f.dates, date)
+	out := ports.DaySummary{TenantID: tenantID, Date: date, Routes: []ports.RouteSummary{}}
+	for _, t := range f.trips {
+		if t.TenantID == tenantID {
+			out.Trips++
+		}
+	}
+	return out, nil
+}
+
+// Zones возвращает зоны арендатора.
+func (f *fakeEngine) Zones(_ context.Context, tenantID string) ([]domain.InterferenceZone, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := []domain.InterferenceZone{}
+	for _, z := range f.zones {
+		if z.TenantID == tenantID {
+			out = append(out, z)
+		}
+	}
+	return out, nil
+}
+
+// AddZone сохраняет зону с очередным идентификатором.
+func (f *fakeEngine) AddZone(_ context.Context, z domain.InterferenceZone, a ports.Actor) (domain.InterferenceZone, []string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.actors = append(f.actors, a)
+	if f.opErr != nil {
+		return domain.InterferenceZone{}, nil, f.opErr
+	}
+	z.ID, z.CreatedBy = fmt.Sprintf("zone-%d", len(f.zones)+1), a.ID
+	f.zones = append(f.zones, z)
+	return z, []string{}, nil
+}
+
+// RemoveZone удаляет зону арендатора.
+func (f *fakeEngine) RemoveZone(_ context.Context, tenantID, zoneID string, a ports.Actor) (domain.InterferenceZone, []string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.actors = append(f.actors, a)
+	for i, z := range f.zones {
+		if z.TenantID == tenantID && z.ID == zoneID {
+			f.zones = append(f.zones[:i], f.zones[i+1:]...)
+			return z, []string{}, nil
+		}
+	}
+	return domain.InterferenceZone{}, nil, ports.ErrNotFound
+}
+
+// ZoneSuggestions возвращает заданные предложения зон.
+func (f *fakeEngine) ZoneSuggestions(context.Context, string) ([]ports.ZoneSuggestion, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]ports.ZoneSuggestion(nil), f.suggestions...), nil
+}
+
+// Audit возвращает записи арендатора по условиям q.
+func (f *fakeEngine) Audit(_ context.Context, tenantID string, q ports.AuditQuery) ([]ports.AuditRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := []ports.AuditRecord{}
+	for i := range f.audit {
+		r := f.audit[i]
+		if q.Newest {
+			r = f.audit[len(f.audit)-1-i]
+		}
+		if r.TenantID == tenantID && q.Match(r) {
+			out = append(out, r)
+			if q.Limit > 0 && len(out) >= q.Limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+// RecordAudit добавляет запись с очередным номером.
+func (f *fakeEngine) RecordAudit(_ context.Context, rec ports.AuditRecord) (ports.AuditRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec.Seq = int64(len(f.audit)) + 1
+	f.audit = append(f.audit, rec)
+	return rec, nil
 }
