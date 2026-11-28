@@ -20,13 +20,18 @@ var ErrInvalidParameter = errors.New("policy: invalid parameter")
 
 // Validate проверяет политику p для варианта маршрута pattern. Включённый
 // критерий без КП - ошибка настройки, а не автоматическое выполнение.
+// Настройки привязки с учётом прогресса и скорость автобуса не могут быть
+// отрицательными (ноль - значение по умолчанию); режим подтверждения схода -
+// пустой, OBSERVED_SPAN или ESTIMATED_DURATION.
 func Validate(p domain.Policy, pattern domain.RoutePattern) error {
 	if !p.CheckpointEnabled && !p.StopEnabled {
 		return ErrBothCriteriaDisabled
 	}
 	if p.StopMinPct < 0 || p.StopMinPct > 100 || p.StopRadiusM <= 0 || p.TraceThresholdM <= 0 ||
 		p.EarlyToleranceS < 0 || p.LateToleranceS < 0 || p.TraceHoldS < 0 || p.ObservationGapS <= 0 ||
-		(p.Combine != domain.CombineOR && p.Combine != domain.CombineAND) {
+		(p.Combine != domain.CombineOR && p.Combine != domain.CombineAND) ||
+		p.VehicleMaxKmh < 0 || p.TraceBacktrackM < 0 || p.TraceSkipToleranceM < 0 ||
+		(p.TraceConfirmMode != "" && p.TraceConfirmMode != domain.ConfirmObservedSpan && p.TraceConfirmMode != domain.ConfirmEstimatedDuration) {
 		return ErrInvalidParameter
 	}
 	if p.CheckpointEnabled {

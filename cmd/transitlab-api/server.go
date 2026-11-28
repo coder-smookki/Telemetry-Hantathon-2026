@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -32,15 +33,27 @@ type storeSet struct {
 // обслуживает запросы до отмены ctx. Если ready не nil, в него один раз
 // передаётся фактический адрес слушателя после начала приёма соединений.
 // Периодически (cfg.AdvanceEvery) и один раз при запуске вызывает
-// engine.Advance с текущим временем. При постоянных хранилищах перед
+// engine.Advance с текущим временем: рейсы переходят в FINISHED по плану,
+// ТС без данных получают признак stale. При постоянных хранилищах перед
 // запуском сначала переводит в FINISHED рейсы, завершённые по плану (чтобы
 // перезапуск не создавал ревизий IN_PROGRESS для уже завершённых рейсов),
 // затем пересчитывает все рейсы плана по сохранённой истории. После
 // отмены ctx закрывает соединения WebSocket и завершает HTTP-сервер в
-// пределах cfg.ShutdownTimeout. Ошибка возвращается при недопустимой
-// конфигурации, недоступном хранилище, занятом адресе и сбое сервера.
+// пределах cfg.ShutdownTimeout. В режиме приёма bus (cfg.IngestMode) пачки
+// публикуются в NATS JetStream, шаг по времени и пересчёт при запуске не
+// выполняются (их ведёт transitlab-ingest), а готовность включает
+// состояние соединения с NATS. С cfg.WebDir запросы вне API обслуживаются
+// файлами веб-клиента. Ошибка возвращается при недопустимой конфигурации,
+// недоступном хранилище или брокере, занятом адресе и сбое сервера.
 func run(ctx context.Context, cfg config, logger *slog.Logger, ready chan<- string) error {
+	if err := checkIngestMode(cfg); err != nil {
+		return err
+	}
 	plan, err := readPlan(cfg.PlanPath)
+	if err != nil {
+		return err
+	}
+	web, err := openWeb(cfg.WebDir)
 	if err != nil {
 		return err
 	}
@@ -73,11 +86,27 @@ func run(ctx context.Context, cfg config, logger *slog.Logger, ready chan<- stri
 	eng, err := engine.New(engine.Config{
 		TenantID: cfg.TenantID, Plan: plan, Policy: pol, Sources: sources, DevicePatterns: devices,
 		Ledger: stores.Ledger, Observations: stores.Observations, Revisions: stores.Revisions,
+		KinematicMarginS: cfg.KinematicMarginS,
 	})
 	if err != nil {
 		return err
 	}
-	if stores.Persistent {
+	var served ports.Engine = eng
+	readyCheck := stores.Ready
+	if cfg.IngestMode == ingestModeBus {
+		link, err := connectBus(ctx, cfg.NatsURL, cfg.TenantID)
+		if err != nil {
+			return err
+		}
+		defer link.close()
+		served = link.wrap(eng)
+		readyCheck = joinReady(stores.Ready, link.ready)
+		if cfg.AdvanceEvery > 0 {
+			logger.Info("bus mode: periodic advance is disabled, transitlab-ingest finishes trips", "advance_every", cfg.AdvanceEvery)
+		}
+		cfg.AdvanceEvery = 0
+	}
+	if stores.Persistent && cfg.IngestMode != ingestModeBus {
 		finished, err := eng.Advance(ctx, time.Now().UTC())
 		if err != nil {
 			return fmt.Errorf("advance after start: %w", err)
@@ -95,7 +124,7 @@ func run(ctx context.Context, cfg config, logger *slog.Logger, ready chan<- stri
 	}
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	defer cancelBase()
-	handler := api.New(eng, api.Options{Keys: keys, Ready: stores.Ready, BaseContext: baseCtx, Logger: logger})
+	handler := withWeb(api.New(served, api.Options{Keys: keys, Ready: readyCheck, BaseContext: baseCtx, Logger: logger}), web)
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return err
@@ -110,7 +139,8 @@ func run(ctx context.Context, cfg config, logger *slog.Logger, ready chan<- stri
 		advanceLoop(loopCtx, eng, cfg.AdvanceEvery, time.Now, logger)
 	}()
 	logger.Info("transitlab-api started", "listen", ln.Addr().String(), "plan", plan.PlanVersion, "trips", len(plan.Trips),
-		"store", stores.Kind, "threshold_m", pol.TraceThresholdM, "hold_s", pol.TraceHoldS, "keys", len(keys))
+		"store", stores.Kind, "ingest_mode", cmp.Or(cfg.IngestMode, ingestModeEngine), "web", web != nil,
+		"threshold_m", pol.TraceThresholdM, "hold_s", pol.TraceHoldS, "keys", len(keys))
 	if ready != nil {
 		ready <- ln.Addr().String()
 	}
@@ -137,7 +167,8 @@ func run(ctx context.Context, cfg config, logger *slog.Logger, ready chan<- stri
 
 // advanceLoop вызывает eng.Advance с моментом clock() сразу и затем каждые
 // every до отмены ctx; every <= 0 выключает вызовы. Ошибки и рейсы с новой
-// ревизией пишутся в журнал; ошибка не останавливает цикл.
+// ревизией пишутся в журнал; ошибка не останавливает цикл. Переход ТС в
+// stale ядро публикует подписчикам само.
 func advanceLoop(ctx context.Context, eng ports.Engine, every time.Duration, clock func() time.Time, logger *slog.Logger) {
 	if every <= 0 {
 		return

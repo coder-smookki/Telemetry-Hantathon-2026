@@ -134,8 +134,8 @@ func seedStream(eng *fakeEngine) {
 	eng.setPosition(pos("D1", 3))
 	eng.setPosition(pos("D2", 1))
 	eng.setPosition(ports.LivePosition{TenantID: "t2", DeviceID: "D9", Version: 7})
-	eng.trips = []ports.TripSummary{{TripID: "T1", PatternID: "P1", PlannedStart: testNow, Lifecycle: domain.LifecycleInProgress, Status: domain.StatusProvisional, Result: domain.TriUnknown, Revision: 1}}
-	eng.addVerdict(domain.Verdict{TripID: "T1", PatternID: "P1", Revision: 1, Lifecycle: domain.LifecycleInProgress, Status: domain.StatusProvisional, Result: domain.TriUnknown})
+	eng.trips = []ports.TripSummary{{TripID: "T1", TenantID: "t1", PatternID: "P1", PlannedStart: testNow, Lifecycle: domain.LifecycleInProgress, Status: domain.StatusProvisional, Result: domain.TriUnknown, Revision: 1}}
+	eng.addVerdict(domain.Verdict{TripID: "T1", TenantID: "t1", PatternID: "P1", Revision: 1, Lifecycle: domain.LifecycleInProgress, Status: domain.StatusProvisional, Result: domain.TriUnknown})
 }
 
 // TestWSSnapshotThenDeltas проверяет снимок при подключении, затем дельты в
@@ -169,8 +169,8 @@ func TestWSSnapshotThenDeltas(t *testing.T) {
 	eng.notify(t, positionNote(pos("D1", 2)))
 	eng.notify(t, ports.Notification{Kind: KindPositionDelta, DeviceID: "D9", Version: 8, Payload: ports.LivePosition{TenantID: "t2", DeviceID: "D9", Version: 8}})
 	eng.notify(t, positionNote(pos("D1", 4)))
-	eng.notify(t, ports.Notification{Kind: KindTripRevised, TripID: "T1", Version: 2, Payload: domain.Verdict{TripID: "T1", Revision: 2, Lifecycle: domain.LifecycleFinished, Status: domain.StatusFinal, Result: domain.TriFail, ReasonCodes: []string{domain.ReasonOffRoute}, EvaluatedAt: testNow}})
-	eng.notify(t, ports.Notification{Kind: KindTripRevised, TripID: "T1", Version: 1, Payload: ports.TripSummary{TripID: "T1", Revision: 1}})
+	eng.notify(t, ports.Notification{Kind: KindTripRevised, TripID: "T1", Version: 2, Payload: domain.Verdict{TripID: "T1", TenantID: "t1", Revision: 2, Lifecycle: domain.LifecycleFinished, Status: domain.StatusFinal, Result: domain.TriFail, ReasonCodes: []string{domain.ReasonOffRoute}, EvaluatedAt: testNow}})
+	eng.notify(t, ports.Notification{Kind: KindTripRevised, TripID: "T1", Version: 1, Payload: ports.TripSummary{TripID: "T1", TenantID: "t1", Revision: 1}})
 	eng.notify(t, ports.Notification{Kind: "unknown.kind"})
 	eng.setPosition(pos("D2", 6))
 	eng.notify(t, ports.Notification{Kind: KindPositionDelta, DeviceID: "D2", Version: 6})
@@ -215,7 +215,7 @@ func TestWSReconnectResume(t *testing.T) {
 	eng.setPosition(pos("D1", 6))
 	eng.notify(t, positionNote(pos("D1", 5)))
 	eng.notify(t, positionNote(pos("D1", 6)))
-	eng.addVerdict(domain.Verdict{TripID: "T1", Revision: 2, Lifecycle: domain.LifecycleFinished, Status: domain.StatusFinal, Result: domain.TriPass})
+	eng.addVerdict(domain.Verdict{TripID: "T1", TenantID: "t1", Revision: 2, Lifecycle: domain.LifecycleFinished, Status: domain.StatusFinal, Result: domain.TriPass})
 	eng.notify(t, ports.Notification{Kind: KindTripRevised, TripID: "T1", Version: 2})
 	env.waitSeq(t, 4)
 
@@ -363,8 +363,8 @@ func TestHubOverflowAndJournal(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	eng := newFakeEngine()
-	h := newHub(ctx, eng, func() time.Time { return testNow }, 4, 1)
-	sub, att, err := h.attach("")
+	h := newHub(ctx, eng, func() time.Time { return testNow }, 4, 1, nil)
+	sub, att, err := h.attach("", "t1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,14 +387,14 @@ func TestHubOverflowAndJournal(t *testing.T) {
 	h.publish(ports.Notification{Kind: KindPositionDelta, DeviceID: "D2", Version: 1})
 	h.publish(ports.Notification{Kind: KindPositionDelta, DeviceID: "D1", Version: 2})
 	h.mu.Lock()
-	devices, trips, known := h.changesSinceLocked(start)
+	devices, trips, known := h.changesSinceLocked(start, "t1")
 	h.mu.Unlock()
 	if !known || !cmp.Equal(devices, []string{"D1", "D2"}) || !cmp.Equal(trips, []string{"T1"}) {
 		t.Fatalf("changes = %v %v %v", devices, trips, known)
 	}
 	h.publish(ports.Notification{Kind: KindPositionDelta, DeviceID: "D3", Version: 1})
 	h.mu.Lock()
-	_, _, known = h.changesSinceLocked(start)
+	_, _, known = h.changesSinceLocked(start, "t1")
 	h.mu.Unlock()
 	if known {
 		t.Fatal("cursor older than the journal must be unknown")

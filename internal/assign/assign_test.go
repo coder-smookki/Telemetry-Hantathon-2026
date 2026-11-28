@@ -95,3 +95,40 @@ func TestAssignPatternSetsAndAmbiguity(t *testing.T) {
 		t.Fatalf("overlapping trips: %+v", got)
 	}
 }
+
+// TestNearWindows проверяет окрестности окон рейсов: момент попадает в
+// окрестность своего рейса и соседнего рейса того же устройства в пределах
+// запаса, момент вне окон - в окрестность ближайшего окна; рейс,
+// заявленный двумя устройствами, нулевое время и чужое устройство дают
+// пустой результат.
+func TestNearWindows(t *testing.T) {
+	p := domain.Plan{Trips: []domain.TripInstance{
+		trip("T1", "F", "BUS1", 0, 20),
+		trip("T2", "R", "BUS1", 40, 60),
+		trip("T3", "F", "BUS1", 180, 200),
+		trip("S1", "S", "", 0, 20),
+	}}
+	a := New(p, Config{EarlyToleranceS: 600, LateToleranceS: 900, DevicePatterns: map[string][]string{"BUS1": {"S"}, "BUS2": {"S"}}})
+	margin := 4 * time.Minute
+	tests := []struct {
+		device string
+		t      time.Time
+		want   string
+	}{
+		{"BUS1", at(10), "[T1]"},
+		{"BUS1", at(28), "[T1 T2]"},
+		{"BUS1", at(33), "[T1 T2]"},
+		{"BUS1", at(36), "[T2]"},
+		{"BUS1", at(78), "[T2]"},
+		{"BUS1", at(80), "[]"},
+		{"BUS1", at(166), "[T3]"},
+		{"BUS1", time.Time{}, "[]"},
+		{"BUS3", at(10), "[]"},
+	}
+	for _, tc := range tests {
+		got := fmt.Sprint(a.Near(tc.device, tc.t, margin))
+		if got != tc.want {
+			t.Errorf("Near(%s, %s) = %s, want %s", tc.device, tc.t.Format("15:04"), got, tc.want)
+		}
+	}
+}

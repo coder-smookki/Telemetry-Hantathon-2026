@@ -39,12 +39,15 @@ type SnapshotMessage struct {
 	Trips      []ports.TripSummary  `json:"trips"`
 }
 
-// PositionMessage - дельта live-положения ТС (type = position.delta).
-// Version не убывает для устройства в пределах соединения; повтор той же
-// версии не отправляется.
+// PositionMessage - дельта live-записи ТС (type = position.delta): новое
+// положение или смена признака Stale. Version не убывает для устройства в
+// пределах соединения; повтор той же версии не отправляется. Seq - номер
+// уведомления ядра (ports.Notification.Seq); у сообщений досылки и сверки
+// он не задан.
 type PositionMessage struct {
 	Type     string             `json:"type"`
 	Cursor   string             `json:"cursor"`
+	Seq      uint64             `json:"seq,omitempty"`
 	DeviceID string             `json:"device_id"`
 	Version  int64              `json:"version"`
 	Position ports.LivePosition `json:"position"`
@@ -65,11 +68,13 @@ type TripDelta struct {
 
 // TripMessage - уведомление о новой ревизии рейса (type = trip.revised).
 // Version - номер ревизии; он не убывает для рейса в пределах соединения.
-// Клиент обновляет строку списка по Trip и перечитывает карточку и историю
-// через GET /api/v1/trips/{id}.
+// Seq - номер уведомления ядра, как в PositionMessage. Клиент обновляет
+// строку списка по Trip и перечитывает карточку и историю через
+// GET /api/v1/trips/{id}.
 type TripMessage struct {
 	Type    string    `json:"type"`
 	Cursor  string    `json:"cursor"`
+	Seq     uint64    `json:"seq,omitempty"`
 	TripID  string    `json:"trip_id"`
 	Version int64     `json:"version"`
 	Trip    TripDelta `json:"trip"`
@@ -99,11 +104,12 @@ type session struct {
 // handleWS обслуживает поток изменений. Без курсора клиент получает снимок,
 // с известным курсором - текущее состояние изменённых после курсора
 // сущностей и сообщение resumed, с неизвестным - снимок с resync = true.
-// Далее передаются дельты position.delta и trip.revised. Недоступная
-// подписка на ядро - 503 STREAM_UNAVAILABLE до установления соединения.
+// Далее передаются дельты position.delta и trip.revised. Все сообщения
+// содержат только данные арендатора ключа. Недоступная подписка на ядро -
+// 503 STREAM_UNAVAILABLE до установления соединения.
 func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 	k, _ := keyFrom(r.Context())
-	sub, att, err := s.hub.attach(r.URL.Query().Get("cursor"))
+	sub, att, err := s.hub.attach(r.URL.Query().Get("cursor"), k.TenantID)
 	if err != nil {
 		s.log.Error("api: subscribe failed", "error", err)
 		writeError(w, http.StatusServiceUnavailable, CodeStreamUnavailable, "change stream is unavailable")
@@ -138,8 +144,9 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 // run отправляет начальное состояние по att и затем дельты из очереди
 // подписчика до закрытия соединения, остановки потока или ошибки записи.
-// При переполнении очереди отправляет новый снимок с resync = true; с
-// периодом WSReconcileInterval сверяет отправленное состояние с ядром.
+// При переполнении очереди или пропуске уведомлений ядра отправляет новый
+// снимок с resync = true; с периодом WSReconcileInterval сверяет
+// отправленное состояние с ядром.
 func (ss *session) run(ctx context.Context, att attachment) error {
 	var err error
 	if att.resumed {
@@ -213,7 +220,7 @@ func (ss *session) snapshot(ctx context.Context, cursor string, resync bool) err
 		}
 		ss.positions[own[i].DeviceID] = own[i]
 	}
-	list := slices.Clone(trips)
+	list := tenantTrips(trips, ss.tenantID)
 	for i, t := range list {
 		if prev, ok := ss.trips[t.TripID]; ok && prev.Revision > t.Revision {
 			list[i] = applyTripDelta(t, prev)
@@ -253,7 +260,7 @@ func (ss *session) resume(ctx context.Context, att attachment) error {
 		if !ok || (pos.TenantID != "" && pos.TenantID != ss.tenantID) {
 			continue
 		}
-		if err := ss.sendPosition(ctx, att.from, pos); err != nil {
+		if err := ss.sendPosition(ctx, att.from, 0, pos); err != nil {
 			return err
 		}
 	}
@@ -262,10 +269,10 @@ func (ss *session) resume(ctx context.Context, att attachment) error {
 		if err != nil {
 			return err
 		}
-		if !ok {
+		if !ok || v.TenantID != ss.tenantID {
 			continue
 		}
-		if err := ss.sendTrip(ctx, att.from, deltaFromVerdict(v)); err != nil {
+		if err := ss.sendTrip(ctx, att.from, 0, deltaFromVerdict(v)); err != nil {
 			return err
 		}
 	}
@@ -293,22 +300,23 @@ func (ss *session) reconcile(ctx context.Context) error {
 		return nil
 	}
 	for _, p := range tenantFleet(fleet, ss.tenantID) {
-		if err := ss.sendPosition(ctx, ss.cursor, p); err != nil {
+		if err := ss.sendPosition(ctx, ss.cursor, 0, p); err != nil {
 			return err
 		}
 	}
-	trips = slices.Clone(trips)
+	trips = tenantTrips(trips, ss.tenantID)
 	slices.SortFunc(trips, compareTrips)
 	for _, t := range trips {
-		if err := ss.sendTrip(ctx, ss.cursor, deltaFromSummary(t)); err != nil {
+		if err := ss.sendTrip(ctx, ss.cursor, 0, deltaFromSummary(t)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// deliver отправляет дельту по уведомлению ev; уведомления неизвестного
-// вида, чужого арендатора и с устаревшей версией пропускаются.
+// deliver отправляет дельту по уведомлению ev с номером уведомления ядра;
+// уведомления неизвестного вида, чужого арендатора и с устаревшей версией
+// пропускаются.
 func (ss *session) deliver(ctx context.Context, ev hubEvent) error {
 	cursor := formatCursor(ss.sub.epoch, ev.seq)
 	ss.cursor = cursor
@@ -320,20 +328,38 @@ func (ss *session) deliver(ctx context.Context, ev hubEvent) error {
 		if err != nil || !ok {
 			return err
 		}
-		return ss.sendPosition(ctx, cursor, pos)
+		return ss.sendPosition(ctx, cursor, ev.n.Seq, pos)
 	case KindTripRevised:
 		d, ok, err := ss.resolveTrip(ectx, ev.n)
 		if err != nil || !ok {
 			return err
 		}
-		return ss.sendTrip(ctx, cursor, d)
+		return ss.sendTrip(ctx, cursor, ev.n.Seq, d)
 	}
 	return nil
 }
 
-// resolvePosition извлекает положение из уведомления n. Положение с
-// арендатором берётся из полезной нагрузки (чужой арендатор - пропуск);
-// иначе положение читается у ядра по арендатору соединения.
+// sameTenant сообщает, допускают ли метки арендатора tenants (пустые
+// пропускаются) передачу данных арендатору want: каждая непустая метка
+// должна совпадать с want. known = false, если непустых меток нет и
+// арендатора нужно узнать у ядра.
+func sameTenant(want string, tenants ...string) (ok, known bool) {
+	for _, t := range tenants {
+		if t == "" {
+			continue
+		}
+		if t != want {
+			return false, true
+		}
+		known = true
+	}
+	return true, known
+}
+
+// resolvePosition извлекает положение из уведомления n. Уведомление или
+// положение с другим арендатором пропускается; положение без арендатора
+// читается у ядра по арендатору соединения, поэтому соединение получает
+// только свои данные.
 func (ss *session) resolvePosition(ctx context.Context, n ports.Notification) (ports.LivePosition, bool, error) {
 	var pos ports.LivePosition
 	have := false
@@ -345,10 +371,11 @@ func (ss *session) resolvePosition(ctx context.Context, n ports.Notification) (p
 			pos, have = *p, true
 		}
 	}
-	if have && pos.TenantID != "" {
-		if pos.TenantID != ss.tenantID {
-			return pos, false, nil
-		}
+	allowed, known := sameTenant(ss.tenantID, n.TenantID, pos.TenantID)
+	if !allowed {
+		return pos, false, nil
+	}
+	if have && known && pos.TenantID != "" {
 		if pos.DeviceID == "" {
 			pos.DeviceID = n.DeviceID
 		}
@@ -357,10 +384,11 @@ func (ss *session) resolvePosition(ctx context.Context, n ports.Notification) (p
 		}
 		return pos, pos.DeviceID != "", nil
 	}
-	if n.DeviceID == "" {
+	id := cmp.Or(pos.DeviceID, n.DeviceID)
+	if id == "" {
 		return pos, false, nil
 	}
-	live, ok, err := ss.srv.engine.Live(ctx, ss.tenantID, n.DeviceID)
+	live, ok, err := ss.srv.engine.Live(ctx, ss.tenantID, id)
 	if err != nil || !ok {
 		return live, false, err
 	}
@@ -372,55 +400,69 @@ func (ss *session) resolvePosition(ctx context.Context, n ports.Notification) (p
 
 // resolveTrip извлекает изменяемые поля рейса из уведомления n: из
 // вердикта или сводки в полезной нагрузке, иначе из последней ревизии ядра.
+// Уведомление, вердикт или сводка с другим арендатором пропускаются; если
+// арендатор нигде не указан, он берётся из ревизии ядра, а рейс без
+// арендатора не передаётся.
 func (ss *session) resolveTrip(ctx context.Context, n ports.Notification) (TripDelta, bool, error) {
 	var d TripDelta
 	have := false
+	payloadTenant := ""
 	switch p := n.Payload.(type) {
 	case domain.Verdict:
-		d, have = deltaFromVerdict(p), true
+		d, have, payloadTenant = deltaFromVerdict(p), true, p.TenantID
 	case *domain.Verdict:
 		if p != nil {
-			d, have = deltaFromVerdict(*p), true
+			d, have, payloadTenant = deltaFromVerdict(*p), true, p.TenantID
 		}
 	case ports.TripSummary:
-		d, have = deltaFromSummary(p), true
+		d, have, payloadTenant = deltaFromSummary(p), true, p.TenantID
 	case *ports.TripSummary:
 		if p != nil {
-			d, have = deltaFromSummary(*p), true
+			d, have, payloadTenant = deltaFromSummary(*p), true, p.TenantID
 		}
 	}
-	if !have {
-		if n.TripID == "" {
+	allowed, known := sameTenant(ss.tenantID, n.TenantID, payloadTenant)
+	if !allowed {
+		return d, false, nil
+	}
+	id := cmp.Or(d.TripID, n.TripID)
+	if !have || !known {
+		if id == "" {
 			return d, false, nil
 		}
-		v, ok, err := ss.srv.engine.Trip(ctx, n.TripID)
+		v, ok, err := ss.srv.engine.Trip(ctx, id)
 		if err != nil || !ok {
 			return d, false, err
 		}
-		d = deltaFromVerdict(v)
+		if v.TenantID != ss.tenantID {
+			return d, false, nil
+		}
+		if !have {
+			d = deltaFromVerdict(v)
+		}
 	}
-	if d.TripID == "" {
-		d.TripID = n.TripID
-	}
+	d.TripID = id
 	if d.Revision == 0 {
 		d.Revision = int(n.Version)
 	}
 	return d, d.TripID != "", nil
 }
 
-// sendPosition отправляет положение pos с курсором cursor, если его версия
-// больше последней отправленной для устройства.
-func (ss *session) sendPosition(ctx context.Context, cursor string, pos ports.LivePosition) error {
+// sendPosition отправляет положение pos с курсором cursor и номером
+// уведомления ядра seq (0 - не задан), если его версия больше последней
+// отправленной для устройства.
+func (ss *session) sendPosition(ctx context.Context, cursor string, seq uint64, pos ports.LivePosition) error {
 	if prev, ok := ss.positions[pos.DeviceID]; ok && pos.Version <= prev.Version {
 		return nil
 	}
 	ss.positions[pos.DeviceID] = pos
-	return ss.write(ctx, PositionMessage{Type: KindPositionDelta, Cursor: cursor, DeviceID: pos.DeviceID, Version: pos.Version, Position: pos})
+	return ss.write(ctx, PositionMessage{Type: KindPositionDelta, Cursor: cursor, Seq: seq, DeviceID: pos.DeviceID, Version: pos.Version, Position: pos})
 }
 
-// sendTrip отправляет изменения рейса d с курсором cursor, если номер
-// ревизии больше последнего отправленного для рейса.
-func (ss *session) sendTrip(ctx context.Context, cursor string, d TripDelta) error {
+// sendTrip отправляет изменения рейса d с курсором cursor и номером
+// уведомления ядра seq (0 - не задан), если номер ревизии больше
+// последнего отправленного для рейса.
+func (ss *session) sendTrip(ctx context.Context, cursor string, seq uint64, d TripDelta) error {
 	if prev, ok := ss.trips[d.TripID]; ok && d.Revision <= prev.Revision {
 		return nil
 	}
@@ -428,7 +470,7 @@ func (ss *session) sendTrip(ctx context.Context, cursor string, d TripDelta) err
 		d.ReasonCodes = []string{}
 	}
 	ss.trips[d.TripID] = d
-	return ss.write(ctx, TripMessage{Type: KindTripRevised, Cursor: cursor, TripID: d.TripID, Version: int64(d.Revision), Trip: d})
+	return ss.write(ctx, TripMessage{Type: KindTripRevised, Cursor: cursor, Seq: seq, TripID: d.TripID, Version: int64(d.Revision), Trip: d})
 }
 
 // write отправляет v как JSON-сообщение со сроком WSWriteTimeout.

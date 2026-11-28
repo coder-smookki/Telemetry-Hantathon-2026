@@ -18,19 +18,21 @@ const QueryAPIKey = "api_key"
 // permission - действие, на которое проверяется роль ключа.
 type permission string
 
-// Действия API: чтение рейсов, ТС и потока изменений; приём телематики;
-// завершение рейсов по плановому времени.
+// Действия API: чтение рейсов, ТС, потерь связи и потока изменений; приём
+// телематики; завершение рейсов по плановому времени; разбор наблюдений,
+// не назначенных рейсам.
 const (
 	permRead    permission = "read"
 	permIngest  permission = "ingest"
 	permAdvance permission = "advance"
+	permReview  permission = "review"
 )
 
 // rolePermissions - матрица разрешений ролей. Отсутствующая пара роль -
 // действие означает запрет.
 var rolePermissions = map[Role]map[permission]bool{
 	RoleViewer:     {permRead: true},
-	RoleDispatcher: {permRead: true, permIngest: true, permAdvance: true},
+	RoleDispatcher: {permRead: true, permIngest: true, permAdvance: true, permReview: true},
 	RoleIngest:     {permIngest: true},
 }
 

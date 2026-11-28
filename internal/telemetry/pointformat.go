@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"transitlab/internal/domain"
 )
@@ -78,8 +80,11 @@ func ParsePointJSON(payload []byte, opt PointOptions) (ParsedPoint, error) {
 		return ParsedPoint{}, fmt.Errorf("%w: %v", ErrPointFormat, err)
 	}
 	device := strings.TrimSpace(w.VehicleID)
-	if device == "" {
-		return ParsedPoint{}, fmt.Errorf("%w: empty vehicle_id", ErrPointFormat)
+	if !validIdent(device) {
+		return ParsedPoint{}, fmt.Errorf("%w: vehicle_id must be 1-%d bytes of UTF-8 without control characters", ErrPointFormat, MaxIdentBytes)
+	}
+	if w.EventID != nil && strings.TrimSpace(*w.EventID) != "" && !validIdent(strings.TrimSpace(*w.EventID)) {
+		return ParsedPoint{}, fmt.Errorf("%w: event_id must be 1-%d bytes of UTF-8 without control characters", ErrPointFormat, MaxIdentBytes)
 	}
 	raw := RawPoint{
 		DeviceID:  device,
@@ -168,6 +173,9 @@ func ParseCtrlRow(payload []byte, opt PointOptions) (ParsedPoint, error) {
 	if vals["DeviceCode"] == "" || vals["DeviceCode"] == "DeviceCode" {
 		return ParsedPoint{}, fmt.Errorf("%w: empty DeviceCode", ErrPointFormat)
 	}
+	if !validIdent(vals["DeviceCode"]) {
+		return ParsedPoint{}, fmt.Errorf("%w: DeviceCode must be 1-%d bytes of UTF-8 without control characters", ErrPointFormat, MaxIdentBytes)
+	}
 	raw := RawPoint{
 		DeviceID: vals["DeviceCode"],
 		Lat:      vals["Latitude"],
@@ -180,6 +188,26 @@ func ParseCtrlRow(payload []byte, opt PointOptions) (ParsedPoint, error) {
 	flagFuture(&obs, opt.ReceivedAt, opt.Policy.FutureToleranceS)
 	digest := sha256.Sum256([]byte(strings.Join([]string{raw.DeviceID, raw.TimeRaw, raw.Lat, raw.Lon, raw.SpeedKmh, raw.Course}, "\x1f")))
 	return ParsedPoint{Observation: obs, PayloadSHA256: hex.EncodeToString(digest[:])}, nil
+}
+
+// MaxIdentBytes - наибольшая длина идентификатора устройства и события
+// источника в байтах: длиннее не помещается в индексы хранилища и в
+// заголовки брокера.
+const MaxIdentBytes = 128
+
+// validIdent сообщает, пригоден ли s как идентификатор устройства или
+// события: от 1 до MaxIdentBytes байт корректного UTF-8 без управляющих
+// символов (нулевой байт PostgreSQL не принимает в тексте).
+func validIdent(s string) bool {
+	if s == "" || len(s) > MaxIdentBytes || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
 
 // numberText приводит числовое поле JSON к канонической строке: число или

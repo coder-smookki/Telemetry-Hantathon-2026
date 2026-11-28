@@ -10,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	"transitlab/internal/domain"
 	"transitlab/internal/ports"
 )
 
@@ -18,6 +19,14 @@ import (
 type VehicleList struct {
 	Items      []ports.LivePosition `json:"items"`
 	ServerTime time.Time            `json:"server_time"`
+}
+
+// OutageList - интервалы потери связи ТС (LINK_OUTAGE по времени приёма)
+// по возрастанию начала и время сервера.
+type OutageList struct {
+	DeviceID   string         `json:"device_id"`
+	Items      []domain.Event `json:"items"`
+	ServerTime time.Time      `json:"server_time"`
 }
 
 // AdvanceRequest - запрос перевода рейсов в FINISHED по плановому окончанию.
@@ -90,11 +99,46 @@ func (s *server) handleLive(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, pos)
 }
 
+// handleOutages отдаёт интервалы потери связи ТС арендатора ключа. ТС без
+// интервалов и без live-положения у арендатора ключа (в том числе ТС
+// другого арендатора) - 404 VEHICLE_NOT_FOUND, некорректное экранирование
+// идентификатора - 400 INVALID_PARAMETER.
+func (s *server) handleOutages(w http.ResponseWriter, r *http.Request) {
+	k, _ := keyFrom(r.Context())
+	id, valid := unescapedParam(r, "deviceID")
+	if !valid {
+		writeError(w, http.StatusBadRequest, CodeInvalidParameter, "device id is not valid percent-encoding")
+		return
+	}
+	items, err := s.engine.LinkOutages(r.Context(), k.TenantID, id)
+	if err != nil {
+		s.engineError(w, "link outages", err)
+		return
+	}
+	if len(items) == 0 {
+		pos, ok, err := s.engine.Live(r.Context(), k.TenantID, id)
+		if err != nil {
+			s.engineError(w, "live", err)
+			return
+		}
+		if !ok || (pos.TenantID != "" && pos.TenantID != k.TenantID) {
+			writeError(w, http.StatusNotFound, CodeVehicleNotFound, "vehicle not found")
+			return
+		}
+		items = []domain.Event{}
+	}
+	writeJSON(w, http.StatusOK, OutageList{DeviceID: id, Items: items, ServerTime: s.opts.Now().UTC()})
+}
+
 // handleAdvance переводит рейсы в FINISHED по плановому окончанию на момент
 // as_of (по умолчанию - текущее время сервера) через ports.Engine.Advance.
-// Пустое тело допускается; неизвестные поля, некорректный JSON и момент в
-// будущем - 400.
+// В ответе перечислены только рейсы арендатора ключа: моменты в будущем
+// запрещены, поэтому вызов не опережает периодическое завершение рейсов,
+// но идентификаторы рейсов других арендаторов не раскрываются. Пустое тело
+// допускается; неизвестные поля, некорректный JSON и момент в будущем -
+// 400.
 func (s *server) handleAdvance(w http.ResponseWriter, r *http.Request) {
+	k, _ := keyFrom(r.Context())
 	var req AdvanceRequest
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAdvanceBody))
 	dec.DisallowUnknownFields()
@@ -116,10 +160,24 @@ func (s *server) handleAdvance(w http.ResponseWriter, r *http.Request) {
 		s.engineError(w, "advance", err)
 		return
 	}
-	if revised == nil {
-		revised = []string{}
+	own := []string{}
+	if len(revised) > 0 {
+		trips, err := s.engine.Trips(r.Context())
+		if err != nil {
+			s.engineError(w, "trips", err)
+			return
+		}
+		mine := map[string]bool{}
+		for _, t := range tenantTrips(trips, k.TenantID) {
+			mine[t.TripID] = true
+		}
+		for _, id := range revised {
+			if mine[id] {
+				own = append(own, id)
+			}
+		}
 	}
-	writeJSON(w, http.StatusOK, AdvanceResult{AsOf: asOf, Revised: revised})
+	writeJSON(w, http.StatusOK, AdvanceResult{AsOf: asOf, Revised: own})
 }
 
 // handleHealthz отвечает 200, пока процесс обслуживает запросы.

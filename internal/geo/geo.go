@@ -7,6 +7,7 @@ package geo
 import (
 	"errors"
 	"math"
+	"sort"
 
 	"transitlab/internal/domain"
 )
@@ -143,27 +144,10 @@ func (l *Polyline) LocateWithin(pt domain.LatLon, fromM, toM float64) (Location,
 	px, py := l.proj.Forward(pt)
 	best := Location{DistanceM: math.Inf(1)}
 	var bx, by float64
-	for i := 0; i < len(l.xs)-1; i++ {
-		s0, s1 := l.cum[i], l.cum[i+1]
-		if s1 < fromM || s0 > toM {
-			continue
-		}
-		segLen := s1 - s0
-		tMin, tMax := 0.0, 1.0
-		if segLen > 0 {
-			tMin = math.Max(0, (fromM-s0)/segLen)
-			tMax = math.Min(1, (toM-s0)/segLen)
-		}
-		dx, dy := l.xs[i+1]-l.xs[i], l.ys[i+1]-l.ys[i]
-		t := 0.0
-		if d2 := dx*dx + dy*dy; d2 > 0 {
-			t = ((px-l.xs[i])*dx + (py-l.ys[i])*dy) / d2
-		}
-		t = math.Min(math.Max(t, tMin), tMax)
-		cx, cy := l.xs[i]+t*dx, l.ys[i]+t*dy
-		if d := math.Hypot(px-cx, py-cy); d < best.DistanceM {
-			best = Location{DistanceM: d, AlongM: s0 + t*segLen, Segment: i}
-			bx, by = cx, cy
+	for i := l.firstSegment(fromM); i < len(l.xs)-1 && l.cum[i] <= toM; i++ {
+		loc, cx, cy := l.project(i, px, py, fromM, toM)
+		if loc.DistanceM < best.DistanceM {
+			best, bx, by = loc, cx, cy
 		}
 	}
 	if math.IsInf(best.DistanceM, 1) {
@@ -171,6 +155,90 @@ func (l *Polyline) LocateWithin(pt domain.LatLon, fromM, toM float64) (Location,
 	}
 	best.Snapped = l.proj.Inverse(bx, by)
 	return best, true
+}
+
+// Candidates возвращает места участка ломаной [fromM, toM], где расстояние
+// до точки pt имеет локальный минимум не больше radiusM: по одному месту на
+// каждую ветвь трассы, проходящую рядом с точкой (повторные участки, петли,
+// встречные проходы по одной улице), и ближайшее к точке место участка (как
+// LocateWithin; DistanceM = +Inf, если участок пуст). Места ближе mergeM друг
+// к другу вдоль ломаной объединяются в ближайшее. Кандидаты упорядочены по
+// AlongM.
+func (l *Polyline) Candidates(pt domain.LatLon, fromM, toM, radiusM, mergeM float64) ([]Location, Location) {
+	nearest := Location{DistanceM: math.Inf(1)}
+	fromM = math.Max(0, fromM)
+	toM = math.Min(l.Length(), toM)
+	if toM < fromM {
+		return nil, nearest
+	}
+	px, py := l.proj.Forward(pt)
+	var out []Location
+	var nx, ny float64
+	prevD := math.Inf(1)
+	var pend Location
+	var pendX, pendY float64
+	pending := false
+	accept := func() {
+		pend.Snapped = l.proj.Inverse(pendX, pendY)
+		if n := len(out); n > 0 && pend.AlongM-out[n-1].AlongM < mergeM {
+			if pend.DistanceM < out[n-1].DistanceM {
+				out[n-1] = pend
+			}
+			return
+		}
+		out = append(out, pend)
+	}
+	for i := l.firstSegment(fromM); i < len(l.xs)-1 && l.cum[i] <= toM; i++ {
+		loc, cx, cy := l.project(i, px, py, fromM, toM)
+		d := loc.DistanceM
+		if d < nearest.DistanceM {
+			nearest, nx, ny = loc, cx, cy
+		}
+		if pending && d < pend.DistanceM {
+			pending = false
+		}
+		if pending {
+			accept()
+			pending = false
+		}
+		if d <= radiusM && d < prevD {
+			pend, pendX, pendY, pending = loc, cx, cy, true
+		}
+		prevD = d
+	}
+	if pending {
+		accept()
+	}
+	if !math.IsInf(nearest.DistanceM, 1) {
+		nearest.Snapped = l.proj.Inverse(nx, ny)
+	}
+	return out, nearest
+}
+
+// firstSegment возвращает индекс первого сегмента, конец которого лежит не
+// ближе fromM от начала ломаной.
+func (l *Polyline) firstSegment(fromM float64) int {
+	return sort.Search(len(l.cum)-1, func(i int) bool { return l.cum[i+1] >= fromM })
+}
+
+// project возвращает ближайшее к точке (px, py) место сегмента i,
+// ограниченного участком [fromM, toM], и его метрические координаты.
+func (l *Polyline) project(i int, px, py, fromM, toM float64) (Location, float64, float64) {
+	s0, s1 := l.cum[i], l.cum[i+1]
+	segLen := s1 - s0
+	tMin, tMax := 0.0, 1.0
+	if segLen > 0 {
+		tMin = math.Max(0, (fromM-s0)/segLen)
+		tMax = math.Min(1, (toM-s0)/segLen)
+	}
+	dx, dy := l.xs[i+1]-l.xs[i], l.ys[i+1]-l.ys[i]
+	t := 0.0
+	if d2 := dx*dx + dy*dy; d2 > 0 {
+		t = ((px-l.xs[i])*dx + (py-l.ys[i])*dy) / d2
+	}
+	t = math.Min(math.Max(t, tMin), tMax)
+	cx, cy := l.xs[i]+t*dx, l.ys[i]+t*dy
+	return Location{DistanceM: math.Hypot(px-cx, py-cy), AlongM: s0 + t*segLen, Segment: i}, cx, cy
 }
 
 // PointAt возвращает точку ломаной на расстоянии alongM метров от начала.

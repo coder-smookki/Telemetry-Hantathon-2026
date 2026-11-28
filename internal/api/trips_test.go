@@ -1,8 +1,10 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -21,11 +23,11 @@ import (
 func sampleTrips() []ports.TripSummary {
 	at := func(m int) time.Time { return testNow.Add(time.Duration(m) * time.Minute) }
 	return []ports.TripSummary{
-		{TripID: "T5", PlannedStart: at(40), Lifecycle: domain.LifecycleScheduled, Status: domain.StatusProvisional, Result: domain.TriUnknown},
-		{TripID: "T3", PlannedStart: at(10), Lifecycle: domain.LifecycleFinished, Status: domain.StatusFinal, Result: domain.TriFail, ReasonCodes: []string{domain.ReasonInsufficientEvidence}},
-		{TripID: "T1", PlannedStart: at(0), Lifecycle: domain.LifecycleFinished, Status: domain.StatusFinal, Result: domain.TriPass},
-		{TripID: "T2", PlannedStart: at(10), Lifecycle: domain.LifecycleInProgress, Status: domain.StatusProvisional, Result: domain.TriUnknown},
-		{TripID: "T4", PlannedStart: at(20), Lifecycle: domain.LifecycleFinished, Status: domain.StatusFinal, Result: domain.TriFail, ReasonCodes: []string{domain.ReasonOffRoute}},
+		{TripID: "T5", TenantID: "t1", PlannedStart: at(40), Lifecycle: domain.LifecycleScheduled, Status: domain.StatusProvisional, Result: domain.TriUnknown},
+		{TripID: "T3", TenantID: "t1", PlannedStart: at(10), Lifecycle: domain.LifecycleFinished, Status: domain.StatusFinal, Result: domain.TriFail, ReasonCodes: []string{domain.ReasonInsufficientEvidence}},
+		{TripID: "T1", TenantID: "t1", PlannedStart: at(0), Lifecycle: domain.LifecycleFinished, Status: domain.StatusFinal, Result: domain.TriPass},
+		{TripID: "T2", TenantID: "t1", PlannedStart: at(10), Lifecycle: domain.LifecycleInProgress, Status: domain.StatusProvisional, Result: domain.TriUnknown},
+		{TripID: "T4", TenantID: "t1", PlannedStart: at(20), Lifecycle: domain.LifecycleFinished, Status: domain.StatusFinal, Result: domain.TriFail, ReasonCodes: []string{domain.ReasonOffRoute}},
 	}
 }
 
@@ -200,14 +202,14 @@ func TestTripView(t *testing.T) {
 	watermark := testNow.Add(-time.Minute)
 	last := testNow.Add(-2 * time.Minute)
 	one := 1
-	eng.addVerdict(domain.Verdict{TripID: "T1", Revision: 1, Lifecycle: domain.LifecycleInProgress, Status: domain.StatusProvisional, Result: domain.TriUnknown, EvaluatedAt: testNow.Add(-time.Hour)})
+	eng.addVerdict(domain.Verdict{TripID: "T1", TenantID: "t1", Revision: 1, Lifecycle: domain.LifecycleInProgress, Status: domain.StatusProvisional, Result: domain.TriUnknown, EvaluatedAt: testNow.Add(-time.Hour)})
 	eng.addVerdict(domain.Verdict{
-		TripID: "T1", PatternID: "P1", Revision: 2, Supersedes: &one, ChangeReason: "late data",
+		TripID: "T1", TenantID: "t1", VehicleID: "BUS7", PatternID: "P1", Revision: 2, Supersedes: &one, ChangeReason: "late data",
 		Lifecycle: domain.LifecycleFinished, Status: domain.StatusFinal, Result: domain.TriFail,
 		ReasonCodes: []string{domain.ReasonInsufficientEvidence}, InputRevision: 42, InputWatermark: watermark,
 		EvaluatedAt: testNow, Coverage: domain.Coverage{TotalPoints: 10, LastEventTime: last, LastReceivedAt: testNow},
 	})
-	eng.addVerdict(domain.Verdict{TripID: "T9", Revision: 1, Lifecycle: domain.LifecycleScheduled})
+	eng.addVerdict(domain.Verdict{TripID: "T9", TenantID: "t1", Revision: 1, Lifecycle: domain.LifecycleScheduled})
 	h := newTestAPI(t, eng, nil)
 
 	rec := do(t, h, http.MethodGet, "/api/v1/trips/T1", keyViewer, "", "")
@@ -219,7 +221,7 @@ func TestTripView(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]any{
-		"trip_id": "T1", "lifecycle": "FINISHED", "status": "FINAL", "result": "FAIL", "revision": 2.0, "supersedes": 1.0,
+		"trip_id": "T1", "vehicle_id": "BUS7", "lifecycle": "FINISHED", "status": "FINAL", "result": "FAIL", "revision": 2.0, "supersedes": 1.0,
 		"evaluated_at": testNow.Format(time.RFC3339), "input_revision": 42.0, "input_watermark": watermark.Format(time.RFC3339),
 		"last_event_time": last.Format(time.RFC3339), "last_received_at": testNow.Format(time.RFC3339),
 	}
@@ -252,8 +254,8 @@ func TestTripView(t *testing.T) {
 // TestRevisions проверяет историю ревизий по возрастанию и 404.
 func TestRevisions(t *testing.T) {
 	eng := newFakeEngine()
-	eng.addVerdict(domain.Verdict{TripID: "T1", Revision: 2, Result: domain.TriFail})
-	eng.addVerdict(domain.Verdict{TripID: "T1", Revision: 1, Result: domain.TriPass})
+	eng.addVerdict(domain.Verdict{TripID: "T1", TenantID: "t1", Revision: 2, Result: domain.TriFail})
+	eng.addVerdict(domain.Verdict{TripID: "T1", TenantID: "t1", Revision: 1, Result: domain.TriPass})
 	h := newTestAPI(t, eng, nil)
 	rec := do(t, h, http.MethodGet, "/api/v1/trips/T1/revisions", keyViewer, "", "")
 	if rec.Code != http.StatusOK {
@@ -337,5 +339,22 @@ func TestAdvance(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), `"revised":[]`) {
 			t.Fatalf("%s: body = %s", c.body, rec.Body)
 		}
+	}
+}
+
+// TestAdvanceNotSupported проверяет ответ на шаг по времени ядра, которое
+// его не выполняет в своём режиме (режим брокера): 409 NOT_SUPPORTED, а не
+// 500 INTERNAL, и без записи ошибки в журнал.
+func TestAdvanceNotSupported(t *testing.T) {
+	eng := newFakeEngine()
+	eng.advanceErr = fmt.Errorf("%w: bus mode", ports.ErrNotSupported)
+	var logs bytes.Buffer
+	h := newTestAPI(t, eng, func(o *Options) { o.Logger = slog.New(slog.NewTextHandler(&logs, nil)) })
+	rec := do(t, h, http.MethodPost, "/api/v1/lifecycle/advance", keyDispatcher, MediaJSON, "")
+	if rec.Code != http.StatusConflict || decodeError(t, rec.Body.Bytes()).Code != CodeNotSupported {
+		t.Fatalf("status %d body %s, want 409 NOT_SUPPORTED", rec.Code, rec.Body)
+	}
+	if strings.Contains(logs.String(), "level=ERROR") {
+		t.Fatalf("expected refusal logged as an error: %s", logs.String())
 	}
 }

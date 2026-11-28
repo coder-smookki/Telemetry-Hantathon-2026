@@ -22,7 +22,8 @@ func CloneObservation(o domain.Observation) domain.Observation {
 }
 
 // CloneVerdict возвращает глубокую копию вердикта, включая причины
-// критериев, посещения остановок и нарушения.
+// критериев, посещения остановок, нарушения и доказательные события
+// (разрывы наблюдений, стоянки, события качества GPS).
 func CloneVerdict(v domain.Verdict) domain.Verdict {
 	v.Supersedes = clonePtr(v.Supersedes)
 	v.ReasonCodes = cloneStrings(v.ReasonCodes)
@@ -36,14 +37,24 @@ func CloneVerdict(v domain.Verdict) domain.Verdict {
 		}
 		v.Stops = stops
 	}
-	if v.Violations != nil {
-		ev := make([]domain.Event, len(v.Violations))
-		for i, e := range v.Violations {
-			ev[i] = CloneEvent(e)
-		}
-		v.Violations = ev
-	}
+	v.Violations = CloneEvents(v.Violations)
+	v.Gaps = CloneEvents(v.Gaps)
+	v.Dwells = CloneEvents(v.Dwells)
+	v.QualityEvents = CloneEvents(v.QualityEvents)
 	return v
+}
+
+// CloneEvents возвращает глубокую копию списка событий; nil остаётся nil,
+// пустой список - пустым.
+func CloneEvents(evs []domain.Event) []domain.Event {
+	if evs == nil {
+		return nil
+	}
+	out := make([]domain.Event, len(evs))
+	for i, e := range evs {
+		out[i] = CloneEvent(e)
+	}
+	return out
 }
 
 // CloneStopVisit возвращает глубокую копию результата посещения остановки.

@@ -10,6 +10,9 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"gopkg.in/yaml.v3"
+
+	"transitlab/internal/domain"
+	"transitlab/internal/ports"
 )
 
 // openAPIPath - путь к описанию API относительно каталога пакета.
@@ -34,7 +37,8 @@ var pathParam = regexp.MustCompile(`\{[^}]+\}`)
 
 // TestOpenAPICoversRoutes проверяет, что api/openapi.yaml - документ
 // OpenAPI 3.1, описывает ровно маршруты обработчика с теми же методами,
-// схему безопасности X-API-Key и все коды ошибок пакета.
+// схему безопасности X-API-Key, все коды ошибок пакета, все типы событий
+// контроля domain и исходы записей очереди разбора.
 func TestOpenAPICoversRoutes(t *testing.T) {
 	raw, err := os.ReadFile(openAPIPath)
 	if err != nil {
@@ -82,7 +86,7 @@ func TestOpenAPICoversRoutes(t *testing.T) {
 		CodeUnauthenticated, CodeForbidden, CodeSourceForbidden, CodeNotFound, CodeTripNotFound,
 		CodeVehicleNotFound, CodeMethodNotAllowed, CodeInvalidJSON, CodeInvalidCSV, CodeMissingColumn,
 		CodeEmptyBatch, CodeMissingSource, CodeInvalidParameter, CodeInvalidCursor, CodePayloadTooLarge,
-		CodeTooManyRecords, CodeUnsupportedMedia, CodeTimeout, CodeIngestUnavailable, CodeStreamUnavailable,
+		CodeTooManyRecords, CodeRecordTooLarge, CodeUnsupportedMedia, CodeTimeout, CodeIngestUnavailable, CodeStreamUnavailable, CodeNotSupported,
 		CodeNotReady, CodeInternal,
 	}
 	enum := doc.Components.Schemas["Error"].Properties["code"].Enum
@@ -90,5 +94,24 @@ func TestOpenAPICoversRoutes(t *testing.T) {
 	slices.Sort(enum)
 	if !slices.Equal(codes, enum) {
 		t.Errorf("Error.code enum %v differs from package codes %v", enum, codes)
+	}
+	events := []string{}
+	for _, e := range []domain.EventType{
+		domain.EventOffRoute, domain.EventMissedStop, domain.EventStopEarly, domain.EventStopLate,
+		domain.EventCheckpointMissed, domain.EventCheckpointEarly, domain.EventCheckpointLate,
+		domain.EventObservationGap, domain.EventLinkOutage, domain.EventPositionSpike, domain.EventSpeedInvalid,
+		domain.EventSpeedSuspect, domain.EventGrossPosition, domain.EventCoordInvalid, domain.EventLongDwell,
+	} {
+		events = append(events, string(e))
+	}
+	documentedEvents := doc.Components.Schemas["Event"].Properties["type"].Enum
+	slices.Sort(events)
+	slices.Sort(documentedEvents)
+	if !slices.Equal(events, documentedEvents) {
+		t.Errorf("Event.type enum %v differs from domain event types %v", documentedEvents, events)
+	}
+	outcomes := doc.Components.Schemas["ReviewItem"].Properties["outcome"].Enum
+	if !slices.Equal(outcomes, []string{ports.ReviewUnassigned, ports.ReviewAmbiguous}) {
+		t.Errorf("ReviewItem.outcome enum %v", outcomes)
 	}
 }

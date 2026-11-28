@@ -26,15 +26,17 @@ type TripPage struct {
 }
 
 // TripView - карточка рейса по последней ревизии вердикта (спецификация
-// 4.3, стр. 107): жизненный цикл, статус и итог, номер ревизии и
+// 4.3, стр. 107): ТС рейса, жизненный цикл, статус и итог, номер ревизии и
 // предыдущая ревизия, время расчёта, номер и водяной знак входных данных,
 // полнота, коды причин, время последнего наблюдения по времени измерения и
-// по времени приёма. Verdict - полная ревизия с критериями, остановками и
-// нарушениями. Неизвестные моменты времени передаются как null, а не как
-// нулевая дата.
+// по времени приёма. Verdict - полная ревизия с критериями, остановками,
+// нарушениями и доказательными событиями (разрывы наблюдений, критические
+// стоянки, события качества GPS). Неизвестные моменты времени передаются
+// как null, а не как нулевая дата.
 type TripView struct {
 	TripID         string               `json:"trip_id"`
 	PatternID      string               `json:"pattern_id"`
+	VehicleID      string               `json:"vehicle_id"`
 	Lifecycle      domain.Lifecycle     `json:"lifecycle"`
 	Status         domain.VerdictStatus `json:"status"`
 	Result         domain.Tri           `json:"result"`
@@ -79,12 +81,14 @@ var (
 	statusValues    = []string{string(domain.StatusProvisional), string(domain.StatusFinal)}
 )
 
-// handleTrips отдаёт страницу сводок рейсов. Параметры: lifecycle, result,
-// status (значения через запятую или повтором параметра), reason_code
-// (рейс содержит хотя бы один из кодов), limit (1..MaxPageSize, больше -
-// усекается) и cursor из next_cursor предыдущей страницы. Некорректные
-// параметры - 400 INVALID_PARAMETER, курсор - 400 INVALID_CURSOR.
+// handleTrips отдаёт страницу сводок рейсов арендатора ключа. Параметры:
+// lifecycle, result, status (значения через запятую или повтором
+// параметра), reason_code (рейс содержит хотя бы один из кодов), limit
+// (1..MaxPageSize, больше - усекается) и cursor из next_cursor предыдущей
+// страницы. Некорректные параметры - 400 INVALID_PARAMETER, курсор - 400
+// INVALID_CURSOR.
 func (s *server) handleTrips(w http.ResponseWriter, r *http.Request) {
+	k, _ := keyFrom(r.Context())
 	q := r.URL.Query()
 	f, rerr := parseTripFilter(q)
 	if rerr != nil {
@@ -106,7 +110,20 @@ func (s *server) handleTrips(w http.ResponseWriter, r *http.Request) {
 		s.engineError(w, "trips", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, paginateTrips(trips, f, after, limit))
+	writeJSON(w, http.StatusOK, paginateTrips(tenantTrips(trips, k.TenantID), f, after, limit))
+}
+
+// tenantTrips возвращает копии сводок рейсов арендатора tenantID в исходном
+// порядке; сводка без арендатора не принадлежит никому и не передаётся.
+// Результат не равен nil.
+func tenantTrips(trips []ports.TripSummary, tenantID string) []ports.TripSummary {
+	out := make([]ports.TripSummary, 0, len(trips))
+	for _, t := range trips {
+		if t.TenantID != "" && t.TenantID == tenantID {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // paginateTrips отбирает рейсы по фильтру f, сортирует по (плановое начало,
@@ -262,9 +279,11 @@ func unescapedParam(r *http.Request, name string) (string, bool) {
 }
 
 // handleTrip отдаёт карточку рейса по последней ревизии вердикта; рейс без
-// ревизий - 404 TRIP_NOT_FOUND, некорректное экранирование идентификатора -
-// 400 INVALID_PARAMETER.
+// ревизий или рейс другого арендатора - 404 TRIP_NOT_FOUND (существование
+// чужого рейса не раскрывается), некорректное экранирование
+// идентификатора - 400 INVALID_PARAMETER.
 func (s *server) handleTrip(w http.ResponseWriter, r *http.Request) {
+	k, _ := keyFrom(r.Context())
 	id, valid := unescapedParam(r, "tripID")
 	if !valid {
 		writeError(w, http.StatusBadRequest, CodeInvalidParameter, "trip id is not valid percent-encoding")
@@ -275,7 +294,7 @@ func (s *server) handleTrip(w http.ResponseWriter, r *http.Request) {
 		s.engineError(w, "trip", err)
 		return
 	}
-	if !ok {
+	if !ok || v.TenantID == "" || v.TenantID != k.TenantID {
 		writeError(w, http.StatusNotFound, CodeTripNotFound, "trip not found")
 		return
 	}
@@ -283,9 +302,11 @@ func (s *server) handleTrip(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleRevisions отдаёт все ревизии вердикта рейса по возрастанию номера;
-// рейс без ревизий - 404 TRIP_NOT_FOUND, некорректное экранирование
-// идентификатора - 400 INVALID_PARAMETER.
+// передаются только ревизии арендатора ключа. Рейс без таких ревизий - 404
+// TRIP_NOT_FOUND, некорректное экранирование идентификатора - 400
+// INVALID_PARAMETER.
 func (s *server) handleRevisions(w http.ResponseWriter, r *http.Request) {
+	k, _ := keyFrom(r.Context())
 	id, valid := unescapedParam(r, "tripID")
 	if !valid {
 		writeError(w, http.StatusBadRequest, CodeInvalidParameter, "trip id is not valid percent-encoding")
@@ -296,11 +317,13 @@ func (s *server) handleRevisions(w http.ResponseWriter, r *http.Request) {
 		s.engineError(w, "revisions", err)
 		return
 	}
+	items = slices.DeleteFunc(slices.Clone(items), func(v domain.Verdict) bool {
+		return v.TenantID == "" || v.TenantID != k.TenantID
+	})
 	if len(items) == 0 {
 		writeError(w, http.StatusNotFound, CodeTripNotFound, "trip not found")
 		return
 	}
-	items = slices.Clone(items)
 	slices.SortStableFunc(items, func(a, b domain.Verdict) int { return cmp.Compare(a.Revision, b.Revision) })
 	writeJSON(w, http.StatusOK, RevisionList{TripID: id, Items: items})
 }
@@ -314,6 +337,7 @@ func newTripView(v domain.Verdict) TripView {
 	return TripView{
 		TripID:         v.TripID,
 		PatternID:      v.PatternID,
+		VehicleID:      v.VehicleID,
 		Lifecycle:      v.Lifecycle,
 		Status:         v.Status,
 		Result:         v.Result,
