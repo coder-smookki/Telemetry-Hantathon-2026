@@ -4,21 +4,39 @@
  * числом; список зон с удалением после подтверждения. Сервер исключает
  * точки ГЛОНАСС/GPS внутри зоны и её интервала из доказательств схода, а
  * затронутые рейсы передаёт на решение диспетчера. Итоги действий -
- * всплывающие уведомления, подсказки к полям - у полей формы.
+ * всплывающие уведомления, подсказки к полям - у полей формы. Список зон
+ * делится вкладками по состоянию (действуют, запланированы, завершились) и
+ * выводится по страницам; из предложений системы сначала видны три.
  */
 import { useMemo, useState, type SyntheticEvent } from 'react';
 import { actionErrorMessage, validLatLon } from '../api/client';
 import type { InterferenceZone, ZoneSuggestion } from '../api/types';
 import { useLive, useSession } from '../app/context';
 import { useAsync } from '../app/useAsync';
+import { useLimit, usePaging } from '../app/useLimit';
 import { Icon } from '../components/Icon';
 import { MapCanvas, type MapMarker, type PolygonLayer } from '../components/MapCanvas';
 import { useToast } from '../components/Toasts';
-import { Card, Dialog, Empty, ErrorState, Loading, PageHeader, Tag } from '../components/ui';
+import { Card, Dialog, Empty, ErrorState, Loading, PageHeader, Pager, ShowMore, TabButtons, Tag } from '../components/ui';
 import { formatDateTime, formatDistance } from '../domain/format';
 import { toLngLat } from '../domain/geometry';
-import { ZONE_REASONS, circlePolygon, emptyZoneForm, suggestionForm, validateZone, zoneInput, zoneKindLabel, zoneState, zoneStateLabel, type ZoneErrors, type ZoneForm } from '../domain/zones';
+import { pageOf } from '../domain/paging';
+import { ZONE_REASONS, circlePolygon, emptyZoneForm, suggestionForm, validateZone, zoneInput, zoneKindLabel, zoneState, zoneStateLabel, type ZoneErrors, type ZoneForm, type ZoneState } from '../domain/zones';
 import { sortedFleet } from '../live/store';
+
+/** Вкладки списка зон по состоянию. */
+const STATE_TABS: { id: '' | ZoneState; label: string }[] = [
+  { id: '', label: 'Все' },
+  { id: 'active', label: 'Действуют' },
+  { id: 'upcoming', label: 'Запланированы' },
+  { id: 'expired', label: 'Завершились' },
+];
+
+/** Зон на странице списка. */
+const ZONES_PAGE = 10;
+
+/** Предложений системы, видимых сразу. */
+const SUGGESTIONS_STEP = 3;
 
 /** Экран зон помех. */
 export function ZonesScreen() {
@@ -33,6 +51,11 @@ export function ZonesScreen() {
   const [deleting, setDeleting] = useState(false);
   const list = useMemo(() => [...(zones.data?.items ?? [])].sort((a, b) => b.from.localeCompare(a.from)), [zones.data]);
   const suggestions = zones.data?.suggestions ?? [];
+  const [stateTab, setStateTab] = useState<'' | ZoneState>('');
+  const inTab = list.filter((z) => stateTab === '' || zoneState(z, now) === stateTab);
+  const paging = usePaging(stateTab, ZONES_PAGE);
+  const page = pageOf(inTab.length, paging.page, paging.size);
+  const [suggestLimit, moreSuggestions] = useLimit(SUGGESTIONS_STEP, String(suggestions.length));
   const draftLat = Number(form.lat.replace(',', '.'));
   const draftLon = Number(form.lon.replace(',', '.'));
   const draftRadius = Number(form.radius.replace(',', '.'));
@@ -147,7 +170,7 @@ export function ZonesScreen() {
             <Card title="Предложения системы: групповая подмена" titleId="zones-suggest-title" className="zones-layout__more">
               <p className="muted">Несколько ТС одновременно оказались в одной точке вдали от своих маршрутов. Пока диспетчер не подтвердит зону, предложение не влияет на решения.</p>
               <ul className="attention">
-                {suggestions.map((x, i) => (
+                {suggestions.slice(0, suggestLimit).map((x, i) => (
                   <li key={x.zone.id || String(i)} className="suggestion">
                     <span className="attention__icon attention__icon--warn" aria-hidden="true">
                       <Icon name="zone" />
@@ -173,13 +196,16 @@ export function ZonesScreen() {
                   </li>
                 ))}
               </ul>
+              <ShowMore shown={Math.min(suggestLimit, suggestions.length)} total={suggestions.length} step={SUGGESTIONS_STEP} onMore={moreSuggestions} noun={['предложения', 'предложений', 'предложений']} />
             </Card>
           ) : null}
           <Card title="Зоны" titleId="zones-list-title" className="zones-layout__more">
+            {list.length > 0 ? <TabButtons label="Состояние зон" value={stateTab} onChange={(id) => { setStateTab(id as '' | ZoneState); }} items={STATE_TABS.map((t) => ({ id: t.id, label: `${t.label} · ${String(t.id === '' ? list.length : list.filter((z) => zoneState(z, now) === t.id).length)}` }))} /> : null}
+            {list.length > 0 && inTab.length === 0 ? <Empty title="Таких зон нет" text="Выберите другую вкладку." icon="check" /> : null}
             {zones.loading ? <Loading text="Загружаем зоны помех" /> : null}
             {zones.error && !zones.data ? <ErrorState error={zones.error} onRetry={zones.reload} onSignOut={signOut} /> : null}
             {zones.data && list.length === 0 ? <Empty title="Зон нет" text="Создайте зону, если в районе глушат или подменяют ГЛОНАСС/GPS." icon="check" /> : null}
-            {list.length > 0 ? (
+            {inTab.length > 0 ? (
               <div className="table-wrap">
                 <table className="table table--stack">
                   <caption className="sr-only">Зоны помех</caption>
@@ -196,7 +222,7 @@ export function ZonesScreen() {
                     </tr>
                   </thead>
                   <tbody>
-                    {list.map((z) => {
+                    {inTab.slice(page.from, page.to).map((z) => {
                       const st = zoneState(z, now);
                       return (
                         <tr key={z.id}>
@@ -235,6 +261,7 @@ export function ZonesScreen() {
                 </table>
               </div>
             ) : null}
+            <Pager page={page} noun={['зоны', 'зон', 'зон']} label="Страницы списка зон" onPage={paging.setPage} onSize={paging.setSize} />
           </Card>
         </div>
         <Card title="Новая зона" titleId="zone-form-title" className="zones-layout__form">

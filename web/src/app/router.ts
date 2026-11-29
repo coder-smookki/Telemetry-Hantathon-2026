@@ -2,7 +2,7 @@
  * Маршруты приложения в hash-части адреса: "#/" (обзор), "#/trips?..."
  * (рейсы с фильтрами), "#/trips/<id>" и вкладки рейса "/stops", "/events",
  * "/replay?t=...", ручное решение "/decision", доказательства схода "#/trips/<id>/deviations/<event>",
- * "#/vehicles/<id>" (разрыв наблюдений ТС), "#/events?..." (очередь событий), "#/policies" (правила зачёта),
+ * "#/vehicles/<id>" (разрыв наблюдений ТС), "#/events?..." (очередь событий с фильтрами и страницей), "#/policies" (правила зачёта),
  * "#/park" (работа парка), "#/reports" (отчёты), "#/notifications", "#/profile", "#/settings?section=..." (настройки устройства),
  * "#/more" (раздел «Ещё» на телефоне), "#/zones", "#/summary?period=...&from=...&to=..."
  * (сводка за период; прежний адрес "#/summary?date=..." - сводка за этот день), "#/audit", "#/board" (обзор во весь
@@ -13,22 +13,27 @@
  */
 import type { PeriodQuery } from '../domain/period';
 
-/** Фильтр списка рейсов из адреса: период и остальные фильтры. */
+/** Фильтр списка рейсов из адреса: период, остальные фильтры, страница и её размер. */
 export interface TripsQuery extends PeriodQuery {
   tab: string;
   route: string;
   result: string;
   reason: string;
   q: string;
+  page: string;
+  size: string;
 }
 
-/** Фильтр очереди событий из адреса. */
+/** Фильтр очереди событий из адреса: вкладка, фильтры, выбранное событие, страница, её размер и свёртка повторов (group=all - без свёртки). */
 export interface EventsQuery {
   state: string;
   type: string;
   route: string;
   sort: string;
   id: string;
+  page: string;
+  size: string;
+  group: string;
 }
 
 /** Вкладка карточки рейса. */
@@ -64,13 +69,13 @@ export type Route =
   | { name: 'not-found'; path: string };
 
 /** Пустой фильтр списка рейсов. */
-export const emptyTripsQuery: TripsQuery = { tab: '', period: '', from: '', to: '', route: '', result: '', reason: '', q: '' };
+export const emptyTripsQuery: TripsQuery = { tab: '', period: '', from: '', to: '', route: '', result: '', reason: '', q: '', page: '', size: '' };
 
 /** Пустой фильтр очереди событий. */
-export const emptyEventsQuery: EventsQuery = { state: '', type: '', route: '', sort: '', id: '' };
+export const emptyEventsQuery: EventsQuery = { state: '', type: '', route: '', sort: '', id: '', page: '', size: '', group: '' };
 
 /** Ключи фильтра списка рейсов в адресе. */
-const TRIPS_KEYS = ['tab', 'period', 'from', 'to', 'route', 'result', 'reason', 'q'] as const;
+const TRIPS_KEYS = ['tab', 'period', 'from', 'to', 'route', 'result', 'reason', 'q', 'page', 'size'] as const;
 
 /** Ключи периода в адресе. */
 const PERIOD_KEYS = ['period', 'from', 'to'] as const;
@@ -79,7 +84,7 @@ const PERIOD_KEYS = ['period', 'from', 'to'] as const;
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /** Ключи фильтра очереди событий в адресе. */
-const EVENTS_KEYS = ['state', 'type', 'route', 'sort', 'id'] as const;
+const EVENTS_KEYS = ['state', 'type', 'route', 'sort', 'id', 'page', 'size', 'group'] as const;
 
 /** Вкладки рейса по сегменту адреса. */
 const TRIP_VIEWS: Record<string, TripView> = { stops: 'stops', events: 'events', replay: 'replay', decision: 'decision', eta: 'eta' };

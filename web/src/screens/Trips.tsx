@@ -11,9 +11,11 @@
  * Период отбирает рейсы по дню обслуживания (местная дата планового
  * начала), и вкладки, счётчики и списки маршрутов и причин считаются по
  * рейсам периода. Если в плане нет рейсов на сегодня, период по умолчанию
- * показывает все дни плана и говорит об этом.
+ * показывает все дни плана и говорит об этом. Таблица выводится по
+ * страницам (по 20, размер 10, 20 или 50; страница и размер - в адресе),
+ * фильтры остаются видны при прокрутке.
  */
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import type { TripSummary } from '../api/types';
 import { CitySelect, useCityScope } from '../app/city';
 import { useLive, useSession } from '../app/context';
@@ -22,8 +24,9 @@ import { formatRoute, navigate, tripRoute, type TripsQuery } from '../app/router
 import { Icon } from '../components/Icon';
 import { PeriodControl } from '../components/PeriodControl';
 import { RecomputeRange } from '../components/TripActions';
-import { Card, Empty, FilterSelect, Loading, PageHeader, TabButtons, VerdictPill } from '../components/ui';
-import { formatTime, plural, timeZoneLabel } from '../domain/format';
+import { Card, Empty, FilterSelect, Loading, PageHeader, Pager, TabButtons, VerdictPill } from '../components/ui';
+import { formatTime, timeZoneLabel } from '../domain/format';
+import { pageOf, pageSize } from '../domain/paging';
 import { ALL_DAYS_LABEL, dayCount, daySpan, formatDay, inRange, localDate, periodLabel, periodQuery, rangeLabel, tripDay, tripsPeriod } from '../domain/period';
 import { MAX_SUMMARY_DAYS } from '../domain/summary';
 import { reasonShort, revisionNote, routeNumber, stopProgress, tripMatches, tripSubtitle, tripTitle } from '../domain/trip';
@@ -33,7 +36,7 @@ import { sortedTrips } from '../live/store';
 import { filterTrips } from './Overview';
 
 /** Размер страницы таблицы. */
-const PAGE = 50;
+const PAGE = 20;
 
 /** Вкладки списка рейсов: отбор по состоянию. */
 const TABS: { id: string; label: string; test: (t: TripSummary) => boolean }[] = [
@@ -55,13 +58,12 @@ export function sortRows(rows: TripSummary[]): TripSummary[] {
 export function Trips({ query }: { query: TripsQuery }) {
   const { caps } = useSession();
   const { state, now } = useLive();
-  const [limit, setLimit] = useState(PAGE);
   const all = useMemo(() => sortedTrips(state.trips), [state.trips]);
   const { patterns } = usePatterns(all.map((t) => t.pattern_id));
   const scope = useCityScope(patterns);
+  /** Смена фильтра возвращает к первой странице; смена страницы её сохраняет. */
   const setQuery = (patch: Partial<TripsQuery>) => {
-    setLimit(PAGE);
-    navigate({ name: 'trips', query: { ...query, ...patch } });
+    navigate({ name: 'trips', query: { ...query, page: '', ...patch } });
   };
   const today = localDate(now);
   const days = useMemo(() => new Map(all.map((t) => [t.trip_id, tripDay(t)])), [all]);
@@ -73,7 +75,8 @@ export function Trips({ query }: { query: TripsQuery }) {
   );
   const tab = TABS.find((t) => t.id === query.tab) ?? TABS[0];
   const rows = useMemo(() => sortRows(base.filter((t) => tab?.test(t) ?? true)), [base, tab]);
-  const shown = rows.slice(0, limit);
+  const page = pageOf(rows.length, query.page, pageSize(query.size, PAGE));
+  const shown = rows.slice(page.from, page.to);
   const cards = useTripCards(shown.filter((t) => t.revision > 0));
   const routes = [...new Set([...scoped.map((t) => patterns[t.pattern_id]?.route_number ?? ''), query.route])].filter((r) => r !== '').sort((a, b) => a.localeCompare(b, 'ru', { numeric: true }));
   const reasons = [...new Set([...scoped.flatMap((t) => t.reason_codes), query.reason])].filter((r) => r !== '').sort();
@@ -97,7 +100,7 @@ export function Trips({ query }: { query: TripsQuery }) {
           </>
         }
       />
-      <div className="toolbar" role="search" aria-label="Фильтры рейсов">
+      <div className="toolbar toolbar--sticky" role="search" aria-label="Фильтры рейсов">
         <label className="search search--page">
           <Icon name="search" size={18} />
           <span className="sr-only">Поиск по автобусу, рейсу или маршруту</span>
@@ -208,17 +211,9 @@ export function Trips({ query }: { query: TripsQuery }) {
           </div>
         ) : null}
         {rows.length > 0 ? (
-          <div className="table-foot">
-            <p className="caption" aria-live="polite">
-              Показано {shown.length} из {rows.length} {plural(rows.length, 'рейса', 'рейсов', 'рейсов')} · сортировка: незачёты сверху, затем по времени
-            </p>
-            {rows.length > limit ? (
-              <button type="button" className="btn btn--outline" onClick={() => { setLimit((l) => l + PAGE); }}>
-                Показать ещё {Math.min(PAGE, rows.length - limit)}
-              </button>
-            ) : null}
-          </div>
+          <p className="caption">Сортировка: незачёты сверху, затем по времени</p>
         ) : null}
+        <Pager page={page} noun={['рейса', 'рейсов', 'рейсов']} label="Страницы списка рейсов" onPage={(n) => { setQuery({ page: String(n) }); }} onSize={(n) => { setQuery({ size: String(n) }); }} />
       </Card>
     </>
   );

@@ -2,16 +2,19 @@
  * Общие элементы интерфейса TL2: метка состояния, бейдж, решение по рейсу
  * (TL2/Verdict), панель, показатель, фильтр-чип со списком, вкладки,
  * сегментный переключатель, строка-ссылка с плиткой значка, справка,
- * легенда карты, модальный диалог и состояния загрузки, пустого
- * результата, ошибки и отсутствия доступа. Состояние всегда передаётся
+ * легенда карты, модальный диалог, переключатель страниц, кнопка
+ * «Показать ещё» и состояния загрузки, пустого результата, ошибки и
+ * отсутствия доступа. Состояние всегда передаётся
  * текстом и значком, а не только цветом.
  */
 import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { ApiError, errorMessage } from '../api/client';
 import type { Lifecycle, Tri, VerdictStatus } from '../api/types';
-import { lowerFirst } from '../domain/format';
+import { lowerFirst, plural } from '../domain/format';
+import { PAGE_SIZES, pageNumbers, type Page } from '../domain/paging';
 import type { StateView, Tone } from '../domain/verdict';
 import { Icon, type IconName } from './Icon';
+import { SpeedText } from './SpeedText';
 import { ToastViewport, useToastLayer } from './Toasts';
 
 /** Метка состояния: значок и текст в плашке тона view.tone. */
@@ -93,12 +96,12 @@ export function Card({ title, action, children, className = '', titleId, id, lab
   );
 }
 
-/** Показатель TL2/Metric: подпись, крупное значение и пояснение; variant - оформление. */
+/** Показатель TL2/Metric: подпись, крупное значение и пояснение; variant - оформление. Число или строка в value меняются со «скоростной» сменой цифр (SpeedText). */
 export function Metric({ label, value, note, variant = 'light' }: { label: string; value: ReactNode; note: string; variant?: 'dark' | 'accent' | 'light' }) {
   return (
     <div className={`metric metric--${variant}`}>
       <p className="metric__label">{label}</p>
-      <p className="metric__value">{value}</p>
+      <p className="metric__value">{typeof value === 'string' || typeof value === 'number' ? <SpeedText text={String(value)} /> : value}</p>
       <p className="metric__note">{note}</p>
     </div>
   );
@@ -249,6 +252,83 @@ export function Legend({ items }: { items: LegendItem[] }) {
         </li>
       ))}
     </ul>
+  );
+}
+
+/**
+ * Переключатель страниц длинного списка: «1-20 из 134», номера страниц с
+ * пропусками, назад и вперёд, выбор размера страницы. noun - формы слова
+ * после «из» для 1, 2 и 5 («события», «событий», «событий»). Список не
+ * длиннее наименьшей страницы переключателя не получает.
+ */
+export function Pager({ page, noun, onPage, onSize, label }: { page: Page; noun: [string, string, string]; onPage: (n: number) => void; onSize?: (size: number) => void; label: string }) {
+  if (page.total <= PAGE_SIZES[0]) {
+    return null;
+  }
+  const go = (n: number) => () => {
+    onPage(n);
+  };
+  return (
+    <nav className="pager" aria-label={label}>
+      <p className="pager__range" aria-live="polite">
+        {page.total === 0 ? 0 : page.from + 1}-{page.to} из {page.total} {plural(page.total, ...noun)}
+      </p>
+      {page.pages > 1 ? (
+        <span className="pager__pages">
+          <button type="button" className="pager__btn" disabled={page.page <= 1} onClick={go(page.page - 1)} aria-label="Предыдущая страница">
+            <Icon name="chevron" size={16} className="pager__back" />
+          </button>
+          {pageNumbers(page.page, page.pages).map((n, i) =>
+            n === null ? (
+              <span key={`gap${String(i)}`} className="pager__gap" aria-hidden="true">
+                ...
+              </span>
+            ) : (
+              <button key={n} type="button" className="pager__btn" data-page={n} aria-current={n === page.page ? 'page' : undefined} aria-label={`Страница ${String(n)}`} onClick={go(n)}>
+                {n}
+              </button>
+            ),
+          )}
+          <button type="button" className="pager__btn" disabled={page.page >= page.pages} onClick={go(page.page + 1)} aria-label="Следующая страница">
+            <Icon name="chevron" size={16} />
+          </button>
+        </span>
+      ) : null}
+      {onSize ? (
+        <FilterSelect
+          label="На странице"
+          value={String(page.size)}
+          onChange={(v) => {
+            onSize(Number(v));
+          }}
+          options={PAGE_SIZES.map((n) => ({ value: String(n), label: String(n) }))}
+        />
+      ) : null}
+    </nav>
+  );
+}
+
+/**
+ * Подвал списка с «Показать ещё»: сколько показано из total (noun - формы
+ * после «из», как у Pager) и кнопка,
+ * добавляющая step строк. Пока показано всё, кнопки нет; весь список
+ * помещается сразу - подвала нет.
+ */
+export function ShowMore({ shown, total, step, onMore, noun }: { shown: number; total: number; step: number; onMore: () => void; noun: [string, string, string] }) {
+  if (total <= step) {
+    return null;
+  }
+  return (
+    <div className="table-foot">
+      <p className="caption" aria-live="polite">
+        Показано {shown} из {total} {plural(total, ...noun)}
+      </p>
+      {total > shown ? (
+        <button type="button" className="btn btn--outline btn--sm" onClick={onMore}>
+          Показать ещё {Math.min(step, total - shown)}
+        </button>
+      ) : null}
+    </div>
   );
 }
 

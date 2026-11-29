@@ -1,6 +1,7 @@
 /**
  * Уведомления диспетчера о событиях потока: колокольчик с числом новых в
- * верхней полосе, панель последних уведомлений со ссылками на рейсы и
+ * верхней полосе, панель восьми последних уведомлений со ссылками на рейсы
+ * и переходом к полному списку,
  * мост к всплывающим уведомлениям приложения. Какие события попадают в
  * колокольчик и всплывают, решает уровень уведомлений профиля;
  * всплывание и звук критических событий - настройки устройства.
@@ -16,6 +17,9 @@ import { formatTime } from '../domain/format';
 import { unreadCount, type AppNotice, type NoticeKind } from '../live/notify';
 import { Icon, type IconName } from './Icon';
 import { useToastQueue } from './Toasts';
+
+/** Уведомлений в выпадающей панели: остальные - на экране уведомлений. */
+const PANEL_LIMIT = 8;
 
 /** Значок вида уведомления. */
 const KIND_ICON: Record<NoticeKind, IconName> = { deviation: 'alert', 'link-lost': 'offline', decision: 'question' };
@@ -118,13 +122,20 @@ export function NotificationBell() {
             <p className="muted">Новых сходов, потерь связи и рейсов на решение нет. Уведомления приходят из потока данных в реальном времени.</p>
           ) : (
             <ul className="notify__list">
-              {notices.slice(0, 30).map((n) => (
+              {notices.slice(0, PANEL_LIMIT).map((n) => (
                 <li key={n.id}>
                   <NoticeItem n={n} />
                 </li>
               ))}
             </ul>
           )}
+          {notices.length > PANEL_LIMIT ? (
+            <p className="notify__rest">
+              <a className="link-btn" href={formatRoute({ name: 'notifications' })}>
+                Ещё {notices.length - PANEL_LIMIT} в списке уведомлений
+              </a>
+            </p>
+          ) : null}
         </div>
       ) : null}
     </div>

@@ -12,7 +12,7 @@ describe('access', () => {
     expect(navItems(caps).map((n) => n.label)).toEqual(['Работа парка', 'Отчёты', 'Рейсы', 'Правила']);
     expect(routeAllowed({ name: 'zones' }, caps)).toBe(false);
     expect(routeAllowed({ name: 'audit' }, caps)).toBe(false);
-    expect(routeAllowed({ name: 'events', query: { state: '', type: '', route: '', sort: '', id: '' } }, caps)).toBe(false);
+    expect(routeAllowed({ name: 'events', query: { state: '', type: '', route: '', sort: '', id: '', page: '', size: '', group: '' } }, caps)).toBe(false);
     expect(routeAllowed({ name: 'park' }, caps)).toBe(true);
     expect(routeAllowed({ name: 'policies' }, caps)).toBe(true);
   });

@@ -24,7 +24,7 @@ import { TripMap, useTripGeometry, tripLegend } from '../components/TripMap';
 import { CoverageFacts, DeviationList, EventsTable, GapList, recomputedFrom, StopRows, usePolicy, VerdictPanel, windowText } from '../components/TripParts';
 import { MapCanvas } from '../components/MapCanvas';
 import { useToast } from '../components/Toasts';
-import { Badge, Card, DemoBadge, ErrorState, Legend, Loading, PageHeader, VerdictPill } from '../components/ui';
+import { Badge, Card, ErrorState, Legend, Loading, PageHeader, VerdictPill } from '../components/ui';
 import { formatClock, formatDateTime, formatTime, formatWindow, timeZoneLabel } from '../domain/format';
 import { deviationNumber, deviations, stopProgress, terminals, tripTitle } from '../domain/trip';
 import { lifecycleView, statusView } from '../domain/verdict';
@@ -534,7 +534,7 @@ function TruthPanel({ tripId }: { tripId: string }) {
   }
   const label = (r: string | null) => (r === 'PASS' ? 'Зачёт' : r === 'FAIL' ? 'Незачёт' : r === 'UNKNOWN' ? 'Недостаточно данных' : 'ещё нет');
   return (
-    <Card title="Эталон генератора" titleId="truth-title" action={<DemoBadge>Только демо</DemoBadge>} className="card--truth">
+    <Card title="Эталон генератора" titleId="truth-title" className="card--truth">
       <p className="muted">
         Разметка заложена генератором до передачи точек и не участвует в решении. Ожидалось: {label(truth.expected)}; модуль контроля: {label(truth.actual)}.
       </p>

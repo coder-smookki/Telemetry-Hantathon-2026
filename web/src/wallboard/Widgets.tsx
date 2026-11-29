@@ -14,9 +14,11 @@ import { useLive, useSession } from '../app/context';
 import { usePatterns, useTripCards } from '../app/data';
 import { useAsync } from '../app/useAsync';
 import { Icon, type IconName } from '../components/Icon';
+import { SpeedText } from '../components/SpeedText';
 import { MapCanvas, type LineLayer, type MapMarker, type PolygonLayer } from '../components/MapCanvas';
 import { formatClock, formatDistance, formatDuration, formatTime, plural, timeZoneLabel } from '../domain/format';
 import { toLngLat } from '../domain/geometry';
+import { groupRepeats, repeatKey } from '../domain/paging';
 import { deltaMinutes, deviations, eventMeta, firstOutOfWindow, routeLabel } from '../domain/trip';
 import { eventKind, reasonText, resultView } from '../domain/verdict';
 import { circlePolygon, zoneState } from '../domain/zones';
@@ -144,14 +146,14 @@ function WidgetState({ icon = 'dot', title, text }: { icon?: IconName; title: st
 /** Тон плитки показателя: обычный, тревожный (незачёт, требуют внимания) или предупреждение (ждут решения, нет свежих данных). */
 type KpiTone = 'calm' | 'alert' | 'warn';
 
-/** Плитка показателя: подпись, крупное значение и пояснение. */
+/** Плитка показателя: подпись, крупное значение и пояснение; строка в value меняется со «скоростной» сменой цифр. */
 function KpiTile({ titleId, label, value, note, tone = 'calm' }: { titleId: string; label: string; value: ReactNode; note: string; tone?: KpiTone }) {
   return (
     <section className={`wb-w wb-kpi wb-kpi--${tone}`} aria-labelledby={titleId}>
       <h2 className="wb-kpi__label" id={titleId}>
         {label}
       </h2>
-      <p className="wb-kpi__value">{value}</p>
+      <p className="wb-kpi__value">{typeof value === 'string' ? <SpeedText text={value} /> : value}</p>
       <p className="wb-kpi__note">{note}</p>
     </section>
   );
@@ -168,9 +170,9 @@ function kpiView(kind: WidgetKind, data: BoardData): { label: string; value: str
       return { label: 'Требуют внимания', value: String(n), note: `${String(c.failing)} незачёт · ${String(c.lost)} нет связи · ${String(c.decisions)} ждут решения`, tone: n > 0 ? 'alert' : 'calm' };
     }
     case 'kpi-in-progress':
-      return { label: 'В пути', value: String(c.inProgress), note: `предв. незачёт ${String(c.provFail)} · неизв. ${String(c.provUnknown)}`, tone: 'calm' };
+      return { label: 'Рейсов в пути', value: String(c.inProgress), note: `пока незачёт ${String(c.provFail)} · не определено ${String(c.provUnknown)}`, tone: 'calm' };
     case 'kpi-failing':
-      return { label: 'С незачётом', value: String(c.failing), note: `в пути ${String(Math.min(c.provFail, c.failing))} · завершено ${String(Math.max(0, c.failing - c.provFail))}`, tone: c.failing > 0 ? 'alert' : 'calm' };
+      return { label: 'Рейсов с незачётом', value: String(c.failing), note: `в пути ${String(Math.min(c.provFail, c.failing))} · завершено ${String(Math.max(0, c.failing - c.provFail))}`, tone: c.failing > 0 ? 'alert' : 'calm' };
     case 'kpi-decisions':
       return { label: 'Ждут решения', value: String(c.decisions), note: 'итог решает диспетчер', tone: c.decisions > 0 ? 'warn' : 'calm' };
     case 'kpi-finished':
@@ -575,8 +577,8 @@ function eventLook(e: ControlEvent): { icon: IconName; tone: Line['tone'] } {
 /** Подписи состояний обработки события, кроме нового. */
 const EVENT_STATES: Record<string, string> = { in_progress: 'в работе', closed: 'закрыто' };
 
-/** Строка события очереди q с вариантом маршрута p. */
-function eventLine(q: QueueEvent, p: RoutePattern | undefined): Line {
+/** Строка события очереди q с вариантом маршрута p; repeats - сколько ещё таких событий того же ТС свёрнуто в строку. */
+function eventLine(q: QueueEvent, p: RoutePattern | undefined, repeats = 0): Line {
   const e = q.event;
   const parts = [formatClock(e.start.latest), routeLabel(p, q.pattern_id)];
   if (e.max_distance_m !== undefined && e.max_distance_m > 0) {
@@ -587,7 +589,10 @@ function eventLine(q: QueueEvent, p: RoutePattern | undefined): Line {
   if (state) {
     parts.push(state);
   }
-  return { ...eventLook(e), title: `${eventKind(e.type).label}${q.vehicle_id ? ` · ${q.vehicle_id}` : ''}`, meta: parts.join(' · ') };
+  if (repeats > 0) {
+    parts.push(`ещё ${String(repeats)} ${plural(repeats, 'такое', 'таких', 'таких')}`);
+  }
+  return { ...eventLook(e), title: `${eventKind(e.type).label}${q.vehicle_id ? ` · ${q.vehicle_id}` : ''}${repeats > 0 ? ` ×${String(repeats + 1)}` : ''}`, meta: parts.join(' · ') };
 }
 
 /** Значок и тон уведомления потока по виду. */
@@ -611,9 +616,15 @@ function eventStart(q: QueueEvent): number {
   return Number.isNaN(ms) ? 0 : ms;
 }
 
+/** Порядок состояния обработки на табло: необработанные выше закрытых. */
+function stateOrder(q: QueueEvent): number {
+  return q.state === 'closed' ? 1 : 0;
+}
+
 /**
  * Список «Последние события» из очереди событий (GET /api/v1/events), новые
- * сверху. Если сервер очереди не отдаёт (404 NOT_FOUND), вместо неё
+ * сверху, закрытые - после необработанных; повторы одного типа у одного ТС
+ * свёрнуты в строку со счётчиком «×N». Если сервер очереди не отдаёт (404 NOT_FOUND), вместо неё
  * показываются уведомления потока, полученные с открытия табло: сходы,
  * потери связи и рейсы, ждущие решения; пока их нет - пустое состояние с
  * объяснением.
@@ -623,8 +634,9 @@ function EventsWidget({ data, titleId }: { data: BoardData; titleId: string }) {
   const tick = String(Math.floor(data.now / EVENTS_EVERY_MS));
   const queue = useAsync('board-events', (signal) => client.events('', signal).catch((err: unknown) => (isMissingEndpoint(err) ? null : Promise.reject(err instanceof Error ? err : new Error(String(err))))), tick);
   const missing = queue.loadedAt !== null && queue.data === null;
-  const items = useMemo(() => [...(queue.data?.items ?? [])].sort((a, b) => eventStart(b) - eventStart(a)), [queue.data]);
-  const lines = missing ? data.notices.map(noticeLine) : items.map((q) => eventLine(q, data.patterns[q.pattern_id]));
+  const items = useMemo(() => [...(queue.data?.items ?? [])].sort((a, b) => stateOrder(a) - stateOrder(b) || eventStart(b) - eventStart(a)), [queue.data]);
+  const groups = useMemo(() => groupRepeats(items, (q) => `${q.state === 'closed' ? 'closed' : 'open'}|${repeatKey(q)}`), [items]);
+  const lines = missing ? data.notices.map(noticeLine) : groups.map((g) => eventLine(g.head, data.patterns[g.head.pattern_id], g.items.length - 1));
   const [ref, box] = useBox();
   const shown = lines.slice(0, box ? rowsFit(box.height, box.font) : 3);
   let body: ReactNode;
@@ -648,7 +660,7 @@ function EventsWidget({ data, titleId }: { data: BoardData; titleId: string }) {
     body = <WidgetState icon="check" title="Событий нет" text="Сходов, разрывов данных и потерь связи нет." />;
   }
   return (
-    <Panel titleId={titleId} title={WIDGETS['list-events'].title} aside={lines.length > 0 ? `${missing ? 'из потока · ' : ''}${shownLabel(shown.length, lines.length)}` : undefined}>
+    <Panel titleId={titleId} title={WIDGETS['list-events'].title} aside={lines.length > 0 ? `${missing ? 'из потока · ' : ''}${shownLabel(shown.length, lines.length)}${!missing && items.length > lines.length ? ` · ${String(items.length)} ${plural(items.length, 'событие', 'события', 'событий')}` : ''}` : undefined}>
       {body}
     </Panel>
   );

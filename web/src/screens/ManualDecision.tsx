@@ -190,9 +190,6 @@ export function ManualDecisionScreen({ tripId }: { tripId: string }) {
             />
           </label>
           {doc ? <p className="caption">{doc}. Файл остаётся у диспетчерской, в решение записывается его имя и контрольная сумма.</p> : null}
-          <Notice>
-            Будет создана ревизия {c.revision + 1} · ручной {word} · {shortName(name)}. Ревизии 1-{c.revision} сохранятся; изменение попадёт в журнал и уведомления.
-          </Notice>
           <div className="row">
             <button type="button" className="btn btn--primary" style={{ flex: 1 }} disabled={!ready || busy || Boolean(v.manual)} onClick={save}>
               {busy ? 'Сохраняем...' : `Сохранить ручной ${word}`}

@@ -107,7 +107,7 @@ describe('summary over a period', () => {
       ['2026-11-29', 8],
     ]);
     expect(s.missing).toEqual(['2026-11-28']);
-    expect(s.totals).toEqual({ trips_total: 18, passed: 8, failed: 4, unknown: 6, scheduled: 4, provisional: 4, final: 10, deviations: 2, manual_decisions: 1 });
+    expect(s.totals).toEqual({ trips_total: 18, passed: 8, failed: 4, unknown: 6, scheduled: 4, provisional: 4, final: 10, deviations: 2, manual_decisions: 1, failed_proven: 0, failed_data: 0, failed_config: 0, failed_manual: 0 });
     expect(s.routes.map((r) => [r.route, r.trips_total, r.passed, r.failed, r.scheduled])).toEqual([
       ['3', 4, 3, 1, 0],
       ['12', 14, 5, 3, 4],
@@ -169,17 +169,18 @@ describe('summary over a period', () => {
   it('exports routes and days to CSV for Excel', () => {
     const s = aggregatePeriod({ from: '2026-11-27', to: '2026-11-29' }, twoDays());
     const routes = routesCsv(s).split('\r\n');
-    expect(routes[0]).toBe('"Маршрут";"Рейсов";"Зачтено";"Не зачтено";"Не определено";"Не начались";"Предварительных";"Окончательных";"Сходов";"Ручных решений";"Доля зачёта, %"');
-    expect(routes[1]).toBe('"3";"4";"3";"1";"0";"0";"0";"4";"0";"0";"75"');
-    expect(routes[3]).toBe('"Итого";"18";"8";"4";"2";"4";"4";"10";"2";"1";"67"');
+    expect(routes[0]).toBe('"Маршрут";"Рейсов";"Зачтено";"Не зачтено";"Доля зачёта, %";"Незачёт доказан";"Незачёт: недостаточно данных";"Не определено";"Не начались";"Сходов";"Ручных решений"');
+    expect(routes[1]).toBe('"3";"4";"3";"1";"75";"0";"0";"0";"0";"0";"0"');
+    expect(routes[3]).toBe('"Итого";"18";"8";"4";"66,7";"0";"0";"2";"4";"2";"1"');
     expect(routes.at(-1)).toBe('');
     const days = daysCsv(s).split('\r\n');
-    expect(days[0]?.endsWith('"Доля зачёта, %";"Данные"')).toBe(true);
-    expect(days[1]).toBe('"27.11.2026";"10";"7";"3";"0";"0";"0";"10";"2";"0";"70";"есть"');
+    expect(days[0]?.endsWith('"Ручных решений";"Данные"')).toBe(true);
+    expect(days[1]).toBe('"27.11.2026";"10";"7";"3";"70";"0";"0";"0";"0";"2";"0";"есть"');
     expect(days[2]).toBe('"28.11.2026";"";"";"";"";"";"";"";"";"";"";"нет ответа сервера"');
-    expect(days[4]).toBe('"Итого";"18";"8";"4";"2";"4";"4";"10";"2";"1";"67";"нет ответа за 1 день"');
+    expect(days[4]).toBe('"Итого";"18";"8";"4";"66,7";"0";"0";"2";"4";"2";"1";"нет ответа за 1 день"');
     expect(csvText([['=SUM(A1)', '-5', 'Маршрут "А"', 7]])).toBe(`"'=SUM(A1)";"'-5";"Маршрут ""А""";"7"\r\n`);
     const empty = aggregatePeriod({ from: '2026-11-28', to: '2026-11-28' }, new Map([['2026-11-28', day('2026-11-28', {})]]));
-    expect(routesCsv(empty)).toBe(`${routes[0] ?? ''}\r\n"Итого";"0";"0";"0";"0";"0";"0";"0";"0";"0";""\r\n`);
+    expect(routesCsv(empty)).toBe(`${routes[0] ?? ''}\r\n"Итого";"0";"0";"0";"";"0";"0";"0";"0";"0";"0"\r\n`);
+    expect(csvText([[-1.5, 0.25]])).toBe('"-1,5";"0,25"\r\n');
   });
 });

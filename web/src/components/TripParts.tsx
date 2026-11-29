@@ -4,6 +4,9 @@
  * список сходов рейса; остановки «план и факт» (TL2/StopRow) со вставками
  * сходов между остановками; таблица событий; полнота данных; история
  * ревизий с причинами пересмотра и ручными решениями (кто, когда, почему).
+ * Длинные части сворачиваются: у остановок есть вкладка «Отклонения и
+ * сходы», таблица событий и история ревизий показывают начало списка с
+ * кнопкой «Показать ещё».
  */
 import { useState, type ReactNode } from 'react';
 import { isMissingEndpoint } from '../api/client';
@@ -11,12 +14,13 @@ import type { ControlEvent, Criterion, PolicyVersion, StopVisit, TripCard, Verdi
 import { useSession } from '../app/context';
 import { formatRoute, tripRoute } from '../app/router';
 import { useAsync } from '../app/useAsync';
+import { useLimit } from '../app/useLimit';
 import { beaconConfirmed } from '../domain/evidence';
 import { formatDateTime, formatDelta, formatDistance, formatDuration, formatTime, plural } from '../domain/format';
 import { candidates, coveragePct, deviationNumber, deviations, durationRange, eventSpan, legText, stopNumber } from '../domain/trip';
 import { eventDuration, eventKind, manualView, parseChangeReason, resultView, statusView, triView, verdictResultView } from '../domain/verdict';
 import { Icon } from './Icon';
-import { Badge, Chip, Dialog, Empty, ListLink, Tag, VerdictPill } from './ui';
+import { Badge, Chip, Dialog, Empty, ListLink, Segmented, ShowMore, Tag, VerdictPill } from './ui';
 
 /** Действующие правила зачёта из GET /api/v1/policy; null, пока сервер их не отдаёт. */
 export function usePolicy(): PolicyVersion | null {
@@ -303,25 +307,32 @@ function RevisionCompare({ a, b }: { a: Verdict; b: Verdict }) {
 /** Разрывы наблюдений рейса: интервалы без точек ГЛОНАСС/GPS. */
 export function GapList({ card }: { card: TripCard }) {
   const gaps = card.verdict.gaps ?? [];
+  const [limit, more] = useLimit(SHORT_STEP, String(gaps.length));
   if (gaps.length === 0) {
     return <Empty title="Разрывов нет" text="Точки ГЛОНАСС/GPS приходили без длинных пауз." icon="check" />;
   }
   return (
-    <ul className="attention">
-      {gaps.map((g) => (
-        <li key={g.id}>
-          <ListLink
-            href={formatRoute(tripRoute(card.trip_id, 'events'))}
-            icon="offline"
-            tone="warn"
-            title={`Разрыв наблюдений ГЛОНАСС/GPS · ${card.vehicle_id}`}
-            meta={`${formatTime(g.start.earliest).slice(0, 5)}-${formatTime(g.end.latest).slice(0, 5)} · ${formatDuration(g.observed_duration_s)} без точек`}
-          />
-        </li>
-      ))}
-    </ul>
+    <>
+      <ul className="attention">
+        {gaps.slice(0, limit).map((g) => (
+          <li key={g.id}>
+            <ListLink
+              href={formatRoute(tripRoute(card.trip_id, 'events'))}
+              icon="offline"
+              tone="warn"
+              title={`Разрыв наблюдений ГЛОНАСС/GPS · ${card.vehicle_id}`}
+              meta={`${formatTime(g.start.earliest).slice(0, 5)}-${formatTime(g.end.latest).slice(0, 5)} · ${formatDuration(g.observed_duration_s)} без точек`}
+            />
+          </li>
+        ))}
+      </ul>
+      <ShowMore shown={Math.min(limit, gaps.length)} total={gaps.length} step={SHORT_STEP} onMore={more} noun={['разрыва', 'разрывов', 'разрывов']} />
+    </>
   );
 }
+
+/** Строк коротких списков рейса (разрывы, отклонения не-сходы), видимых сразу. */
+const SHORT_STEP = 5;
 
 /** Сходы рейса: подтверждённые сходы и выходы за порог, которые сходом не считаются. */
 export function DeviationList({ card }: { card: TripCard }) {
@@ -330,34 +341,38 @@ export function DeviationList({ card }: { card: TripCard }) {
   const stops = v.stops ?? [];
   const devs = deviations(v);
   const cands = candidates(v);
+  const [limit, more] = useLimit(SHORT_STEP, String(cands.length));
   if (devs.length === 0 && cands.length === 0) {
     return <Empty title="Сходов нет" text="Трек не выходил за порог схода." icon="check" />;
   }
   return (
-    <ul className="attention">
-      {devs.map((e, i) => (
-        <li key={e.id}>
-          <ListLink
-            href={formatRoute({ name: 'evidence', tripId: card.trip_id, eventId: e.id })}
-            icon="alert"
-            tone="fail"
-            title={`Сход ${deviationNumber(i)} · ${formatDistance(e.max_distance_m)}`}
-            meta={[eventSpan(e), formatDuration(e.observed_duration_s), legText(e, stops), 'подтверждён'].filter((s) => s !== '').join(' · ')}
-          />
-        </li>
-      ))}
-      {cands.map((e) => (
-        <li key={e.id}>
-          <ListLink
-            href={formatRoute({ name: 'evidence', tripId: card.trip_id, eventId: e.id })}
-            icon="clock"
-            tone="neutral"
-            title={`Отклонение ${formatDistance(e.max_distance_m)} - не сход`}
-            meta={`${formatTime(e.start.latest)}-${formatTime(e.end.earliest)} · короче удержания${policy ? ` ${String(policy.trace_hold_s)} с` : ''} · в «Сходы» не считается`}
-          />
-        </li>
-      ))}
-    </ul>
+    <>
+      <ul className="attention">
+        {devs.map((e, i) => (
+          <li key={e.id}>
+            <ListLink
+              href={formatRoute({ name: 'evidence', tripId: card.trip_id, eventId: e.id })}
+              icon="alert"
+              tone="fail"
+              title={`Сход ${deviationNumber(i)} · ${formatDistance(e.max_distance_m)}`}
+              meta={[eventSpan(e), formatDuration(e.observed_duration_s), legText(e, stops), 'подтверждён'].filter((s) => s !== '').join(' · ')}
+            />
+          </li>
+        ))}
+        {cands.slice(0, limit).map((e) => (
+          <li key={e.id}>
+            <ListLink
+              href={formatRoute({ name: 'evidence', tripId: card.trip_id, eventId: e.id })}
+              icon="clock"
+              tone="neutral"
+              title={`Отклонение ${formatDistance(e.max_distance_m)} - не сход`}
+              meta={`${formatTime(e.start.latest)}-${formatTime(e.end.earliest)} · короче удержания${policy ? ` ${String(policy.trace_hold_s)} с` : ''} · в «Сходы» не считается`}
+            />
+          </li>
+        ))}
+      </ul>
+      <ShowMore shown={Math.min(limit, cands.length)} total={cands.length} step={SHORT_STEP} onMore={more} noun={['отклонения', 'отклонений', 'отклонений']} />
+    </>
   );
 }
 
@@ -446,16 +461,40 @@ export function StopRows({ card }: { card: TripCard }) {
   const v = card.verdict;
   const stops = v.stops ?? [];
   const devs = deviations(v);
+  const [only, setOnly] = useState('');
   if (stops.length === 0) {
     return <Empty title="Остановок нет" text="В варианте маршрута не заданы остановки." />;
   }
+  const off = stops.filter((s) => offPlan(s) || devs.some((e) => e.stop_seq === s.seq));
+  const filtered = only === 'off' && off.length > 0;
   return (
-    <ul className="stops" aria-label="Остановки: план и факт">
-      {stops.map((s) => (
-        <StopGroup key={`${String(s.seq)}-${s.stop_id}`} s={s} devs={devs} all={devs} stops={stops} tripId={card.trip_id} />
-      ))}
-    </ul>
+    <>
+      {stops.length > STOPS_FILTER_FROM && off.length > 0 && off.length < stops.length ? (
+        <Segmented
+          label="Какие остановки показать"
+          value={filtered ? 'off' : ''}
+          onChange={setOnly}
+          items={[
+            { id: '', label: `Все · ${String(stops.length)}` },
+            { id: 'off', label: `Отклонения и сходы · ${String(off.length)}` },
+          ]}
+        />
+      ) : null}
+      <ul className="stops" aria-label="Остановки: план и факт">
+        {(filtered ? off : stops).map((s) => (
+          <StopGroup key={`${String(s.seq)}-${s.stop_id}`} s={s} devs={devs} all={devs} stops={stops} tripId={card.trip_id} />
+        ))}
+      </ul>
+    </>
   );
+}
+
+/** С какого числа остановок появляется вкладка «Отклонения и сходы». */
+const STOPS_FILTER_FROM = 8;
+
+/** Остановка вне окна плана или без отметки: позже, раньше, пропущена, нет точек. */
+function offPlan(s: StopVisit): boolean {
+  return s.status !== 'ON_TIME' && s.status !== 'PENDING' && s.status !== 'VISITED_NO_SCHEDULE';
 }
 
 /** Остановка и сходы, начавшиеся после неё. */
@@ -478,51 +517,61 @@ function StopGroup({ s, devs, all, stops, tripId }: { s: StopVisit; devs: Contro
 
 /** Таблица событий events с заголовком колонок (на телефоне - карточки); пустой список - сообщение empty. */
 export function EventsTable({ events, empty, caption }: { events: ControlEvent[]; empty: string; caption: string }) {
+  const [limit, more] = useLimit(EVENTS_STEP, String(events.length));
   if (events.length === 0) {
     return <p className="muted">{empty}</p>;
   }
   return (
-    <div className="table-wrap">
-      <table className="table table--stack">
-        <caption className="sr-only">{caption}</caption>
-        <thead>
-          <tr>
-            <th scope="col">№</th>
-            <th scope="col">Событие</th>
-            <th scope="col">Начало</th>
-            <th scope="col">Конец</th>
-            <th scope="col">Длительность</th>
-            <th scope="col">Макс. удаление</th>
-            <th scope="col">Участок трассы</th>
-          </tr>
-        </thead>
-        <tbody>
-          {events.map((e, i) => (
-            <tr key={e.id}>
-              <td className="num" data-label="№">{String(i + 1).padStart(2, '0')}</td>
-              <th scope="row">
-                {eventKind(e.type).label}
-                {e.confirmed ? null : <span className="cell-sub">не подтверждено</span>}
-                {e.note ? <span className="cell-sub">{e.note}</span> : null}
-              </th>
-              <td data-label="Начало">
-                {formatTime(e.start.earliest)}
-                {e.start.latest !== e.start.earliest ? <span className="cell-sub">не позже {formatTime(e.start.latest)}</span> : null}
-              </td>
-              <td data-label="Конец">
-                {formatTime(e.end.latest)}
-                {e.end.latest !== e.end.earliest ? <span className="cell-sub">не раньше {formatTime(e.end.earliest)}</span> : null}
-              </td>
-              <td data-label="Длительность">{eventDuration(e)}</td>
-              <td data-label="Макс. удаление">{e.max_distance_m !== undefined && e.max_distance_m > 0 ? formatDistance(e.max_distance_m) : 'нет данных'}</td>
-              <td data-label="Участок трассы">{e.route_from_m !== undefined && e.route_to_m !== undefined ? `${formatDistance(e.route_from_m)} - ${formatDistance(e.route_to_m)}` : 'нет данных'}</td>
+    <>
+      <div className="table-wrap">
+        <table className="table table--stack">
+          <caption className="sr-only">{caption}</caption>
+          <thead>
+            <tr>
+              <th scope="col">№</th>
+              <th scope="col">Событие</th>
+              <th scope="col">Начало</th>
+              <th scope="col">Конец</th>
+              <th scope="col">Длительность</th>
+              <th scope="col">Макс. удаление</th>
+              <th scope="col">Участок трассы</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+          </thead>
+          <tbody>
+            {events.slice(0, limit).map((e, i) => (
+              <tr key={e.id}>
+                <td className="num" data-label="№">{String(i + 1).padStart(2, '0')}</td>
+                <th scope="row">
+                  {eventKind(e.type).label}
+                  {e.confirmed ? null : <span className="cell-sub">не подтверждено</span>}
+                  {e.note ? <span className="cell-sub">{e.note}</span> : null}
+                </th>
+                <td data-label="Начало">
+                  {formatTime(e.start.earliest)}
+                  {e.start.latest !== e.start.earliest ? <span className="cell-sub">не позже {formatTime(e.start.latest)}</span> : null}
+                </td>
+                <td data-label="Конец">
+                  {formatTime(e.end.latest)}
+                  {e.end.latest !== e.end.earliest ? <span className="cell-sub">не раньше {formatTime(e.end.earliest)}</span> : null}
+                </td>
+                <td data-label="Длительность">{eventDuration(e)}</td>
+                <td data-label="Макс. удаление">{e.max_distance_m !== undefined && e.max_distance_m > 0 ? formatDistance(e.max_distance_m) : 'нет данных'}</td>
+                <td data-label="Участок трассы">{e.route_from_m !== undefined && e.route_to_m !== undefined ? `${formatDistance(e.route_from_m)} - ${formatDistance(e.route_to_m)}` : 'нет данных'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <ShowMore shown={Math.min(limit, events.length)} total={events.length} step={EVENTS_STEP} onMore={more} noun={['события', 'событий', 'событий']} />
+    </>
   );
 }
+
+/** Строк таблицы событий, видимых сразу и добавляемых «Показать ещё». */
+const EVENTS_STEP = 20;
+
+/** Ревизий в истории, видимых сразу и добавляемых «Показать ещё». */
+const REVISIONS_STEP = 5;
 
 /** Полнота наблюдений рейса. */
 export function CoverageFacts({ card }: { card: TripCard }) {
@@ -565,6 +614,7 @@ export function CoverageFacts({ card }: { card: TripCard }) {
 
 /** История ревизий от новой к старой с причинами пересмотра. */
 export function RevisionHistory({ items, current }: { items: Verdict[]; current: number }) {
+  const [limit, more] = useLimit(REVISIONS_STEP, String(items.length));
   if (items.length === 0) {
     return <p className="muted">Ревизий нет.</p>;
   }
@@ -581,7 +631,7 @@ export function RevisionHistory({ items, current }: { items: Verdict[]; current:
         {manual > 0 ? `, ручных решений: ${String(manual)}` : ''}.
       </p>
       <ol className="attention" aria-label="Ревизии решения, сначала новые">
-        {ordered.map((r) => {
+        {ordered.slice(0, limit).map((r) => {
           const reason = parseChangeReason(r.change_reason);
           return (
             <li key={r.revision} className={`revisions__item ${r.revision === current ? 'revisions__item--current' : ''} ${r.manual ? 'revisions__item--manual' : ''}`}>
@@ -603,6 +653,7 @@ export function RevisionHistory({ items, current }: { items: Verdict[]; current:
           );
         })}
       </ol>
+      <ShowMore shown={Math.min(limit, ordered.length)} total={ordered.length} step={REVISIONS_STEP} onMore={more} noun={['ревизии', 'ревизий', 'ревизий']} />
     </>
   );
 }

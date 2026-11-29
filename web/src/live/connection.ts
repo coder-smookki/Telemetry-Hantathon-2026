@@ -583,8 +583,8 @@ function upperFirst(text: string): string {
  * красный; до первого замера - серый «проверка».
  */
 export function pillView(i: PillInput): PillView {
-  const target = i.demo ? 'демо-сервера в браузере' : 'сервера';
-  const party = i.demo ? 'демо-сервером' : 'сервером';
+  const target = 'сервера';
+  const party = 'сервером';
   if (i.denied) {
     return { tone: 'bad', kind: 'denied', label: 'нет доступа', short: 'нет доступа', description: 'Нет доступа к потоку событий: ключ не даёт права на данные', announce: 'Нет доступа к потоку событий' };
   }

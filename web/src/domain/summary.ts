@@ -12,7 +12,8 @@
  */
 import type { AuditEntry, AuditRecord, DaySummary, RouteSummary, ServerDaySummary } from '../api/types';
 import { plural } from './format';
-import { daysText, enumerateDays, formatDay, type DayRange } from './period';
+import { addDays, dayCount, daysText, enumerateDays, rangeLabel, type DayRange } from './period';
+import { excelDate, type XlsxCell, type XlsxSheet } from './xlsx';
 
 export { localDate } from './period';
 
@@ -26,7 +27,7 @@ export const SUMMARY_CONCURRENCY = 4;
 export type SummaryCounts = Omit<RouteSummary, 'route'>;
 
 /** Поля счётчиков сводки. */
-const COUNT_KEYS = ['trips_total', 'passed', 'failed', 'unknown', 'scheduled', 'provisional', 'final', 'deviations', 'manual_decisions'] as const satisfies readonly (keyof SummaryCounts)[];
+const COUNT_KEYS = ['trips_total', 'passed', 'failed', 'unknown', 'scheduled', 'provisional', 'final', 'deviations', 'manual_decisions', 'failed_proven', 'failed_data', 'failed_config', 'failed_manual'] as const satisfies readonly (keyof SummaryCounts)[];
 
 /** Счётчики сводки сервера в виде строки экрана. */
 function counters(c: ServerDaySummary | ServerDaySummary['routes'][number]): SummaryCounts {
@@ -40,6 +41,10 @@ function counters(c: ServerDaySummary | ServerDaySummary['routes'][number]): Sum
     final: c.final,
     deviations: c.deviations,
     manual_decisions: c.manual_decisions,
+    failed_proven: c.failed_proven ?? 0,
+    failed_data: c.failed_data ?? 0,
+    failed_config: c.failed_config ?? 0,
+    failed_manual: c.failed_manual ?? 0,
   };
 }
 
@@ -51,7 +56,7 @@ export function fromServerSummary(s: ServerDaySummary): DaySummary {
 
 /** Нулевые счётчики. */
 export function emptyCounts(): SummaryCounts {
-  return { trips_total: 0, passed: 0, failed: 0, unknown: 0, scheduled: 0, provisional: 0, final: 0, deviations: 0, manual_decisions: 0 };
+  return { trips_total: 0, passed: 0, failed: 0, unknown: 0, scheduled: 0, provisional: 0, final: 0, deviations: 0, manual_decisions: 0, failed_proven: 0, failed_data: 0, failed_config: 0, failed_manual: 0 };
 }
 
 /** Только счётчики из строки сводки s. */
@@ -119,6 +124,8 @@ export interface PeriodSummary {
   totals: SummaryCounts;
   routes: RouteSummary[];
   missing: string[];
+  /** Счётчики маршрута по дням периода в порядке days; день без ответа или без рейсов маршрута - null. */
+  routeDays: Record<string, (SummaryCounts | null)[]>;
 }
 
 /**
@@ -130,7 +137,9 @@ export function aggregatePeriod(range: DayRange, byDay: ReadonlyMap<string, DayS
   let totals = emptyCounts();
   const routes = new Map<string, SummaryCounts>();
   const missing: string[] = [];
-  const days = enumerateDays(range).map((day): PeriodDay => {
+  const list = enumerateDays(range);
+  const routeDays: Record<string, (SummaryCounts | null)[]> = {};
+  const days = list.map((day, i): PeriodDay => {
     const s = byDay.get(day);
     if (!s) {
       missing.push(day);
@@ -139,12 +148,16 @@ export function aggregatePeriod(range: DayRange, byDay: ReadonlyMap<string, DayS
     const counts = countsOf(s);
     totals = addCounts(totals, counts);
     for (const r of s.routes) {
-      routes.set(r.route, addCounts(routes.get(r.route) ?? emptyCounts(), countsOf(r)));
+      const c = countsOf(r);
+      routes.set(r.route, addCounts(routes.get(r.route) ?? emptyCounts(), c));
+      const series = (routeDays[r.route] ??= list.map(() => null));
+      const prev = series[i];
+      series[i] = prev ? addCounts(prev, c) : c;
     }
     return { day, counts };
   });
   const rows = [...routes.entries()].sort(([a], [b]) => a.localeCompare(b, 'ru', { numeric: true })).map(([route, c]) => ({ route, ...c }));
-  return { range, days, totals, routes: rows, missing };
+  return { range, days, totals, routes: rows, missing, routeDays };
 }
 
 /**
@@ -222,34 +235,176 @@ export async function loadPeriodSummary(
 
 /** Ячейка CSV в кавычках с удвоением кавычек; текст, который Excel принял бы за формулу, получает апостроф. */
 function csvCell(v: string | number): string {
-  const s = typeof v === 'number' ? String(v) : /^[=+\-@\t\r]/.test(v) ? `'${v}` : v;
+  const s = typeof v === 'number' ? csvNumber(v) : /^[=+\-@\t\r]/.test(v) ? `'${v}` : v;
   return `"${s.replace(/"/g, '""')}"`;
 }
 
-/** Текст CSV из строк rows: точка с запятой (Excel в русской локали) и CRLF. */
+/** Число для CSV русского Excel: десятичная запятая, без разделителя тысяч. */
+function csvNumber(v: number): string {
+  return Number.isFinite(v) ? String(v).replace('.', ',') : '';
+}
+
+/**
+ * Текст CSV из строк rows: точка с запятой и CRLF, как ждёт Excel в русской
+ * локали; файл сохраняется с меткой UTF-8 (BOM), иначе Excel не узнает
+ * кириллицу.
+ */
 export function csvText(rows: (string | number)[][]): string {
   return `${rows.map((r) => r.map(csvCell).join(';')).join('\r\n')}\r\n`;
 }
 
-/** Заголовки счётчиков в выгрузке CSV. */
-const CSV_COUNT_COLUMNS = ['Рейсов', 'Зачтено', 'Не зачтено', 'Не определено', 'Не начались', 'Предварительных', 'Окончательных', 'Сходов', 'Ручных решений', 'Доля зачёта, %'];
-
-/** Ячейки счётчиков c для CSV: разбивка без пересечений и доля зачёта от рейсов с решением. */
-function csvCounts(c: SummaryCounts): (string | number)[] {
-  const b = breakdown(c);
-  return [c.trips_total, b.passed, b.failed, b.undetermined, b.notStarted, c.provisional, c.final, c.deviations, c.manual_decisions, b.decided > 0 ? Math.round((b.passed / b.decided) * 100) : ''];
+/** Дата 'YYYY-MM-DD' в виде ДД.ММ.ГГГГ: так её узнаёт как дату Excel в русской локали. */
+export function dotDate(day: string): string {
+  const [y = '', m = '', d = ''] = day.split('-');
+  return `${d}.${m}.${y}`;
 }
+
+/** Доля зачёта: зачтено от рейсов с решением (0..1); null - решений нет. */
+export function passRate(c: Pick<SummaryCounts, 'passed' | 'failed'>): number | null {
+  const decided = c.passed + c.failed;
+  return decided > 0 ? c.passed / decided : null;
+}
+
+/** Колонки счётчиков в выгрузках: заголовок, вид числа и значение по счётчикам. */
+export const REPORT_COLUMNS: { title: string; kind: 'int' | 'pct'; value: (c: SummaryCounts) => number | null }[] = [
+  { title: 'Рейсов', kind: 'int', value: (c) => c.trips_total },
+  { title: 'Зачтено', kind: 'int', value: (c) => c.passed },
+  { title: 'Не зачтено', kind: 'int', value: (c) => c.failed },
+  { title: 'Доля зачёта', kind: 'pct', value: passRate },
+  { title: 'Незачёт доказан', kind: 'int', value: (c) => c.failed_proven },
+  { title: 'Незачёт: недостаточно данных', kind: 'int', value: (c) => c.failed_data },
+  { title: 'Не определено', kind: 'int', value: (c) => breakdown(c).undetermined },
+  { title: 'Не начались', kind: 'int', value: (c) => c.scheduled },
+  { title: 'Сходов', kind: 'int', value: (c) => c.deviations },
+  { title: 'Ручных решений', kind: 'int', value: (c) => c.manual_decisions },
+];
+
+/** Ячейки счётчиков c для CSV: доля зачёта в процентах с одним знаком после запятой. */
+function csvCounts(c: SummaryCounts): (string | number)[] {
+  return REPORT_COLUMNS.map((col) => {
+    const v = col.value(c);
+    return v === null ? '' : col.kind === 'pct' ? Math.round(v * 1000) / 10 : v;
+  });
+}
+
+/** Заголовки счётчиков CSV. */
+const CSV_HEADERS = REPORT_COLUMNS.map((c) => (c.kind === 'pct' ? `${c.title}, %` : c.title));
 
 /** CSV строк сводки s по маршрутам с итоговой строкой. */
 export function routesCsv(s: PeriodSummary): string {
-  return csvText([['Маршрут', ...CSV_COUNT_COLUMNS], ...s.routes.map((r) => [r.route, ...csvCounts(r)]), ['Итого', ...csvCounts(s.totals)]]);
+  return csvText([['Маршрут', ...CSV_HEADERS], ...s.routes.map((r) => [r.route, ...csvCounts(r)]), ['Итого', ...csvCounts(s.totals)]]);
 }
 
 /** CSV строк сводки s по дням: день без ответа сервера - пустые счётчики и пометка. */
 export function daysCsv(s: PeriodSummary): string {
-  const rows = s.days.map((d) => (d.counts ? [formatDay(d.day), ...csvCounts(d.counts), 'есть'] : [formatDay(d.day), ...CSV_COUNT_COLUMNS.map(() => ''), 'нет ответа сервера']));
+  const rows = s.days.map((d) => (d.counts ? [dotDate(d.day), ...csvCounts(d.counts), 'есть'] : [dotDate(d.day), ...CSV_HEADERS.map(() => ''), 'нет ответа сервера']));
   const total = ['Итого', ...csvCounts(s.totals), s.missing.length > 0 ? `нет ответа за ${daysText(s.missing.length)}` : 'есть'];
-  return csvText([['Дата', ...CSV_COUNT_COLUMNS, 'Данные'], ...rows, total]);
+  return csvText([['Дата', ...CSV_HEADERS, 'Данные'], ...rows, total]);
+}
+
+/** Период той же длины, что range, сразу перед ним. */
+export function previousRange(range: DayRange): DayRange {
+  const n = dayCount(range);
+  return { from: addDays(range.from, -n), to: addDays(range.from, -1) };
+}
+
+/** Изменение показателя к прошлому периоду; null - сравнить не с чем. */
+export function delta(cur: number | null, prev: number | null | undefined): number | null {
+  return cur === null || prev === null || prev === undefined ? null : cur - prev;
+}
+
+/** Причина «Незачёта» для графика: ключ, подпись, пояснение и число рейсов. */
+export interface FailReason {
+  key: 'proven' | 'data' | 'config' | 'manual' | 'provisional';
+  label: string;
+  hint: string;
+  count: number;
+}
+
+/**
+ * Причины «Незачёта» по корзинам сервера: доказан наблюдениями,
+ * недостаточно данных, ошибка плана или настройки, решение диспетчера и
+ * предварительный незачёт рейса в пути (остаток failed без корзины).
+ */
+export function failReasons(c: SummaryCounts): FailReason[] {
+  const known = c.failed_proven + c.failed_data + c.failed_config + c.failed_manual;
+  return [
+    { key: 'proven', label: 'Доказан наблюдениями', hint: 'сход, пропуск участка, КП или остановок', count: c.failed_proven },
+    { key: 'data', label: 'Недостаточно данных', hint: 'может измениться после досылки данных', count: c.failed_data },
+    { key: 'config', label: 'Ошибка плана или настройки', hint: 'причина в плане рейса или правилах', count: c.failed_config },
+    { key: 'manual', label: 'Решение диспетчера', hint: 'ручной «Незачёт»', count: c.failed_manual },
+    { key: 'provisional', label: 'Рейс в пути', hint: 'предварительный незачёт, итог после завершения', count: Math.max(0, c.failed - known) },
+  ];
+}
+
+/** Ячейка книги по значению счётчика: число, доля или пустая. */
+function bookCell(v: number | null, kind: 'int' | 'pct', total: boolean): XlsxCell {
+  if (v === null) {
+    return total ? { v: '', s: 'totalText' } : null;
+  }
+  return { v, s: total ? (kind === 'pct' ? 'totalPct' : 'totalInt') : kind };
+}
+
+/** Строка книги: первая ячейка first и счётчики c (null - нет ответа сервера). */
+function bookRow(first: XlsxCell, c: SummaryCounts | null, total = false): XlsxCell[] {
+  if (!c) {
+    return [first, { v: 'нет ответа сервера', s: 'note' }];
+  }
+  return [first, ...REPORT_COLUMNS.map((col) => bookCell(col.value(c), col.kind, total))];
+}
+
+/**
+ * Книга Excel сводки s: листы «Итоги» (показатели периода, прошлый
+ * период prev и изменение, причины «Незачёта»), «По дням» и «По
+ * маршрутам» с закреплённой строкой заголовков, автофильтром и строкой
+ * «Итого». generated - когда сформирована, для подписи.
+ */
+export function summaryBook(s: PeriodSummary, prev: PeriodSummary | null, generated: string): XlsxSheet[] {
+  const head = (titles: string[]): XlsxCell[] => titles.map((t) => ({ v: t, s: 'header' }));
+  const titles = REPORT_COLUMNS.map((c) => c.title);
+  const widths = [14, ...REPORT_COLUMNS.map((c) => Math.max(11, Math.min(18, c.title.length + 2)))];
+  const period = `Период: ${rangeLabel(s.range)} (${daysText(dayCount(s.range))})`;
+  const note = s.missing.length > 0 ? `Нет ответа сервера за ${daysText(s.missing.length)}: ${s.missing.map(dotDate).join(', ')}; итоги без этих дней.` : 'Данные получены за все дни периода.';
+  const kpi: XlsxCell[][] = REPORT_COLUMNS.map((col) => {
+    const cur = col.value(s.totals);
+    const before = prev ? col.value(prev.totals) : null;
+    const d = prev && prev.totals.trips_total > 0 ? delta(cur, before) : null;
+    return [{ v: col.title, s: 'label' }, bookCell(cur, col.kind, false), bookCell(before, col.kind, false), bookCell(d, col.kind, false)];
+  });
+  const failed = s.totals.failed;
+  const reasons: XlsxCell[][] = failReasons(s.totals).map((r) => [{ v: r.label }, { v: r.count, s: 'int' }, failed > 0 ? { v: r.count / failed, s: 'pct' } : null, { v: r.hint, s: 'note' }]);
+  const summary: XlsxSheet = {
+    name: 'Итоги',
+    widths: [34, 16, 18, 46],
+    rows: [
+      [{ v: 'Сводка за период', s: 'title' }],
+      [{ v: period }],
+      [{ v: prev ? `Прошлый период: ${rangeLabel(prev.range)}` : 'Прошлый период: нет данных', s: 'note' }],
+      [{ v: `Сформировано: ${generated}. ${note}`, s: 'note' }],
+      [],
+      head(['Показатель', 'За период', 'Прошлый период', 'Изменение']),
+      ...kpi,
+      [],
+      head(['Причина «Незачёта»', 'Рейсов', 'Доля незачётов', 'Пояснение']),
+      ...reasons,
+      [{ v: 'Итого', s: 'totalText' }, { v: failed, s: 'totalInt' }, failed > 0 ? { v: 1, s: 'totalPct' } : { v: '', s: 'totalText' }, { v: '', s: 'totalText' }],
+    ],
+  };
+  const byDay: XlsxSheet = {
+    name: 'По дням',
+    widths,
+    freezeRows: 1,
+    filterRow: 1,
+    rows: [head(['Дата', ...titles]), ...s.days.map((d) => bookRow({ v: excelDate(d.day), s: 'date' }, d.counts)), bookRow({ v: 'Итого', s: 'totalText' }, s.totals, true)],
+  };
+  const byRoute: XlsxSheet = {
+    name: 'По маршрутам',
+    widths,
+    freezeRows: 1,
+    filterRow: 1,
+    rows: [head(['Маршрут', ...titles]), ...s.routes.map((r) => bookRow({ v: r.route }, r)), bookRow({ v: 'Итого', s: 'totalText' }, s.totals, true)],
+  };
+  return [summary, byDay, byRoute];
 }
 
 /** Записи журнала действий экрана по записям сервера, от новых к старым. */

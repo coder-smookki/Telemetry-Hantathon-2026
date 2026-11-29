@@ -1,0 +1,414 @@
+/*
+ * Дашборд сводки за период (screens/Summary.tsx) и графики отчётов
+ * (components/ReportCharts.tsx, полоса доли зачёта в DayChart): плитки
+ * показателей с изменением к прошлому периоду, горизонтальные столбцы,
+ * мини-столбцы в таблице маршрутов, панель выгрузки и печать отчёта на
+ * A4 в альбомной ориентации. Цвет состояния всегда дублируется текстом.
+ */
+
+.report-dash__actions {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.report-dash__print-meta {
+  display: none;
+}
+
+.export-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.export-bar__label {
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+/* Плитки показателей: 4 в ряд, на узком экране - 2 */
+.report-dash .metrics.kpis {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 20px;
+}
+
+.report-dash .metric.kpi {
+  padding: 24px 26px;
+  gap: 6px;
+}
+
+.report-dash .kpi .metric__value {
+  font-size: 44px;
+  line-height: 50px;
+  letter-spacing: -1.5px;
+  font-variant-numeric: normal;
+  white-space: nowrap;
+}
+
+.kpi__delta {
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.kpi__delta--good {
+  color: var(--pass);
+}
+
+.kpi__delta--bad {
+  color: var(--fail);
+}
+
+.metric--dark .kpi__delta,
+.metric--accent .kpi__delta {
+  color: rgb(255 255 255 / 82%);
+}
+
+/* Две карточки рядом: доля по маршрутам и причины */
+.report-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--gap);
+  align-items: start;
+}
+
+.report-card {
+  min-width: 0;
+}
+
+/* Полоса доли зачёта в графике по дням */
+.day-chart__rate {
+  fill: none;
+  stroke: var(--plan);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.day-chart__dot {
+  fill: var(--plan);
+  stroke: var(--surface);
+  stroke-width: 2;
+}
+
+.day-chart__key--rate {
+  background: var(--plan);
+}
+
+.day-chart__axis--title {
+  font-weight: 600;
+  fill: var(--text);
+}
+
+/* Горизонтальные столбцы */
+.hbar {
+  position: relative;
+  min-width: 0;
+}
+
+.hbar__svg {
+  display: block;
+  width: 100%;
+  overflow: visible;
+  border-radius: 8px;
+}
+
+.hbar__svg:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 4px;
+}
+
+.hbar__label {
+  fill: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.hbar__flag {
+  fill: var(--fail);
+  font-weight: 600;
+}
+
+.hbar__value {
+  fill: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.hbar__track {
+  fill: var(--subtle);
+}
+
+.hbar__bar--pass {
+  fill: var(--pass);
+}
+
+.hbar__bar--fail {
+  fill: var(--fail);
+}
+
+.hbar__bar--neutral {
+  fill: #f2a600;
+}
+
+.hbar__bar--muted {
+  fill: #8c8c8c;
+}
+
+.hbar__band {
+  fill: var(--row);
+}
+
+.is-active .hbar__bar {
+  opacity: 0.85;
+}
+
+.hbar__hit {
+  fill: transparent;
+  cursor: pointer;
+}
+
+.hbar__mark {
+  stroke: var(--text);
+  stroke-width: 1;
+  shape-rendering: crispEdges;
+}
+
+.hbar__mark-label {
+  fill: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.hbar__tip {
+  position: absolute;
+  right: 0;
+  z-index: 2;
+  display: grid;
+  gap: 2px;
+  max-width: 260px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line-2);
+  box-shadow: 0 8px 24px rgb(34 34 34 / 12%);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 17px;
+  pointer-events: none;
+}
+
+.hbar__tip[hidden] {
+  display: none;
+}
+
+.hbar__tip-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* Таблица маршрутов: сортировка и мини-столбцы */
+.sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sort-btn:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.sort-btn__mark {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+[aria-sort='ascending'] .sort-btn__mark,
+[aria-sort='descending'] .sort-btn__mark {
+  color: var(--text);
+}
+
+.share--low .share__fill {
+  background: var(--fail);
+}
+
+.table--routes .share {
+  min-width: 140px;
+}
+
+.minibars {
+  display: block;
+}
+
+.minibars__bar {
+  fill: var(--pass);
+}
+
+.minibars__bar--low {
+  fill: var(--fail);
+}
+
+.minibars__none {
+  fill: var(--line-2);
+}
+
+@media (max-width: 1279px) {
+  .report-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 1100px) {
+  .report-dash .kpi .metric__value {
+    font-size: 36px;
+    line-height: 42px;
+  }
+}
+
+@media (max-width: 767px) {
+  .report-dash .metrics.kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  .report-dash .metric.kpi {
+    padding: 16px;
+  }
+
+  .report-dash .kpi .metric__value {
+    font-size: 28px;
+    line-height: 34px;
+    letter-spacing: -0.5px;
+  }
+
+  .kpi__delta {
+    font-size: 12px;
+  }
+}
+
+@media (min-width: 1920px) {
+  .report-dash .metrics.kpis {
+    gap: 24px;
+  }
+
+  .report-dash .kpi .metric__value {
+    font-size: 52px;
+    line-height: 58px;
+  }
+}
+
+/* Печать: отчёт A4 в альбомной ориентации без кнопок и фильтров */
+@page {
+  size: A4 landscape;
+  margin: 10mm;
+}
+
+@media print {
+  .report-dash .page-head__aside,
+  .report-dash .toolbar,
+  .report-dash .export-bar,
+  .report-dash .caption,
+  .hbar__tip,
+  .day-chart__tip {
+    display: none !important;
+  }
+
+  .report-dash__print-meta {
+    display: block;
+    margin: 4px 0 8px;
+    color: var(--text-2);
+    font-size: 11px;
+  }
+
+  .report-dash .page-head__subtitle,
+  .report-dash .page-head p {
+    display: none;
+  }
+
+  .report-dash .stack {
+    gap: 10px;
+  }
+
+  .report-dash .card {
+    padding: 12px 14px;
+    border-radius: 12px;
+    border: 1px solid var(--line-2);
+    box-shadow: none;
+    break-inside: avoid;
+  }
+
+  .report-dash .metrics.kpis {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .report-dash .metric.kpi {
+    padding: 8px 12px;
+    border-radius: 10px;
+    break-inside: avoid;
+  }
+
+  .report-dash .kpi .metric__value {
+    font-size: 24px;
+    line-height: 28px;
+    letter-spacing: 0;
+  }
+
+  .report-dash .kpi .metric__note {
+    display: none;
+  }
+
+  .metric--dark,
+  .metric--accent {
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+
+  .report-dash .report-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .report-dash .disclosure {
+    display: none;
+  }
+
+  .report-dash .table {
+    font-size: 10px;
+    line-height: 14px;
+  }
+
+  .report-dash .table th,
+  .report-dash .table td {
+    padding: 3px 6px;
+  }
+
+  .report-dash .table tbody tr {
+    height: auto;
+    break-inside: avoid;
+  }
+
+  .report-dash .day-chart__svg {
+    height: 240px;
+  }
+
+  .report-dash svg {
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+}

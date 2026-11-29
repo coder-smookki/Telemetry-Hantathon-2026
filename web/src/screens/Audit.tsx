@@ -4,15 +4,19 @@
  * и объекта. Таблица «История изменений»: время, кто (имя и роль), действие,
  * объект и итог, причина (отказ в доступе - по-русски, с путём запроса);
  * на телефоне строки таблицы показываются карточками. Журнал только
- * дополняется: прежние решения не перезаписываются. Доступен диспетчеру и
+ * дополняется: прежние решения не перезаписываются. Длинный журнал
+ * выводится по страницам (по 20, размер меняется), фильтры видны при
+ * прокрутке. Доступен диспетчеру и
  * инженеру данных.
  */
 import { useState } from 'react';
 import { useLive, useSession } from '../app/context';
 import { formatRoute, tripRoute } from '../app/router';
 import { useAsync } from '../app/useAsync';
-import { Card, Empty, ErrorState, FilterSelect, Loading, Notice, PageHeader } from '../components/ui';
+import { usePaging } from '../app/useLimit';
+import { Card, Empty, ErrorState, FilterSelect, Loading, Notice, PageHeader, Pager } from '../components/ui';
 import { formatDateTime, timeZoneLabel } from '../domain/format';
+import { DEFAULT_PAGE_SIZE, pageOf } from '../domain/paging';
 import { auditActionLabel, auditEntries, auditReasonText } from '../domain/summary';
 import { resultView } from '../domain/verdict';
 
@@ -42,12 +46,14 @@ export function AuditScreen() {
       (actor === '' || e.actor === actor) &&
       (object === '' || (object === 'trip' ? e.trip_id !== '' : object === 'zone' ? e.zone_id !== '' : e.trip_id === '' && e.zone_id === '' && e.action !== DENIED)),
   );
+  const paging = usePaging([period, action, actor, object].join('|'), DEFAULT_PAGE_SIZE);
+  const page = pageOf(items.length, paging.page, paging.size);
   const actions = [...new Set((log.data ?? []).map((e) => e.action))];
   const actors = [...new Set((log.data ?? []).map((e) => e.actor))].filter((a) => a !== '');
   return (
     <>
       <PageHeader title="Журнал действий" subtitle={`Ручные решения, пересчёты и зоны помех · время местное, ${timeZoneLabel(new Date(now))}`} />
-      <div className="toolbar__group" role="group" aria-label="Фильтры журнала">
+      <div className="toolbar__group toolbar--sticky" role="group" aria-label="Фильтры журнала">
         <FilterSelect label="Период" value={period} onChange={setPeriod} options={[{ value: '', label: 'Сегодня' }, { value: 'all', label: 'Все записи' }]} />
         <FilterSelect label="Действие" value={action} onChange={setAction} options={[{ value: '', label: 'Все' }, ...actions.map((a) => ({ value: a, label: auditActionLabel(a) }))]} />
         <FilterSelect label="Пользователь" value={actor} onChange={setActor} keepCase={actor !== ''} options={[{ value: '', label: 'Все' }, ...actors.map((a) => ({ value: a, label: a }))]} />
@@ -71,7 +77,7 @@ export function AuditScreen() {
                 </tr>
               </thead>
               <tbody>
-                {items.map((e) => (
+                {items.slice(page.from, page.to).map((e) => (
                   <tr key={e.id}>
                     <th scope="row">{formatDateTime(e.at)}</th>
                     <td data-label="Кто">
@@ -90,6 +96,7 @@ export function AuditScreen() {
             </table>
           </div>
         ) : null}
+        <Pager page={page} noun={['записи', 'записей', 'записей']} label="Страницы журнала" onPage={paging.setPage} onSize={paging.setSize} />
         <Notice tone="danger">История сохраняет автора, время и основание. Предыдущее решение не перезаписывается.</Notice>
       </Card>
     </>

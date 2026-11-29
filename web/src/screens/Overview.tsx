@@ -9,10 +9,11 @@
  */
 import { useMemo, useState } from 'react';
 import type { LivePosition, RoutePattern, TripCard, TripSummary } from '../api/types';
+import { routeAllowed } from '../app/access';
 import { CitySelect, useCityScope } from '../app/city';
 import { useLive, useSession } from '../app/context';
 import { usePatterns, useTripCards } from '../app/data';
-import { formatRoute, navigate, tripRoute } from '../app/router';
+import { emptyEventsQuery, emptyTripsQuery, formatRoute, navigate, tripRoute } from '../app/router';
 import { useAsync } from '../app/useAsync';
 import { useSettings } from '../app/useSettings';
 import { Icon, type IconName } from '../components/Icon';
@@ -150,7 +151,7 @@ export function Overview() {
     return trips.filter(needsAttention).sort((a, b) => live(a) - live(b) || b.planned_start.localeCompare(a.planned_start));
   }, [trips]);
   const lostTrips = trips.filter((t) => t.lifecycle === 'IN_PROGRESS' && fleet.some((p) => p.device_id === t.vehicle_id && isPositionStale(p, serverNow)));
-  const cards = useTripCards(attention.slice(0, 8));
+  const cards = useTripCards(attention.slice(0, ATTENTION_ROWS));
   const activeZones = (zones.data?.items ?? []).filter((z) => zoneState(z, now) === 'active' && validLatLon(z.center));
   const polygons: PolygonLayer[] = useMemo(() => [{ id: 'zones', polygons: layers.zones ? activeZones.map((z) => circlePolygon(z.center, z.radius_m)) : [], fill: '#C4232F', opacity: 0.14, outline: '#C4232F' }], [activeZones, layers.zones]);
   const lines: LineLayer[] = useMemo(() => {
@@ -185,12 +186,14 @@ export function Overview() {
   );
   const fit = useMemo(() => (markers.length > 0 ? markers.map((m) => m.lngLat) : local.flatMap((p) => p.shape.filter(validLatLon).map(toLngLat))), [markers, local]);
   const rows: AttentionRow[] = [
-    ...lostTrips.slice(0, 3).map((t) => {
+    ...lostTrips.slice(0, LOST_ROWS).map((t) => {
       const p = fleet.find((f) => f.device_id === t.vehicle_id);
       return { key: `link-${t.trip_id}`, href: formatRoute({ name: 'vehicle', deviceId: t.vehicle_id }), icon: 'offline' as const, tone: 'warn' as const, title: `Нет связи с ТС · ${t.vehicle_id}`, meta: p ? `с ${formatTime(p.received_at)} · ${formatDuration((serverNow - Date.parse(p.received_at)) / 1000)} без пакетов` : 'нет свежих данных' };
     }),
-    ...attention.slice(0, 8).map((t) => attentionRow(t, patterns[t.pattern_id], cards[t.trip_id])),
+    ...attention.slice(0, ATTENTION_ROWS).map((t) => attentionRow(t, patterns[t.pattern_id], cards[t.trip_id])),
   ];
+  const attentionTotal = lostTrips.length + attention.length;
+  const queueRoute = routeAllowed({ name: 'events', query: emptyEventsQuery }, caps) ? { name: 'events' as const, query: emptyEventsQuery } : { name: 'trips' as const, query: emptyTripsQuery };
   const today = period === '';
   const head = (
     <PageHeader
@@ -223,7 +226,7 @@ export function Overview() {
       <div className="metrics" role="group" aria-label="Сводка">
         <Metric variant="dark" label="На линии" value={counts.onLine} note={`Из ${String(counts.vehicles)} ТС с данными`} />
         <Metric variant="accent" label="Требуют внимания" value={counts.attention + counts.lost} note={`${String(counts.failing)} незачёт · ${String(counts.lost)} нет связи · ${String(counts.decisions)} ждут решения`} />
-        <Metric label="В пути" value={counts.inProgress} note={`предв. незачёт ${String(counts.provFail)} · неизв. ${String(counts.provUnknown)}`} />
+        <Metric label="Рейсов в пути" value={counts.inProgress} note={`пока незачёт ${String(counts.provFail)} · не определено ${String(counts.provUnknown)}`} />
         <Metric label={today ? 'Завершено сегодня' : 'Завершено'} value={counts.finished} note={`зачёт ${String(counts.passed)} · незачёт ${String(counts.failed)}`} />
       </div>
       <div className="grid-2 overview-grid">
@@ -278,24 +281,39 @@ export function Overview() {
         </Card>
         <Card title="Требуют внимания" titleId="attention-title">
           <p className="muted">
-            {rows.length} {plural(rows.length, 'событие', 'события', 'событий')} · {state.lastSyncAt ? formatTime(new Date(state.lastSyncAt).toISOString()) : ''}
+            {attentionTotal} {plural(attentionTotal, 'событие', 'события', 'событий')}
+            {attentionTotal > rows.length ? `, показаны первые ${String(rows.length)}` : ''} · {state.lastSyncAt ? formatTime(new Date(state.lastSyncAt).toISOString()) : ''}
           </p>
           {rows.length === 0 ? (
             <Empty title="Всё в порядке" text="Нет рейсов с незачётом, потерей связи, нехваткой данных или ждущих решения." icon="check" />
           ) : (
             <ul className="attention">
-              {rows.slice(0, 8).map((r) => (
+              {rows.map((r) => (
                 <li key={r.key}>
                   <ListLink href={r.href} icon={r.icon} tone={r.tone} title={r.title} meta={r.meta} />
                 </li>
               ))}
             </ul>
           )}
+          {attentionTotal > rows.length ? (
+            <div className="table-foot">
+              <p className="caption">Ещё {attentionTotal - rows.length} в очереди</p>
+              <a className="btn btn--outline btn--sm" href={formatRoute(queueRoute)}>
+                {queueRoute.name === 'events' ? 'Вся очередь событий' : 'Все рейсы'}
+              </a>
+            </div>
+          ) : null}
         </Card>
       </div>
     </>
   );
 }
+
+/** Строк потери связи в списке «Требуют внимания». */
+const LOST_ROWS = 3;
+
+/** Строк рейсов в списке «Требуют внимания»; остальные - в очереди событий. */
+const ATTENTION_ROWS = 8;
 
 /** Таблица ТС: текстовая замена карты с рейсом, временем точки и свежестью; длинный список прокручивается внутри панели. */
 function VehicleTable({ fleet, trips, serverNow }: { fleet: LivePosition[]; trips: TripSummary[]; serverNow: number }) {

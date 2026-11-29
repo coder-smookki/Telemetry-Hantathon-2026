@@ -148,3 +148,13 @@ export function plural(n: number, one: string, few: string, many: string): strin
   }
   return many;
 }
+
+/** Доля v (0..1) по-русски с одним знаком после запятой: 0.682 - "68,2 %". */
+export function formatShare(v: number): string {
+  return `${(v * 100).toLocaleString('ru-RU', { minimumFractionDigits: 0, maximumFractionDigits: 1 })} %`;
+}
+
+/** Целое число по-русски с пробелом между разрядами: 12345 - "12 345". */
+export function formatCount(v: number): string {
+  return v.toLocaleString('ru-RU');
+}

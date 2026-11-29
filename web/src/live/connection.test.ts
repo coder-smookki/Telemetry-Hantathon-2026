@@ -263,6 +263,6 @@ describe('connection pill', () => {
 
   it('names the in-browser server in demo mode and ignores the browser network there', () => {
     const h = answers(emptyHistory, 0.3, [t(59, 20)]);
-    expect(pillView({ ...base, history: h, demo: true, online: false })).toMatchObject({ tone: 'ok', label: '0,3 мс', description: 'Задержка до демо-сервера в браузере 0,3 мс, связь в норме' });
+    expect(pillView({ ...base, history: h, demo: true, online: false })).toMatchObject({ tone: 'ok', label: '0,3 мс', description: 'Задержка до сервера 0,3 мс, связь в норме' });
   });
 });
