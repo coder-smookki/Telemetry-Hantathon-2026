@@ -373,10 +373,25 @@ export function Wallboard() {
 
   useEffect(() => {
     const selector = pendingFocus.current;
-    if (selector) {
-      pendingFocus.current = null;
-      document.querySelector<HTMLElement>(selector)?.focus();
+    if (!selector) {
+      return;
     }
+    pendingFocus.current = null;
+    // Элемент панели настройки может стать фокусируемым на кадр позже
+    // рендера (панель появляется анимацией): повторяем до 10 кадров, пока
+    // фокус не окажется на нём, иначе клавиатура теряет место.
+    // Повторы не отменяются при следующем рендере: табло перерисовывается
+    // с каждым обновлением данных, а попытки сами заканчиваются через 10 кадров.
+    let tries = 0;
+    const attempt = () => {
+      const el = document.querySelector<HTMLElement>(selector);
+      el?.focus();
+      if ((!el || document.activeElement !== el) && tries < 10) {
+        tries += 1;
+        requestAnimationFrame(attempt);
+      }
+    };
+    attempt();
   });
 
   const commit = (next: BoardLayout, message: string, undoable: boolean) => {
