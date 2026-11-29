@@ -618,10 +618,6 @@ func TestU09RestartBurstLatePacket(t *testing.T) {
 	}
 	sum := second.w.stats.snapshot(time.Now(), 0)
 	lane := sum.Lanes[bus.LaneLate]
-	// Доставка «хотя бы один раз»: на медленном раннере брокер может
-	// повторно доставить сообщения после AckWait, поэтому дублей не меньше
-	// заложенных, а не ровно столько; отсутствие лишних наблюдений и строк
-	// журнала проверено выше точными счётчиками.
 	if lane.Duplicates < int64(len(dups)) || lane.Accepted != int64(len(burst)+len(late)) {
 		t.Fatalf("after restart: accepted %d, duplicates %d; want %d and at least %d", lane.Accepted, lane.Duplicates, len(burst)+len(late), len(dups))
 	}
