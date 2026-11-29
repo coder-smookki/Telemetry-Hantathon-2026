@@ -3,7 +3,8 @@
  * телефоне) и раздел «Ещё» нижней панели телефона. Уведомления - те же
  * события потока, что в колокольчике, по уровню уведомлений профиля:
  * потеря связи, подтверждённый сход, рейс ждёт решения; новые сверху, с
- * категорией и переходом к рейсу или ТС. Профиль - данные ключа из
+ * категорией и переходом к рейсу или ТС, вкладками по виду и
+ * «Показать ещё» для длинного списка. Профиль - данные ключа из
  * GET /api/v1/me: имя (для ключа, названного по роли, - название роли),
  * организация, роль (назначает администратор), права, уровень
  * уведомлений на этом устройстве, рабочее место роли и выход. «Ещё» -
@@ -16,13 +17,14 @@ import { useLive, useSession } from '../app/context';
 import { formatRoute, tripRoute, type Route } from '../app/router';
 import { NOTICE_LEVELS, noticeLevelLabel, type NoticeLevel } from '../app/settings';
 import { useAsync } from '../app/useAsync';
+import { useLimit } from '../app/useLimit';
 import { PHONE_QUERY, useMediaQuery } from '../app/useMediaQuery';
 import { useSettings } from '../app/useSettings';
 import { displayName, initials, organizationTitle, permissionLabels, workplace } from '../auth/profile';
 import { Icon, type IconName } from '../components/Icon';
 import { useVisibleNotices } from '../components/Notifications';
 import { useToast } from '../components/Toasts';
-import { Badge, Card, Empty, ListLink, PageHeader, Tag, type BadgeTone, type TileTone } from '../components/ui';
+import { Badge, Card, Empty, ListLink, PageHeader, ShowMore, TabButtons, Tag, type BadgeTone, type TileTone } from '../components/ui';
 import { formatTime, plural } from '../domain/format';
 import type { AppNotice } from '../live/notify';
 import { unreadCount } from '../live/notify';
@@ -39,12 +41,26 @@ function look(n: AppNotice): { icon: IconName; tone: TileTone; category: string;
   }
 }
 
+/** Вкладки уведомлений по виду события. */
+const NOTICE_TABS: { id: '' | AppNotice['kind']; label: string }[] = [
+  { id: '', label: 'Все' },
+  { id: 'deviation', label: 'Сходы' },
+  { id: 'link-lost', label: 'Потеря связи' },
+  { id: 'decision', label: 'Ждут решения' },
+];
+
+/** Уведомлений, видимых сразу и добавляемых «Показать ещё». */
+const NOTICES_STEP = 20;
+
 /** Экран уведомлений: события по уровню уведомлений профиля. */
 export function NotificationsScreen() {
   const { state, markNoticesRead } = useLive();
   const { settings } = useSettings();
-  const notices = useVisibleNotices();
-  const unread = unreadCount(notices, state.noticesReadAt);
+  const all = useVisibleNotices();
+  const [kind, setKind] = useState('');
+  const notices = all.filter((n) => kind === '' || n.kind === kind);
+  const [limit, more] = useLimit(NOTICES_STEP, kind);
+  const unread = unreadCount(all, state.noticesReadAt);
   return (
     <>
       <PageHeader
@@ -63,15 +79,18 @@ export function NotificationsScreen() {
         <p className="muted">
           Показаны события по уровню профиля «{noticeLevelLabel(settings.noticeLevel)}». <a href={formatRoute({ name: 'profile' })}>Изменить</a>
         </p>
+        {all.length > 0 ? <TabButtons label="Вид уведомлений" value={kind} onChange={setKind} items={NOTICE_TABS.map((t) => ({ id: t.id, label: `${t.label} · ${String(t.id === '' ? all.length : all.filter((n) => n.kind === t.id).length)}` }))} /> : null}
         {notices.length === 0 ? (
           settings.noticeLevel === 'off' ? (
             <Empty title="Уведомления о событиях выключены" text="Включите их в профиле: колокольчик и этот список снова начнут собирать события." icon="bell" />
+          ) : all.length > 0 ? (
+            <Empty title="Таких уведомлений нет" text="Выберите другую вкладку." icon="bell" />
           ) : (
             <Empty title="Уведомлений нет" text="Здесь появятся сходы, потеря связи с ТС и рейсы, которые ждут решения." icon="bell" />
           )
         ) : (
           <ul className="attention">
-            {notices.map((n) => {
+            {notices.slice(0, limit).map((n) => {
               const l = look(n);
               return (
                 <li key={n.id}>
@@ -99,6 +118,7 @@ export function NotificationsScreen() {
             })}
           </ul>
         )}
+        <ShowMore shown={Math.min(limit, notices.length)} total={notices.length} step={NOTICES_STEP} onMore={more} noun={['уведомления', 'уведомлений', 'уведомлений']} />
       </Card>
     </>
   );
@@ -106,10 +126,10 @@ export function NotificationsScreen() {
 
 /** Данные профиля ключа для экранов профиля и «Ещё». */
 function useProfile() {
-  const { client, caps, demo } = useSession();
+  const { client, caps } = useSession();
   const me = useAsync('me', (signal) => client.me(signal));
   const name = displayName(me.data?.name, caps.label);
-  const org = me.data ? organizationTitle(me.data.tenant_id, demo !== null) : me.error ? 'нет данных' : 'загружаем...';
+  const org = me.data ? organizationTitle(me.data.tenant_id) : me.error ? 'нет данных' : 'загружаем...';
   const keyName = me.data?.name.trim() ?? '';
   return { me, name, org, keyName: keyName !== '' && keyName !== name ? keyName : '', perms: me.data ? permissionLabels(me.data.permissions) : [] };
 }

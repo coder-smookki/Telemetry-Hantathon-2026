@@ -291,7 +291,7 @@ function Catalog({ open, layout, caps, onAdd, onClose }: { open: boolean; layout
 
 /** Экран табло. */
 export function Wallboard() {
-  const { caps, demo } = useSession();
+  const { caps } = useSession();
   const data = useBoardData();
   const [storage] = useState(browserStorage);
   const [layout, setLayout] = useState(() => loadLayout(storage));
@@ -508,12 +508,6 @@ export function Wallboard() {
         <header className="wb-head">
           <h1 className="sr-only">Обзор во весь экран</h1>
           <Logo inverse />
-          {demo ? (
-            <span className="wb-demo">
-              <Icon name="demo" size={20} />
-              Демо-данные
-            </span>
-          ) : null}
           <WallboardStatus />
           <span className="wb-head__spacer" />
           <div className="wb-head__actions">

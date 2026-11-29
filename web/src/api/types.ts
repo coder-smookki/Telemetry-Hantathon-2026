@@ -217,6 +217,14 @@ export interface RouteSummary {
   final: number;
   deviations: number;
   manual_decisions: number;
+  /** «Незачёт», доказанный наблюдениями (корзина failed_proven). */
+  failed_proven: number;
+  /** «Незачёт: недостаточно данных» (корзина failed_data). */
+  failed_data: number;
+  /** «Незачёт» из-за ошибки плана или настройки (корзина failed_config). */
+  failed_config: number;
+  /** «Незачёт» ручным решением диспетчера (корзина failed_manual). */
+  failed_manual: number;
 }
 
 /**
@@ -236,6 +244,10 @@ export interface DaySummary {
   final: number;
   deviations: number;
   manual_decisions: number;
+  failed_proven: number;
+  failed_data: number;
+  failed_config: number;
+  failed_manual: number;
   routes: RouteSummary[];
 }
 

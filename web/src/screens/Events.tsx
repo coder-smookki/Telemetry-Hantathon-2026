@@ -2,7 +2,10 @@
  * События (D04): очередь событий диспетчера - нарушения, затем качество
  * данных, затем справочные - с вкладками обработки (новые, в работе,
  * закрытые), фильтрами города (app/city.tsx), типа и маршрута,
- * сортировкой и панелью выбранного события с картой, границами,
+ * сортировкой, свёрткой повторов (один тип события одного ТС - одна строка
+ * со счётчиком, раскрывается по щелчку), постраничным выводом с выбором
+ * размера страницы (страница, размер и свёртка - в адресе), фильтрами,
+ * которые остаются видны при прокрутке, и панелью выбранного события с картой, границами,
  * длительностью, удалением и действиями
  * «Взять в работу», «Открыть доказательства», «Связаться с водителем».
  * Обработка хранится на сервере (GET /api/v1/events); пока сервер её не
@@ -21,8 +24,9 @@ import { useAsync } from '../app/useAsync';
 import { type IconName } from '../components/Icon';
 import { useToast } from '../components/Toasts';
 import { TripMap } from '../components/TripMap';
-import { Badge, Card, Empty, ErrorState, FilterSelect, ListLink, Loading, Notice, PageHeader, TabButtons, type TileTone } from '../components/ui';
+import { Badge, Card, Empty, ErrorState, FilterSelect, ListLink, Loading, PageHeader, Pager, TabButtons, type TileTone } from '../components/ui';
 import { formatDistance, formatTime, plural, timeZoneLabel } from '../domain/format';
+import { groupRepeats, pageOf, pageSize, repeatKey, type Group } from '../domain/paging';
 import { durationRange, eventMeta, eventSpan, eventTitle, routeLabel, routeNumber } from '../domain/trip';
 import { eventKind } from '../domain/verdict';
 import { sortedTrips } from '../live/store';
@@ -33,6 +37,9 @@ const ONE_COLUMN = '(max-width: 1023px)';
 
 /** Идентификатор панели выбранного события: к ней прокручивается экран в одну колонку. */
 const DETAIL_ID = 'event-detail';
+
+/** Строк очереди на странице по умолчанию: очередь видна целиком рядом с панелью события. */
+const QUEUE_PAGE = 10;
 
 /** Подписи состояний обработки. */
 const STATES: { id: EventState; label: string }[] = [
@@ -73,6 +80,53 @@ function fromCards(trips: TripSummary[], cards: ReturnType<typeof useTripCards>)
   });
 }
 
+/**
+ * Строка очереди: одно событие или свёрнутые повторы одного ТС со
+ * счётчиком «×N». Щелчок по свёрнутой строке выбирает последнее событие и
+ * раскрывает остальные; раскрытые повторы - короткие строки со временем.
+ */
+function QueueRow({ group, selected, open, onSelect, onToggle }: { group: Group<QueueEvent>; selected: string | undefined; open: boolean; onSelect: (id: string) => void; onToggle: () => void }) {
+  const e = group.head;
+  const l = look(e.event);
+  const more = group.items.length - 1;
+  const title = (
+    <>
+      {eventTitle(e.event, e.vehicle_id)}
+      {more > 0 ? (
+        <span className="attention__count" aria-label={`${String(group.items.length)} ${plural(group.items.length, 'событие', 'события', 'событий')}`}>
+          ×{group.items.length}
+        </span>
+      ) : null}
+    </>
+  );
+  return (
+    <li>
+      <ListLink
+        icon={l.icon}
+        tone={l.tone}
+        current={group.items.some((x) => x.id === selected) && (!open || selected === e.id)}
+        title={title}
+        meta={`${eventMeta(e.event)}${e.assignee ? ` · ${e.assignee}` : ''}${more > 0 ? ` · ещё ${String(more)} ${plural(more, 'такое', 'таких', 'таких')}` : ''}`}
+        onClick={() => {
+          onSelect(e.id);
+          if (more > 0) {
+            onToggle();
+          }
+        }}
+      />
+      {more > 0 && open ? (
+        <ul className="attention__more" aria-label="Повторы события">
+          {group.items.slice(1).map((x) => (
+            <li key={x.id}>
+              <ListLink icon={l.icon} tone={l.tone} current={x.id === selected} title={eventMeta(x.event)} meta={x.assignee ?? ''} onClick={() => { onSelect(x.id); }} />
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </li>
+  );
+}
+
 /** Экран событий с фильтром query из адреса. */
 export function Events({ query }: { query: EventsQuery }) {
   const { client, caps, signOut } = useSession();
@@ -89,15 +143,36 @@ export function Events({ query }: { query: EventsQuery }) {
   const items = useMemo(() => queued.filter((e) => scope.matches(e)), [queued, scope]);
   const [assign, setAssign] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const stateTab = (query.state || 'new') as EventState;
   const types = [...new Set(items.map((e) => e.event.type))];
   const routes = [...new Set(items.map((e) => routeNumber(patterns[e.pattern_id], e.pattern_id)))].sort((a, b) => a.localeCompare(b, 'ru', { numeric: true }));
   const shown = items
     .filter((e) => (missing || e.state === stateTab) && (query.type === '' || e.event.type === query.type) && (query.route === '' || routeNumber(patterns[e.pattern_id], e.pattern_id) === query.route))
     .sort((a, b) => (query.sort === 'time' ? 0 : rank(a.event) - rank(b.event)) || b.event.start.earliest.localeCompare(a.event.start.earliest));
-  const selected = shown.find((e) => e.id === query.id) ?? shown[0];
+  const folded = query.group !== 'all';
+  const groups = useMemo(() => (folded ? groupRepeats(shown, repeatKey) : shown.map((e) => ({ key: e.id, head: e, items: [e] }))), [folded, shown]);
+  const size = pageSize(query.size, QUEUE_PAGE);
+  const page = pageOf(groups.length, query.page, size);
+  const visible = groups.slice(page.from, page.to);
+  const selected = shown.find((e) => e.id === query.id) ?? visible[0]?.head;
   const setQuery = (patch: Partial<EventsQuery>) => {
     navigate({ name: 'events', query: { ...query, ...patch } });
+  };
+  /** Фильтр поменялся: к первой странице и без выбранного события. */
+  const refilter = (patch: Partial<EventsQuery>) => {
+    setQuery({ ...patch, id: '', page: '' });
+  };
+  const toggle = (key: string) => {
+    setOpen((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+      return next;
+    });
   };
   const select = (id: string) => {
     setQuery({ id });
@@ -141,34 +216,32 @@ export function Events({ query }: { query: EventsQuery }) {
   return (
     <>
       <PageHeader title="События" subtitle={`Нарушения -> качество данных -> справочно · новые сверху${state.lastSyncAt ? ` · данные на ${formatTime(new Date(state.lastSyncAt).toISOString()).slice(0, 5)} (${timeZoneLabel(new Date(now))})` : ''}`} />
-      <div className="toolbar toolbar--split">
-        {missing ? <span className="muted">Статусы обработки событий сервер пока не хранит: показаны события начатых рейсов.</span> : <TabButtons label="Состояние обработки" value={stateTab} onChange={(id) => { setQuery({ state: id, id: '' }); }} items={STATES.map((s) => ({ id: s.id, label: s.id === 'closed' ? s.label : `${s.label} · ${String(counts?.[s.id] ?? 0)}` }))} />}
+      <div className="toolbar toolbar--split toolbar--sticky">
+        {missing ? <span className="muted">Статусы обработки событий сервер пока не хранит: показаны события начатых рейсов.</span> : <TabButtons label="Состояние обработки" value={stateTab} onChange={(id) => { refilter({ state: id }); }} items={STATES.map((s) => ({ id: s.id, label: s.id === 'closed' ? s.label : `${s.label} · ${String(counts?.[s.id] ?? 0)}` }))} />}
         <div className="toolbar__group">
           <CitySelect scope={scope} />
-          <FilterSelect label="Тип события" value={query.type} onChange={(v) => { setQuery({ type: v, id: '' }); }} options={[{ value: '', label: 'Все' }, ...types.map((t) => ({ value: t, label: eventKind(t).label }))]} />
-          <FilterSelect label="Маршрут" value={query.route} onChange={(v) => { setQuery({ route: v, id: '' }); }} options={[{ value: '', label: 'Все' }, ...routes.map((r) => ({ value: r, label: `№ ${r}` }))]} />
-          <FilterSelect label="Сортировка" value={query.sort} onChange={(v) => { setQuery({ sort: v }); }} options={[{ value: '', label: 'По важности' }, { value: 'time', label: 'По времени' }]} />
+          <FilterSelect label="Тип события" value={query.type} onChange={(v) => { refilter({ type: v }); }} options={[{ value: '', label: 'Все' }, ...types.map((t) => ({ value: t, label: eventKind(t).label }))]} />
+          <FilterSelect label="Маршрут" value={query.route} onChange={(v) => { refilter({ route: v }); }} options={[{ value: '', label: 'Все' }, ...routes.map((r) => ({ value: r, label: `№ ${r}` }))]} />
+          <FilterSelect label="Сортировка" value={query.sort} onChange={(v) => { setQuery({ sort: v, page: '' }); }} options={[{ value: '', label: 'По важности' }, { value: 'time', label: 'По времени' }]} />
+          <FilterSelect label="Повторы" value={query.group} onChange={(v) => { setQuery({ group: v, page: '' }); }} options={[{ value: '', label: 'Свёрнуты' }, { value: 'all', label: 'Все строки' }]} />
         </div>
       </div>
       <div className={`grid-events${selected ? '' : ' grid-events--single'}`}>
         <Card title="Очередь событий" titleId="events-title">
           <p className="muted">
             {shown.length} {plural(shown.length, 'событие', 'события', 'событий')}
+            {folded && groups.length < shown.length ? ` · ${String(groups.length)} ${plural(groups.length, 'строка', 'строки', 'строк')}, повторы одного ТС свёрнуты` : ''}
             {state.lastSyncAt ? ` · ${formatTime(new Date(state.lastSyncAt).toISOString())}` : ''}
           </p>
           {queue.loading && !missing ? <Loading text="Собираем события" /> : null}
           {queue.error && !missing ? <ErrorState error={queue.error} onRetry={queue.reload} onSignOut={signOut} /> : null}
           {!queue.loading && shown.length === 0 ? <Empty title="Событий нет" text="В выбранной вкладке и по фильтрам событий нет." icon="check" /> : null}
           <ul className="attention">
-            {shown.slice(0, 40).map((e) => {
-              const l = look(e.event);
-              return (
-                <li key={e.id}>
-                  <ListLink icon={l.icon} tone={l.tone} current={selected?.id === e.id} title={eventTitle(e.event, e.vehicle_id)} meta={`${eventMeta(e.event)}${e.assignee ? ` · ${e.assignee}` : ''}`} onClick={() => { select(e.id); }} />
-                </li>
-              );
-            })}
+            {visible.map((g) => (
+              <QueueRow key={g.key} group={g} selected={selected?.id} open={open.has(g.key) || (g.items.length > 1 && g.items.some((e) => e.id === selected?.id && e.id !== g.head.id))} onSelect={select} onToggle={() => { toggle(g.key); }} />
+            ))}
           </ul>
+          <Pager page={page} noun={folded ? ['строки', 'строк', 'строк'] : ['события', 'событий', 'событий']} label="Страницы очереди событий" onPage={(n) => { setQuery({ page: String(n), id: '' }); }} onSize={(n) => { setQuery({ size: String(n), page: '', id: '' }); }} />
         </Card>
         {selected ? (
           <Card title={eventKind(selected.event.type).label} titleId="event-title" id={DETAIL_ID}>
@@ -195,7 +268,6 @@ export function Events({ query }: { query: EventsQuery }) {
                 </div>
               ) : null}
             </dl>
-            <Notice>Подтверждение обработки не меняет исходный трек и автоматический вердикт.</Notice>
             <div className="row">
               {caps.decide && !missing && selected.state === 'new' ? (
                 <button type="button" className="btn btn--primary" disabled={busy} onClick={() => { act(() => client.takeEvent(selected.id), 'Событие взято в работу', 'Событие не взято в работу'); }}>

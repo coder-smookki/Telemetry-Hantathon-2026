@@ -1,5 +1,7 @@
 /**
- * График сводки по дням: на каждый день - столбец из частей снизу вверх:
+ * График сводки по дням: сверху - линия доли зачёта (своя шкала 0-100 %,
+ * общая ось дней, без второй оси на столбцах), ниже на каждый день -
+ * столбец из частей снизу вверх:
  * зачтено, не определено, не зачтено, не начались. Цвета - тона состояний
  * TL2 (зачёт, неизвестно, незачёт, не начат); порядок частей выбран так,
  * что соседние цвета различимы и при нарушениях цветового зрения, а между
@@ -9,7 +11,7 @@
  * чтобы подписи осей не масштабировались вместе с графиком.
  */
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
-import { plural } from '../domain/format';
+import { formatShare, plural } from '../domain/format';
 import { formatDay, formatDayShort } from '../domain/period';
 import { breakdown, type Breakdown, type PeriodDay } from '../domain/summary';
 import { Empty } from './ui';
@@ -22,10 +24,14 @@ export const DAY_SERIES = [
   { key: 'notStarted', label: 'Не начались', tone: 'scheduled' },
 ] as const satisfies readonly { key: keyof Breakdown; label: string; tone: string }[];
 
-/** Высота графика с подписями оси дней, px. */
-const HEIGHT = 230;
-/** Поля области построения: сверху, снизу (подписи дней), слева (деления), справа, px. */
-const PAD = { top: 12, bottom: 28, left: 44, right: 8 };
+/** Высота полосы доли зачёта над столбцами, px. */
+const RATE_H = 64;
+/** Верх полосы доли зачёта, px. */
+const RATE_TOP = 14;
+/** Высота графика с полосой доли зачёта и подписями оси дней, px. */
+const HEIGHT = 330;
+/** Поля области столбцов: сверху (под полосой доли), снизу (подписи дней), слева (деления), справа, px. */
+const PAD = { top: RATE_TOP + RATE_H + 34, bottom: 28, left: 44, right: 8 };
 /** Зазор между частями столбца, px. */
 const GAP = 2;
 /** Наибольшая ширина столбца, px. */
@@ -101,7 +107,11 @@ function Tip({ row }: { row: ChartRow }) {
             </p>
           ))}
           <p className="day-chart__tip-row day-chart__tip-total">
-            <strong>{row.total}</strong> {plural(row.total, 'рейс', 'рейса', 'рейсов')} всего
+            <strong>{row.total.toLocaleString('ru-RU')}</strong> {plural(row.total, 'рейс', 'рейса', 'рейсов')} всего
+          </p>
+          <p className="day-chart__tip-row">
+            <span className="day-chart__line day-chart__key--rate" aria-hidden="true" />
+            <strong>{b.decided > 0 ? formatShare(b.passed / b.decided) : '-'}</strong> доля зачёта
           </p>
         </>
       ) : (
@@ -154,6 +164,13 @@ export function DayChart({ days }: { days: PeriodDay[] }) {
   const center = (i: number) => PAD.left + band * i + band / 2;
   const tipLeft = (i: number) => (center(i) > width / 2 ? Math.max(0, center(i) - band / 2 - 8 - TIP_W) : Math.min(width - TIP_W, center(i) + band / 2 + 8));
   const current = active === null ? undefined : rows[active];
+  const rateY = (v: number) => RATE_TOP + (1 - v) * RATE_H;
+  const ratePath = rows
+    .map((r, i) => (r.b && r.b.decided > 0 ? { x: center(i), y: rateY(r.b.passed / r.b.decided) } : null))
+    .reduce<{ d: string; open: boolean }>(
+      (acc, p) => (p ? { d: `${acc.d}${acc.open ? 'L' : 'M'}${p.x.toFixed(1)},${p.y.toFixed(1)}`, open: true } : { d: acc.d, open: false }),
+      { d: '', open: false },
+    ).d;
   const move = (e: KeyboardEvent<SVGSVGElement>) => {
     const last = rows.length - 1;
     const next: Record<string, number> = { ArrowLeft: Math.max(0, (active ?? last) - 1), ArrowRight: Math.min(last, (active ?? -1) + 1), Home: 0, End: last };
@@ -172,6 +189,10 @@ export function DayChart({ days }: { days: PeriodDay[] }) {
             {s.label}
           </li>
         ))}
+        <li>
+          <span className="day-chart__line day-chart__key--rate" aria-hidden="true" />
+          Доля зачёта
+        </li>
       </ul>
       <svg
         className="day-chart__svg"
@@ -179,7 +200,7 @@ export function DayChart({ days }: { days: PeriodDay[] }) {
         height={HEIGHT}
         viewBox={`0 0 ${String(width)} ${String(HEIGHT)}`}
         role="group"
-        aria-label="Рейсы по дням периода: столбец дня разбит на зачтено, не определено, не зачтено и не начались. Стрелки влево и вправо выбирают день."
+        aria-label="Рейсы по дням периода: сверху линия доли зачёта, снизу столбец дня, разбитый на зачтено, не определено, не зачтено и не начались. Стрелки влево и вправо выбирают день."
         tabIndex={0}
         onKeyDown={move}
         onFocus={() => {
@@ -201,12 +222,30 @@ export function DayChart({ days }: { days: PeriodDay[] }) {
               </text>
             </g>
           ))}
+          <text className="day-chart__axis day-chart__axis--title" x={PAD.left} y={RATE_TOP - 4}>
+            Доля зачёта, %
+          </text>
+          {[0, 50, 100].map((v) => (
+            <g key={`rate-${String(v)}`}>
+              <line className={v === 0 ? 'day-chart__base' : 'day-chart__grid'} x1={PAD.left} x2={width - PAD.right} y1={rateY(v / 100)} y2={rateY(v / 100)} />
+              <text className="day-chart__axis" x={PAD.left - 8} y={rateY(v / 100)} dy="0.32em" textAnchor="end">
+                {v}
+              </text>
+            </g>
+          ))}
+          {ratePath ? <path className="day-chart__rate" d={ratePath} /> : null}
+          {rows.map((r, i) =>
+            r.b && r.b.decided > 0 ? <circle key={`dot-${r.day}`} className={`day-chart__dot ${active === i ? 'is-active' : ''}`} cx={center(i)} cy={rateY(r.b.passed / r.b.decided)} r={active === i ? 5 : 4} /> : null,
+          )}
+          <text className="day-chart__axis day-chart__axis--title" x={PAD.left} y={PAD.top - 10}>
+            Рейсов в день
+          </text>
           {rows.map((r, i) => {
             const x = center(i) - barW / 2;
             const segs = r.b ? segments(r.b, px, base) : [];
             return (
               <g key={r.day}>
-                {active === i ? <rect className="day-chart__band" x={PAD.left + band * i} y={PAD.top} width={band} height={plotH} rx={4} /> : null}
+                {active === i ? <rect className="day-chart__band" x={PAD.left + band * i} y={RATE_TOP} width={band} height={base - RATE_TOP} rx={4} /> : null}
                 {r.b === null ? <rect className="day-chart__missing" x={x} y={base - 24} width={barW} height={24} rx={2} /> : null}
                 {segs.map((s, k) =>
                   k === segs.length - 1 ? (
@@ -223,9 +262,9 @@ export function DayChart({ days }: { days: PeriodDay[] }) {
                 <rect
                   className="day-chart__hit"
                   x={PAD.left + band * i}
-                  y={PAD.top}
+                  y={RATE_TOP}
                   width={band}
-                  height={plotH + PAD.bottom}
+                  height={HEIGHT - RATE_TOP}
                   onPointerEnter={() => {
                     setActive(i);
                   }}

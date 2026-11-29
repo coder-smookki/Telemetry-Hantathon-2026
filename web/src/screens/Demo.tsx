@@ -12,6 +12,7 @@ import { useState } from 'react';
 import { useLive, useSession } from '../app/context';
 import { formatRoute, tripRoute } from '../app/router';
 import { useToast } from '../components/Toasts';
+import { SpeedNumber } from '../components/SpeedText';
 import { Card, Empty, PageHeader } from '../components/ui';
 import { formatDateTime, formatDuration } from '../domain/format';
 import type { DemoConfig, DemoScenario } from '../demo/handle';
@@ -185,7 +186,9 @@ function Metric2({ label, value, note, dark = false }: { label: string; value: n
   return (
     <div className={`metric ${dark ? 'metric--dark' : ''}`}>
       <p className="metric__label">{label}</p>
-      <p className="metric__value">{value.toLocaleString('ru-RU')}</p>
+      <p className="metric__value">
+        <SpeedNumber value={value} format={(v) => v.toLocaleString('ru-RU')} />
+      </p>
       <p className="metric__note">{note}</p>
     </div>
   );

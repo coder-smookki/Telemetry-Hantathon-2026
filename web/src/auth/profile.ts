@@ -39,14 +39,14 @@ export function displayName(name: string | null | undefined, roleLabel: string):
   return n === '' || isRoleName(n) ? roleLabel : n;
 }
 
-/** Название организации по арендатору tenantId: "default" - «Демо-парк» в демо-режиме и «Основной парк» на сервере. */
-export function organizationTitle(tenantId: string | null | undefined, demo: boolean): string {
+/** Название организации по арендатору tenantId: "default" - «Основной парк». */
+export function organizationTitle(tenantId: string | null | undefined): string {
   const t = (tenantId ?? '').trim();
   if (t === '') {
     return 'нет данных';
   }
   if (t === 'default') {
-    return demo ? 'Демо-парк' : 'Основной парк';
+    return 'Основной парк';
   }
   return t;
 }

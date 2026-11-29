@@ -14,12 +14,12 @@ describe('profile', () => {
   });
 
   it('names the default tenant and keeps other tenant ids', () => {
-    expect(organizationTitle('default', true)).toBe('Демо-парк');
-    expect(organizationTitle('default', false)).toBe('Основной парк');
-    expect(organizationTitle('Демо-парк', true)).toBe('Демо-парк');
-    expect(organizationTitle('kazan-atp-2', false)).toBe('kazan-atp-2');
-    expect(organizationTitle('', false)).toBe('нет данных');
-    expect(organizationTitle(null, true)).toBe('нет данных');
+    expect(organizationTitle('default')).toBe('Основной парк');
+    expect(organizationTitle('default')).toBe('Основной парк');
+    expect(organizationTitle('Демо-парк')).toBe('Демо-парк');
+    expect(organizationTitle('kazan-atp-2')).toBe('kazan-atp-2');
+    expect(organizationTitle('')).toBe('нет данных');
+    expect(organizationTitle(null)).toBe('нет данных');
   });
 
   it('builds avatar initials from the first two words', () => {

@@ -6,6 +6,8 @@
  * или фокус; стрелки, Home и End переводят фокус между столбиками). На
  * компьютере и планшете панель открывается под индикатором, на телефоне -
  * у нижнего края экрана; закрывается по Esc и нажатию вне панели.
+ * Цифры задержки сменяются со «скоростной» анимацией (SpeedText) только
+ * при смене округлённого до целых миллисекунд значения; «мс» не двигается.
  * Компактный вариант показывает только точку и задержку; тёмная тема с
  * крупным шрифтом - для шапки обзора во весь экран.
  */
@@ -15,7 +17,8 @@ import { formatClock } from '../domain/format';
 import { aggregate, bucketStatus, bucketTooltip, formatMs, hourStats, lastDelay, pillView, type BucketStatus, type MinuteBucket, type PillView } from '../live/connection';
 import { connectionMonitor, type MonitorSnapshot } from '../live/monitor';
 import { Icon } from './Icon';
-import { DemoBadge } from './ui';
+import { roundedKey } from './speed';
+import { SpeedText } from './SpeedText';
 
 /** Свойства индикатора связи. */
 export interface ConnectionStatusProps {
@@ -97,7 +100,7 @@ function useDismiss(active: boolean, onEscape: () => void, onOutside: () => void
  * interactive={false}.
  */
 export function ConnectionStatus({ compact = false, theme = 'light', interactive = true }: ConnectionStatusProps) {
-  const { snap, view, now, demo } = useConnection();
+  const { snap, view, now } = useConnection();
   const [open, setOpen] = useState(false);
   const phone = useSyncExternalStore(subscribePhone, phoneNow);
   const root = useRef<HTMLDivElement | null>(null);
@@ -115,21 +118,21 @@ export function ConnectionStatus({ compact = false, theme = 'light', interactive
   const hidden = interactive ? undefined : true;
   const text = compact ? (
     <span className="conn__text" aria-hidden={hidden}>
-      {view.short}
+      <SpeedText text={view.short} motionKey={roundedKey(view.short)} />
     </span>
   ) : (
     <>
       <span className="conn__text conn__text--full" aria-hidden={hidden}>
-        {view.label}
+        <SpeedText text={view.label} motionKey={roundedKey(view.label)} />
       </span>
       <span className="conn__text conn__text--short" aria-hidden={hidden}>
-        {view.short}
+        <SpeedText text={view.short} motionKey={roundedKey(view.short)} />
       </span>
     </>
   );
   const dot = <span className={`conn__dot conn__dot--${view.tone}`} aria-hidden="true" />;
   const pillClass = `conn__pill conn__pill--${view.tone}`;
-  const panel = open ? <ConnectionPanel snap={snap} view={view} now={now} demo={demo} titleId={titleId} onClose={closeAndFocus} /> : null;
+  const panel = open ? <ConnectionPanel snap={snap} view={view} now={now} titleId={titleId} onClose={closeAndFocus} /> : null;
   return (
     <div className={`conn conn--${theme}${compact ? ' conn--compact' : ''}`} ref={root} data-tone={view.tone} data-stream={snap.stream}>
       {interactive ? (
@@ -239,7 +242,7 @@ const STATUS_LABEL: Record<BucketStatus, string> = {
 const LEGEND: BucketStatus[] = ['ok', 'warn', 'bad', 'empty'];
 
 /** Содержимое панели «Связь с сервером»: заголовок, состояние, показатели за час, полоса минут и легенда. */
-function ConnectionPanel({ snap, view, now, demo, titleId, onClose }: { snap: MonitorSnapshot; view: PillView; now: number; demo: boolean; titleId: string; onClose: () => void }) {
+function ConnectionPanel({ snap, view, now, titleId, onClose }: { snap: MonitorSnapshot; view: PillView; now: number; titleId: string; onClose: () => void }) {
   const buckets = useMemo(() => aggregate(snap.history, now), [snap.history, now]);
   const stats = useMemo(() => hourStats(snap.history, buckets, now), [snap.history, buckets, now]);
   const delay = lastDelay(snap.history);
@@ -254,7 +257,6 @@ function ConnectionPanel({ snap, view, now, demo, titleId, onClose }: { snap: Mo
           <Icon name="cross" />
         </button>
       </div>
-      {demo ? <DemoBadge>Демо: сервер работает в браузере</DemoBadge> : null}
       <p className="conn-panel__state">
         <span className={`conn__dot conn__dot--${view.tone}`} aria-hidden="true" />
         {view.description}

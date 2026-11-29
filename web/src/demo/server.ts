@@ -46,7 +46,7 @@ import { World, type Obs, type WorldTrip } from './world';
 const S = 1000;
 
 /** Арендатор демо-парка. */
-const TENANT = 'Демо-парк';
+const TENANT = 'default';
 
 /** Через сколько секунд без новых точек положение ТС считается устаревшим. */
 const STALE_AFTER_S = 45;
@@ -638,6 +638,18 @@ export class DemoServer implements DemoHandle {
    * 400 INVALID_PARAMETER.
    */
   private daySummary(date: string): ServerDaySummary {
+    /**
+     * Корзины «Незачёта» по последним ревизиям v, как ports.BucketOf в
+     * упрощённом виде: ручное решение, рейс в пути (не входит ни в одну),
+     * недостаточно данных (INSUFFICIENT_EVIDENCE или ASSIGNMENT_UNRESOLVED),
+     * иначе - доказан наблюдениями.
+     */
+    const failBuckets = (v: (Verdict | undefined)[]) => {
+      const fails = v.filter((x): x is Verdict => x?.result === 'FAIL');
+      const done = fails.filter((x) => !x.manual && x.status === 'FINAL');
+      const data = done.filter((x) => (x.reason_codes ?? []).some((c) => c === 'INSUFFICIENT_EVIDENCE' || c === 'ASSIGNMENT_UNRESOLVED'));
+      return { failed_manual: fails.filter((x) => x.manual).length, failed_data: data.length, failed_proven: done.length - data.length, failed_config: 0 };
+    };
     if (date !== '' && !isDay(date)) {
       throw new DemoError(400, 'INVALID_PARAMETER', 'date must be YYYY-MM-DD');
     }
@@ -655,6 +667,7 @@ export class DemoServer implements DemoHandle {
         final: v.filter((x) => x?.status === 'FINAL').length,
         deviations: v.reduce((n, x) => n + (x?.violations ?? []).filter((e) => e.confirmed && (e.type === 'OFF_ROUTE' || e.type === 'ODOMETER_DETOUR')).length, 0),
         manual_decisions: v.filter((x) => x?.manual).length,
+        ...failBuckets(v),
       };
     };
     const routes = [...new Set(trips.map((st) => st.trip.pattern.route))].sort((a, b) => a.localeCompare(b, 'ru', { numeric: true }));
