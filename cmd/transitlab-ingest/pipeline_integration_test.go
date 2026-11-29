@@ -406,15 +406,32 @@ func liveFleet(vehicles, detourEvery int) busload.Fleet {
 	return busload.Fleet{Vehicles: vehicles, TripStart: start, TripDuration: 40 * time.Minute, DetourEvery: detourEvery}
 }
 
+// crashScenario публикует точки парка до момента «две минуты назад» в две
+// фазы: сначала все, кроме объезда первого ТС, и ждёт их обработки, затем
+// только точки объезда (меньше одной пачки). Процесс падает после фиксации
+// этой последней пачки (at = "record") или после её пересчёта (at =
+// "ingest"), до ACK. Сход появляется только в упавшей пачке, поэтому её
+// пересчёт обязательно даёт новую ревизию: без этого волна 5, которая
+// пишет ревизию только при значимом изменении, делала проверку
+// восстановления зависимой от того, какие точки попали в последнюю пачку.
+// Возвращает число опубликованных точек и строк работы после падения.
 func (e *env) crashScenario(at string) (int, int) {
 	e.t.Helper()
-	var pts []busload.Point
+	var before, detour []busload.Point
 	until := time.Now().UTC().Add(-2 * time.Minute)
 	for i := 0; i < e.fleet.Vehicles; i++ {
-		pts = append(pts, e.fleet.Track(i, e.fleet.TripStart, until, busload.Step{MinS: 5, MaxS: 30}, 11)...)
+		for _, pt := range e.fleet.Track(i, e.fleet.TripStart, until, busload.Step{MinS: 5, MaxS: 30}, 11) {
+			if i == 0 && e.inDetour(i, pt.EventTime) {
+				detour = append(detour, pt)
+				continue
+			}
+			before = append(before, pt)
+		}
 	}
-	e.publish(pts, time.Now().UTC())
-	last := uint64(len(pts))
+	if len(detour) < 2 {
+		e.t.Fatalf("crash scenario: vehicle 1 has %d detour points, want at least 2", len(detour))
+	}
+	last := uint64(len(before) + len(detour))
 	crash := func(b batchInfo) error {
 		if b.LastSeq == last {
 			return errInjected
@@ -426,8 +443,19 @@ func (e *env) crashScenario(at string) (int, int) {
 		h = hooks{afterIngest: crash}
 	}
 	crashed := e.start(h, nil)
+	e.publish(before, time.Now().UTC())
+	e.waitIdle(60 * time.Second)
+	e.publish(detour, time.Now().UTC())
 	crashed.waitCrash(e.t)
-	return len(pts), e.count("SELECT count(*) FROM dirty_ranges")
+	return len(before) + len(detour), e.count("SELECT count(*) FROM dirty_ranges")
+}
+
+// inDetour сообщает, находится ли ТС номер i в момент t на участке объезда
+// синтетической линии (busload.DetourFromM-DetourToM при равномерном
+// движении от TripStart).
+func (e *env) inDetour(i int, t time.Time) bool {
+	along := t.Sub(e.fleet.TripStart).Seconds() * busload.LineLengthM / e.fleet.TripDuration.Seconds()
+	return e.fleet.Detour(i) && along >= busload.DetourFromM && along <= busload.DetourToM
 }
 
 // TestL09CrashAfterCommitBeforeAck проверяет L09 на рейсах в движении
