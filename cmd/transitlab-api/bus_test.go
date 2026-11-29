@@ -35,6 +35,7 @@ func TestCheckIngestMode(t *testing.T) {
 		{"bus", config{IngestMode: ingestModeBus, NatsURL: "nats://127.0.0.1:4222", DatabaseURL: "postgres://db"}, true},
 		{"bus without nats", config{IngestMode: ingestModeBus, DatabaseURL: "postgres://db"}, false},
 		{"bus without database", config{IngestMode: ingestModeBus, NatsURL: "nats://127.0.0.1:4222"}, false},
+		{"bus with an order file", config{IngestMode: ingestModeBus, NatsURL: "nats://127.0.0.1:4222", DatabaseURL: "postgres://db", OrderPath: "order.json"}, false},
 		{"unknown", config{IngestMode: "kafka"}, false},
 	}
 	for _, tc := range cases {
@@ -178,3 +179,93 @@ func TestJoinReady(t *testing.T) {
 		t.Fatalf("err = %v, calls = %d", err, calls)
 	}
 }
+
+// wave5Engine - ядро чтения для проверки обёртки режима брокера: базовое
+// ядро и возможности волны 5 с отметкой вызовов.
+type wave5Engine struct {
+	ports.Engine
+	calls []string
+}
+
+// Pattern отмечает вызов и возвращает вариант.
+func (w *wave5Engine) Pattern(_ context.Context, _, id string) (domain.RoutePattern, bool, error) {
+	w.calls = append(w.calls, "pattern")
+	return domain.RoutePattern{PatternID: id}, true, nil
+}
+
+// Track отмечает вызов и возвращает трек.
+func (w *wave5Engine) Track(_ context.Context, _, id string) (ports.TripTrack, bool, error) {
+	w.calls = append(w.calls, "track")
+	return ports.TripTrack{TripID: id}, true, nil
+}
+
+// Assignments отмечает вызов и возвращает наряд.
+func (w *wave5Engine) Assignments(_ context.Context, _, date string) (ports.AssignmentList, error) {
+	w.calls = append(w.calls, "assignments")
+	return ports.AssignmentList{ServiceDate: date}, nil
+}
+
+// Assign не должен вызываться обёрткой.
+func (w *wave5Engine) Assign(context.Context, domain.VehicleAssignment, ports.Actor) (ports.AssignmentChange, error) {
+	w.calls = append(w.calls, "assign")
+	return ports.AssignmentChange{}, nil
+}
+
+// Bind не должен вызываться обёрткой.
+func (w *wave5Engine) Bind(context.Context, domain.DeviceBinding, ports.Actor) (ports.BindingChange, error) {
+	w.calls = append(w.calls, "bind")
+	return ports.BindingChange{}, nil
+}
+
+// AssignmentSuggestions отмечает вызов.
+func (w *wave5Engine) AssignmentSuggestions(context.Context, string, string) ([]domain.AssignmentSuggestion, error) {
+	w.calls = append(w.calls, "suggestions")
+	return []domain.AssignmentSuggestion{}, nil
+}
+
+// TestBusEngineWave5Capabilities проверяет правило контракта волны 5
+// (обёртка режима брокера пробрасывает возможности): чтение карты, наряда и
+// предложений идёт в ядро чтения, назначение, привязка, пересчёт рейса,
+// переоценка, оповещения и оценки часов отвечают ports.ErrNotSupported (их
+// ведёт рабочий процесс приёма), а ядро без возможности - тоже
+// ErrNotSupported, а не паникой.
+func TestBusEngineWave5Capabilities(t *testing.T) {
+	ctx := context.Background()
+	inner := &wave5Engine{}
+	var eng ports.Engine = busEngine{Engine: inner}
+	if _, ok, err := eng.(ports.MapReader).Pattern(ctx, "t1", "p1"); !ok || err != nil {
+		t.Fatalf("Pattern = %v, %v", ok, err)
+	}
+	if _, ok, err := eng.(ports.MapReader).Track(ctx, "t1", "trip"); !ok || err != nil {
+		t.Fatalf("Track = %v, %v", ok, err)
+	}
+	if l, err := eng.(ports.Assigner).Assignments(ctx, "t1", "2026-11-24"); err != nil || l.ServiceDate != "2026-11-24" {
+		t.Fatalf("Assignments = %+v, %v", l, err)
+	}
+	if _, err := eng.(ports.Assigner).AssignmentSuggestions(ctx, "t1", ""); err != nil {
+		t.Fatal(err)
+	}
+	notSupported := map[string]error{}
+	_, notSupported["assign"] = eng.(ports.Assigner).Assign(ctx, domain.VehicleAssignment{}, ports.Actor{})
+	_, notSupported["bind"] = eng.(ports.Assigner).Bind(ctx, domain.DeviceBinding{}, ports.Actor{})
+	_, notSupported["recompute"] = eng.(ports.TripRecomputer).RecomputeTripAs(ctx, ports.TripRecomputeRequest{}, ports.Actor{})
+	_, notSupported["reevaluate"] = eng.(ports.ReEvaluator).ReEvaluate(ctx, ports.ReEvaluationRequest{}, ports.Actor{})
+	_, notSupported["alerts"] = eng.(ports.AlertSource).Alerts(ctx, "t1", ports.AlertQuery{})
+	_, notSupported["ack"] = eng.(ports.AlertSource).AckAlert(ctx, "t1", "a", ports.Actor{})
+	_, _, notSupported["clock"] = eng.(ports.ClockOffsetReader).ClockOffset(ctx, "t1", "d")
+	for name, err := range notSupported {
+		if !errors.Is(err, ports.ErrNotSupported) {
+			t.Errorf("%s in bus mode = %v, want ErrNotSupported", name, err)
+		}
+	}
+	if slices.Contains(inner.calls, "assign") || slices.Contains(inner.calls, "bind") {
+		t.Fatalf("bus wrapper forwarded a write to the read engine: %v", inner.calls)
+	}
+	bare := busEngine{Engine: &fakeEngineOnly{}}
+	if _, _, err := bare.Pattern(ctx, "t1", "p1"); !errors.Is(err, ports.ErrNotSupported) {
+		t.Fatalf("Pattern without the capability = %v, want ErrNotSupported", err)
+	}
+}
+
+// fakeEngineOnly - ядро без возможностей волны 5.
+type fakeEngineOnly struct{ ports.Engine }

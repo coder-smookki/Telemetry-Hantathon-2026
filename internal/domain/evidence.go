@@ -80,6 +80,20 @@ const ZoneCreatedByAuto = "auto"
 // итог Result (только PASS или FAIL), обязательная причина Reason, автор
 // DecidedBy и момент DecidedAt. Решение создаёт новую ревизию и действует
 // поверх последующих автоматических пересчётов, пока его не отменят.
+//
+// Поля волны 5 (решение заказчика 3, бэклог 2): Kind - вид решения (пусто -
+// по Result: PASS - DecisionCredit, FAIL - DecisionFail); Scope - охват:
+// нарушения ревизии BaseRevision, которые рассмотрел диспетчер (пусто при
+// записи - все нарушения этой ревизии); BaseRevision - ревизия, по которой
+// принято решение (expected_revision запроса; если её нет, ядро ставит
+// последнюю ревизию на момент решения и возвращает ErrRevisionChanged,
+// когда последняя ревизия уже другая); BaseAutoResult - автоматический итог
+// этой ревизии; IdempotencyKey - значение заголовка Idempotency-Key
+// запроса: повтор с тем же ключом и тем же содержанием возвращает прежнюю
+// ревизию, с другим содержанием - ErrIdempotencyConflict. Решение никогда
+// не снимается автоматикой: новые нарушения вне Scope или другой
+// автоматический итог в окне автоматического пересчёта поднимают
+// Verdict.NeedsDecision.
 type ManualDecision struct {
 	TripID    string    `json:"trip_id"`
 	TenantID  string    `json:"tenant_id"`
@@ -87,4 +101,10 @@ type ManualDecision struct {
 	Reason    string    `json:"reason"`
 	DecidedBy string    `json:"decided_by"`
 	DecidedAt time.Time `json:"decided_at"`
+
+	Kind           DecisionKind `json:"kind,omitempty"`
+	Scope          EventScope   `json:"scope,omitempty"`
+	BaseRevision   int          `json:"base_revision,omitempty"`
+	BaseAutoResult Tri          `json:"base_auto_result,omitempty"`
+	IdempotencyKey string       `json:"idempotency_key,omitempty"`
 }

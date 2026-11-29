@@ -1,6 +1,7 @@
 package bus
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -156,10 +157,45 @@ func TestDecodeDelivery(t *testing.T) {
 	if _, err := DecodeDelivery("tel.v1.live.t1", m.Header, m.Data); !errors.Is(err, ErrSubject) {
 		t.Fatalf("bad subject: %v", err)
 	}
-	for _, bad := range []ports.RawMessage{{SourceID: "s", Format: "point-json"}, {TenantID: "t", Format: "point-json"}, {TenantID: "t", SourceID: "s", Format: ""}} {
+	for _, bad := range []ports.RawMessage{{SourceID: "s", Format: "point-json"}, {TenantID: "t", Format: "point-json"}, {TenantID: "t", SourceID: "s", Format: ""},
+		{TenantID: "t", SourceID: "s", Format: "point-json", Channel: "ARCHIVE"}} {
 		if _, err := p.message(bad, recv); !errors.Is(err, ErrMessage) {
 			t.Fatalf("message(%+v) = %v, want ErrMessage", bad, err)
 		}
+	}
+}
+
+// TestDeliveryKeepsChannelTelemetry05 проверяет сценарий telemetry-05 в
+// режиме шины: загрузка истории инженером (канал HISTORY) доходит до
+// воркера с тем же каналом, сообщение живого потока не получает заголовка
+// канала и разбирается как живой поток, неизвестный канал - мёртвое
+// письмо.
+func TestDeliveryKeepsChannelTelemetry05(t *testing.T) {
+	recv := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	p := NewPublisher(nil, func(ports.RawMessage, time.Time) Lane { return LaneLate })
+	raw := ports.RawMessage{TenantID: "t1", SourceID: "sim", Format: "point-json", Payload: []byte(`{"vehicle_id":"B1"}`)}
+	for _, ch := range []string{"", ports.ChannelLive, ports.ChannelHistory} {
+		in := raw
+		in.Channel = ch
+		m, err := p.message(in, recv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, set := m.Header[HeaderChannel]; set != (ch != "") {
+			t.Fatalf("channel %q: header set %v", ch, set)
+		}
+		d, err := DecodeDelivery(m.Subject, m.Header, m.Data)
+		if err != nil || d.Message.Channel != ch {
+			t.Fatalf("channel %q: decoded %q, %v", ch, d.Message.Channel, err)
+		}
+	}
+	m, err := p.message(raw, recv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Header.Set(HeaderChannel, "ARCHIVE")
+	if _, err := DecodeDelivery(m.Subject, m.Header, m.Data); !errors.Is(err, ErrMessage) {
+		t.Fatalf("unknown channel: %v, want ErrMessage", err)
 	}
 }
 
@@ -259,5 +295,57 @@ func TestFeedNumbersNotificationsAndSignalsDrops(t *testing.T) {
 	}
 	if f.Dropped() != 1 || f.Duplicates() != 1 {
 		t.Fatalf("dropped %d duplicates %d, want 1 and 1", f.Dropped(), f.Duplicates())
+	}
+}
+
+// TestPublishNotificationsEachClassifiesPoison проверяет классификацию
+// ошибок ретрансляции outbox (stream-20): payload без разбора, без рейса и
+// с видом, для которого нет темы, отклоняются навсегда (ErrRejected) без
+// обращения к брокеру; превышение предела сообщения - тоже навсегда, а
+// истёкший срок ожидания подтверждения - временная ошибка.
+func TestPublishNotificationsEachClassifiesPoison(t *testing.T) {
+	payloads := [][]byte{
+		[]byte("{not json"),
+		[]byte(`{"kind":"trip.revised","tenant_id":"t1","version":1}`),
+		[]byte(`{"kind":"trip.unknown","tenant_id":"t1","trip_id":"x","version":1}`),
+	}
+	errs := PublishNotificationsEach(context.Background(), nil, payloads)
+	if len(errs) != len(payloads) {
+		t.Fatalf("got %d results for %d payloads", len(errs), len(payloads))
+	}
+	for i, err := range errs {
+		if !errors.Is(err, ErrRejected) {
+			t.Errorf("payload %d: %v, want ErrRejected", i, err)
+		}
+	}
+	if !errors.Is(errs[0], ErrMessage) || !errors.Is(errs[1], ErrMessage) || !errors.Is(errs[2], ErrSubject) {
+		t.Errorf("causes not kept: %v", errs)
+	}
+	if err := publishError(nats.ErrMaxPayload); !errors.Is(err, ErrRejected) || !errors.Is(err, nats.ErrMaxPayload) {
+		t.Errorf("max payload = %v, want ErrRejected", err)
+	}
+	if err := publishError(context.DeadlineExceeded); errors.Is(err, ErrRejected) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("ack timeout = %v, want a temporary error", err)
+	}
+	if err := PublishNotifications(context.Background(), nil, payloads[:1]); !errors.Is(err, ErrRejected) {
+		t.Errorf("PublishNotifications = %v, want the first error", err)
+	}
+}
+
+// TestDefaultTopologyRetention проверяет настройки хранения по умолчанию
+// (stream-20, решение заказчика 7): необработанное сырьё не удаляется по
+// возрасту, мёртвые письма хранятся не меньше года.
+func TestDefaultTopologyRetention(t *testing.T) {
+	topo := DefaultTopology()
+	if topo.RawMaxAge != 0 || topo.RawMaxBytes <= 0 {
+		t.Fatalf("raw stream max age %v, max bytes %d; want no age limit and a byte limit", topo.RawMaxAge, topo.RawMaxBytes)
+	}
+	if topo.DeadMaxAge < 365*24*time.Hour {
+		t.Fatalf("dead letters kept %v, want at least a year", topo.DeadMaxAge)
+	}
+	for _, cfg := range topo.StreamConfigs() {
+		if cfg.Name == topo.RawStream && (cfg.MaxAge != 0 || cfg.Discard != jetstream.DiscardNew) {
+			t.Fatalf("raw stream config %+v", cfg)
+		}
 	}
 }

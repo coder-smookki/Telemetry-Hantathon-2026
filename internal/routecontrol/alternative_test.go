@@ -2,6 +2,7 @@ package routecontrol
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -124,7 +125,9 @@ func zone(reason string, from, to time.Time) domain.InterferenceZone {
 }
 
 // TestInterferenceZoneMakesSectionUnknown проверяет зоны помех: без зоны
-// улетевшие точки дают сход; в действующей зоне они не доказательство,
+// улетевшие скачком на 3 км и вернувшиеся скачком точки - участок телепорта
+// (telemetry-10), а не сход: событие TELEPORT_RUN, точки не доказательство,
+// интервал - разрыв; в действующей зоне они не доказательство,
 // критерий C - UNKNOWN с причиной GNSS_INTERFERENCE (GNSS_GROUP_SPOOF для
 // зоны групповой подмены), разрыв помечен, событие качества
 // GNSS_INTERFERENCE; недействующая зона ничего не меняет; точки счисления
@@ -135,9 +138,13 @@ func TestInterferenceZoneMakesSectionUnknown(t *testing.T) {
 	pol := domain.DefaultPolicy("t", 100)
 	obs := sortedObs(drive("g", 0, 200, 10, 0), spoofedSection(), drive("h", 410, 700, 10, 0))
 	in := lineInput(obs, line, pol)
-	if res := DetectTrace(in); res.Trace != domain.TriFail {
-		t.Fatalf("without a zone: trace=%s", res.Trace)
+	teleport := func(name string, res TraceResult) {
+		t.Helper()
+		if res.Trace == domain.TriFail || len(res.Deviations) != 0 || !hasEvent(res.QualityEvents, domain.EventTeleportRun) || len(res.Gaps) != 1 {
+			t.Fatalf("%s: trace=%s deviations=%d gaps=%d quality=%v", name, res.Trace, len(res.Deviations), len(res.Gaps), eventTypes(res.QualityEvents))
+		}
 	}
+	teleport("without a zone", DetectTrace(in))
 	active := zone("Глушение у аэропорта", t0, t0.Add(time.Hour))
 	in.Zones = []domain.InterferenceZone{active}
 	res := DetectTrace(in)
@@ -158,9 +165,7 @@ func TestInterferenceZoneMakesSectionUnknown(t *testing.T) {
 		t.Fatalf("reason text equal to the code does not change the zone kind: reasons=%v", res.Reasons)
 	}
 	in.Zones = []domain.InterferenceZone{zone("старая зона", t0.Add(-2*time.Hour), t0.Add(-time.Hour))}
-	if res := DetectTrace(in); res.Trace != domain.TriFail {
-		t.Fatalf("inactive zone: trace=%s", res.Trace)
-	}
+	teleport("inactive zone", DetectTrace(in))
 	in.Zones = []domain.InterferenceZone{active}
 	in.Obs = sortedObs(obs, withKind(drive("d", 205, 405, 10, 5), domain.SourceKindDeadReckoning, 30))
 	if res := DetectTrace(in); res.Trace != domain.TriPass || len(res.Gaps) != 0 {
@@ -567,5 +572,42 @@ func TestBeaconStayConnectionsStayWithTheirPass(t *testing.T) {
 	}
 	if got[3].ActualTime == nil || !got[3].ActualTime.Equal(t0.Add(900*time.Second)) || got[3].Status != domain.VisitOnTime || got[3].Method != domain.VisitByBeacon {
 		t.Fatalf("second pass of X: %+v", got[3])
+	}
+}
+
+// TestAltEvidenceOnlyDecision7 проверяет решение заказчика 7: спутники
+// вместе с работающей альтернативой - основание для автоматического
+// результата, а трасса, доказанная только точками счисления пути или Wi-Fi,
+// автоматически не выполняется (C UNKNOWN с причиной ALT_EVIDENCE_ONLY),
+// пока вид источника не разрешён Policy.AltAutoPassKinds; сход, доказанный
+// альтернативными точками в пределах точности, остаётся сходом.
+func TestAltEvidenceOnlyDecision7(t *testing.T) {
+	line := straightLine(t)
+	whole := withKind(drive("d", 0, 700, 10, 0), domain.SourceKindDeadReckoning, 20)
+	mixed := sortedObs(drive("g", 0, 300, 10, 0), withKind(drive("d", 310, 700, 10, 0), domain.SourceKindWiFi, 20))
+	detour := sortedObs(withKind(drive("a", 0, 300, 10, 0), domain.SourceKindDeadReckoning, 20),
+		withKind(drive("b", 310, 400, 10, 130), domain.SourceKindDeadReckoning, 20), withKind(drive("c", 410, 700, 10, 0), domain.SourceKindDeadReckoning, 20))
+	cases := []struct {
+		name   string
+		obs    []domain.Observation
+		kinds  []string
+		trace  domain.Tri
+		reason string
+	}{
+		{"dead reckoning only", whole, nil, domain.TriUnknown, domain.ReasonAltEvidenceOnly},
+		{"dead reckoning allowed by the source setting", whole, []string{domain.SourceKindDeadReckoning}, domain.TriPass, ""},
+		{"another kind allowed", whole, []string{domain.SourceKindWiFi}, domain.TriUnknown, domain.ReasonAltEvidenceOnly},
+		{"satellites plus Wi-Fi", mixed, nil, domain.TriPass, ""},
+		{"deviation proven by dead reckoning", detour, nil, domain.TriFail, domain.ReasonOffRoute},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			pol := domain.DefaultPolicy("t", 100)
+			pol.AltAutoPassKinds = c.kinds
+			res := DetectTrace(lineInput(c.obs, line, pol))
+			if res.Trace != c.trace || (c.reason != "" && !slices.Contains(res.Reasons, c.reason)) || (c.reason == "" && slices.Contains(res.Reasons, domain.ReasonAltEvidenceOnly)) {
+				t.Fatalf("trace=%s reasons=%v", res.Trace, res.Reasons)
+			}
+		})
 	}
 }

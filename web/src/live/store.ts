@@ -140,6 +140,9 @@ function applyMessage(s: LiveState, m: StreamMessage, receivedAt: number): LiveS
     }
     case 'resumed':
       return { ...s, cursor: m.cursor, lastSyncAt: receivedAt };
+    case 'trip.pending':
+    case 'alert':
+      return { ...s, lastSyncAt: receivedAt };
   }
 }
 

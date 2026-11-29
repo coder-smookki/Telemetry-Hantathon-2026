@@ -63,37 +63,59 @@ func main() {
 }
 
 // builtinPlan записывает встроенный план симулятора на -vehicles ТС по
-// -round-trips кругорейсов в файл -out; -headway-s задаёт сдвиг начала
-// работы соседних ТС в секундах, -start - начало работы первого ТС.
+// -round-trips кругорейсов в файл -out (с -keep уже записанный план не
+// меняется); -headway-s задаёт сдвиг начала работы соседних ТС в секундах,
+// -start - начало работы первого ТС. Без
+// -start план ставится относительно текущего момента (e2e.RecentPlan):
+// последний рейс окончен за допуск завершения и ещё 10 минут до запуска, а
+// сутки обслуживания начинаются за час до первого рейса, поэтому данные
+// сквозной проверки приходят в окне автоматического пересчёта (решение
+// заказчика 2) и не старше горизонта исправлений.
 func builtinPlan(args []string) error {
 	def := sim.DefaultScenario().Builtin
 	fs := flag.NewFlagSet("builtin-plan", flag.ExitOnError)
 	vehicles := fs.Int("vehicles", 2, "число ТС")
 	rounds := fs.Int("round-trips", 1, "число кругорейсов на ТС")
 	headway := fs.Int("headway-s", def.HeadwayS, "сдвиг начала работы соседних ТС, с")
-	start := fs.String("start", def.Start.Format(time.RFC3339), "начало работы первого ТС, RFC 3339")
+	start := fs.String("start", "", "начало работы первого ТС, RFC 3339; пусто - план только что завершился (сутки обслуживания начинаются за час до первого рейса)")
 	out := fs.String("out", "", "путь к JSON плана")
+	keep := fs.Bool("keep", false, "не перезаписывать уже записанный план -out: повторный запуск стенда (пересоздание контейнеров) продолжает с тем же планом")
 	_ = fs.Parse(args)
 	if *out == "" {
 		return fmt.Errorf("flag -out is required")
 	}
-	t0, err := time.Parse(time.RFC3339, *start)
-	if err != nil {
-		return fmt.Errorf("flag -start: %w", err)
+	if *keep {
+		if prev, err := loadPlan(*out, 0, 0); err == nil && len(prev.Trips) > 0 {
+			fmt.Printf("builtin plan %s: kept %s (trips %d, service date %s)\n", prev.PlanVersion, *out, len(prev.Trips), prev.ServiceDate)
+			return nil
+		}
 	}
-	def.Vehicles, def.RoundTrips, def.HeadwayS, def.Start = *vehicles, *rounds, *headway, t0
-	p, err := sim.NewBuiltinPlan(def)
+	def.Vehicles, def.RoundTrips, def.HeadwayS = *vehicles, *rounds, *headway
+	var p domain.Plan
+	var err error
+	if *start == "" {
+		p, err = e2e.RecentPlan(def, time.Now(), domain.DefaultPolicy("e2e", 100).FinalizeGraceS)
+	} else {
+		var t0 time.Time
+		if t0, err = time.Parse(time.RFC3339, *start); err != nil {
+			return fmt.Errorf("flag -start: %w", err)
+		}
+		def.Start = t0
+		p, err = sim.NewBuiltinPlan(def)
+	}
 	if err != nil {
 		return err
 	}
-	fmt.Printf("builtin plan %s: trips %d -> %s\n", p.PlanVersion, len(p.Trips), *out)
+	fmt.Printf("builtin plan %s: trips %d, service date %s -> %s\n", p.PlanVersion, len(p.Trips), p.ServiceDate, *out)
 	return writeJSON(*out, p)
 }
 
 // simCommand выполняет сценарий -scenario симулятора по плану -plan
 // (пусто - встроенный план 2 ТС по 1 кругорейсу) против сервиса -url.
 // Момент перевода рейсов в FINISHED - время сервера, поэтому план должен
-// относиться к прошлому.
+// относиться к прошлому; в режиме брокера (409 на перевод) команда ждёт,
+// пока рейсы завершит рабочий процесс приёма (-settle-quiet,
+// -settle-timeout).
 func simCommand(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("sim", flag.ExitOnError)
 	base := connFlags(fs)
@@ -103,6 +125,8 @@ func simCommand(ctx context.Context, args []string) error {
 	threshold := fs.Float64("threshold", 100, "порог схода политики сервиса, м")
 	hold := fs.Int("hold", 15, "минимальная длительность схода политики сервиса, с")
 	out := fs.String("out", "", "путь к JSON итога")
+	settle := settleFlags(fs)
+	failOnDiff := fs.Bool("fail-on-diff", false, "завершиться с ошибкой, если решение API отличается от эталона «вся история сразу» или нумерация ревизий рейса прерывается")
 	detail := fs.String("detail", "", "путь к JSON с полными вердиктами (только для локального хранения)")
 	simOut := fs.String("sim-out", "", "каталог для файлов прогона симулятора (observed.jsonl, truth_events.json и др.)")
 	_ = fs.Parse(args)
@@ -114,6 +138,7 @@ func simCommand(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	run.Settle = *settle
 	pol := domain.DefaultPolicy("e2e", *threshold)
 	pol.TraceHoldS = *hold
 	res, err := e2e.RunSim(ctx, base.client(), run, pol, nil, nil)
@@ -137,20 +162,38 @@ func simCommand(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	return writeJSON(*out, res)
+	if err := writeJSON(*out, res); err != nil {
+		return err
+	}
+	if *failOnDiff && (len(res.ReferenceDiff) > 0 || len(res.NonContiguous) > 0) {
+		return fmt.Errorf("API decisions differ from the reference for %v, non-contiguous revisions %v", res.ReferenceDiff, res.NonContiguous)
+	}
+	return nil
 }
 
 // csvResult - итог подкоманды csv: файл, итог доставки, рейсы с новой
-// ревизией при переводе в FINISHED, сводка рейсов и сравнения с отчётами
+// ревизией при переводе в FINISHED, итог пересчёта интервала человеком
+// (если задан -recompute-reason), сводка рейсов и сравнения с отчётами
 // transitlab-eval.
 type csvResult struct {
 	CSV            string           `json:"csv"`
 	RowsPerRequest int              `json:"rows_per_request"`
 	Delivery       e2e.Stats        `json:"delivery"`
 	AdvanceRevised int              `json:"advance_revised"`
+	Recompute      *recomputeBrief  `json:"recompute,omitempty"`
+	BusMode        bool             `json:"bus_mode,omitempty"`
 	Trips          []e2e.TripLine   `json:"trips"`
 	Comparisons    []evalComparison `json:"comparisons"`
 	NonContiguous  []string         `json:"non_contiguous_revisions"`
+}
+
+// recomputeBrief - итог пересчёта интервала человеком в подкоманде csv:
+// границы и число рассмотренных и пересчитанных рейсов.
+type recomputeBrief struct {
+	From    time.Time `json:"from"`
+	To      time.Time `json:"to"`
+	Trips   int       `json:"trips"`
+	Revised int       `json:"revised"`
 }
 
 // evalComparison - сравнение вердиктов API с одним отчётом transitlab-eval:
@@ -163,15 +206,20 @@ type evalComparison struct {
 }
 
 // csvCommand доставляет CSV -csv частями по -rows строк в сервис -url,
-// переводит рейсы в FINISHED по времени сервера, читает вердикты и
-// сравнивает их с отчётами transitlab-eval -eval (пути через запятую).
+// переводит рейсы в FINISHED по времени сервера, при -recompute-reason
+// пересчитывает интервал всех рейсов плана ключом инженера (данные прошлых
+// суток после окна автоматического пересчёта ждут пересчёта человеком,
+// решение заказчика 2), читает вердикты и сравнивает их с отчётами
+// transitlab-eval -eval (пути через запятую).
 func csvCommand(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("csv", flag.ExitOnError)
 	base := connFlags(fs)
 	csvPath := fs.String("csv", "", "CSV профиля CTRL-RZV")
 	evalPaths := fs.String("eval", "", "отчёты transitlab-eval для сравнения, через запятую")
 	rows := fs.Int("rows", 50, "строк данных в одном запросе")
+	reason := fs.String("recompute-reason", "", "после доставки пересчитать интервал всех рейсов с этой причиной ключом инженера (-ingest-key с ролью engineer); пусто - без пересчёта")
 	out := fs.String("out", "", "путь к JSON итога")
+	settle := settleFlags(fs)
 	_ = fs.Parse(args)
 	raw, err := os.ReadFile(*csvPath)
 	if err != nil {
@@ -186,11 +234,16 @@ func csvCommand(ctx context.Context, args []string) error {
 	if res.Delivery, err = e2e.DeliverCSV(ctx, c, base.source, parts); err != nil {
 		return err
 	}
-	adv, err := c.Advance(ctx, time.Time{})
+	adv, err := c.AdvanceOrSettle(ctx, time.Time{}, *settle)
 	if err != nil {
 		return err
 	}
-	res.AdvanceRevised = len(adv.Revised)
+	res.AdvanceRevised, res.BusMode = len(adv.Result.Revised), adv.BusMode
+	if *reason != "" {
+		if res.Recompute, err = recomputeAll(ctx, c, *reason); err != nil {
+			return err
+		}
+	}
 	outcomes, err := e2e.Collect(ctx, c)
 	if err != nil {
 		return err
@@ -230,6 +283,34 @@ func csvCommand(ctx context.Context, args []string) error {
 	return writeJSON(*out, res)
 }
 
+// recomputeAll пересчитывает ключом инженера интервал от планового начала
+// первого рейса минус час до планового окончания последнего плюс час с
+// причиной reason.
+func recomputeAll(ctx context.Context, c *e2e.Client, reason string) (*recomputeBrief, error) {
+	trips, err := c.Trips(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(trips) == 0 {
+		return nil, fmt.Errorf("recompute: the service has no trips")
+	}
+	from, to := trips[0].PlannedStart, trips[0].PlannedEnd
+	for _, t := range trips[1:] {
+		if t.PlannedStart.Before(from) {
+			from = t.PlannedStart
+		}
+		if t.PlannedEnd.After(to) {
+			to = t.PlannedEnd
+		}
+	}
+	from, to = from.Add(-time.Hour).UTC(), to.Add(time.Hour).UTC()
+	r, err := c.RecomputeRange(ctx, from, to, reason)
+	if err != nil {
+		return nil, err
+	}
+	return &recomputeBrief{From: from, To: to, Trips: len(r.Trips), Revised: len(r.Revised)}, nil
+}
+
 // loadResult - итог подкоманды load: план, число ТС и рейсов, горутины,
 // счётчики симулятора, итог доставки, распределение итогов рейсов после
 // перевода в FINISHED, время чтения итогов и описание машины клиента.
@@ -259,6 +340,7 @@ func loadCommand(ctx context.Context, args []string) error {
 	workers := fs.Int("workers", 32, "число параллельных отправителей")
 	seed := fs.Uint64("seed", 11, "зерно симулятора")
 	out := fs.String("out", "", "путь к JSON итога")
+	settle := settleFlags(fs)
 	_ = fs.Parse(args)
 	p, err := loadPlan(*planPath, 0, 0)
 	if err != nil {
@@ -285,7 +367,7 @@ func loadCommand(ctx context.Context, args []string) error {
 	if res.Delivery, err = e2e.DeliverParallel(ctx, c, base.source, batches, *workers); err != nil {
 		return err
 	}
-	if _, err := c.Advance(ctx, time.Time{}); err != nil {
+	if _, err := c.AdvanceOrSettle(ctx, time.Time{}, *settle); err != nil {
 		return err
 	}
 	start = time.Now()
@@ -321,6 +403,16 @@ func snapshotCommand(ctx context.Context, args []string) error {
 	}
 	fmt.Printf("snapshot: trips %d, results %v\n", len(lines), results)
 	return writeJSON(*out, lines)
+}
+
+// settleFlags регистрирует флаги ожидания завершения рейсов рабочим
+// процессом в режиме брокера (сервис отвечает 409 на перевод рейсов в
+// FINISHED): -settle-quiet и -settle-timeout.
+func settleFlags(fs *flag.FlagSet) *e2e.Settle {
+	s := &e2e.Settle{}
+	fs.DurationVar(&s.Quiet, "settle-quiet", e2e.DefaultSettleQuiet, "режим брокера: сколько состояние всех рейсов не должно меняться после их завершения рабочим процессом")
+	fs.DurationVar(&s.Timeout, "settle-timeout", e2e.DefaultSettleTimeout, "режим брокера: предельное время ожидания завершения рейсов рабочим процессом")
+	return s
 }
 
 // connFlags регистрирует флаги подключения -url, -key (или переменная

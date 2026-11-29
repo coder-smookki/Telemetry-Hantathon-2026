@@ -8,14 +8,16 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
 import { ApiClient } from '../api/client';
 import type { Capabilities } from '../auth/role';
+import type { DemoHandle } from '../demo/handle';
 import { initialLiveState, liveReducer, type LiveState } from '../live/store';
-import { StreamConnection } from '../live/stream';
+import { StreamConnection, type SocketLike } from '../live/stream';
 
-/** Сессия: клиент API, права роли ключа и выход. */
+/** Сессия: клиент API, права роли ключа, выход и, в демо-режиме, управление генератором. */
 export interface Session {
   client: ApiClient;
   caps: Capabilities;
   signOut: () => void;
+  demo: DemoHandle | null;
 }
 
 /** Live-данные: состояние потока, признак сети, текущий момент (мс эпохи) и отметка уведомлений прочитанными. */
@@ -86,15 +88,15 @@ function useNow(periodMs: number): number {
   return now;
 }
 
-/** Поставщик live-данных: одно подключение к потоку изменений на клиент client. */
-export function LiveProvider({ client, children }: { client: ApiClient; children: ReactNode }) {
+/** Поставщик live-данных: одно подключение к потоку изменений на клиент client через фабрику сокетов createSocket. */
+export function LiveProvider({ client, createSocket, children }: { client: ApiClient; createSocket: (url: string) => SocketLike; children: ReactNode }) {
   const [state, dispatch] = useReducer(liveReducer, initialLiveState);
   const online = useOnline();
   const now = useNow(1000);
   const conn = useRef<StreamConnection | null>(null);
   useEffect(() => {
     const c = new StreamConnection(client, dispatch, {
-      createSocket: (url) => new WebSocket(url),
+      createSocket,
       location: window.location,
       setTimer: (fn, ms) => window.setTimeout(fn, ms),
       clearTimer: (h) => {
@@ -110,7 +112,7 @@ export function LiveProvider({ client, children }: { client: ApiClient; children
       conn.current = null;
       dispatch({ type: 'reset' });
     };
-  }, [client]);
+  }, [client, createSocket]);
   useEffect(() => {
     if (online) {
       conn.current?.online();

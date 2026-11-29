@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Transit Lab API
-  version: 1.3.0
+  version: 1.4.0
   summary: Telemetry ingest, trip verdicts with revisions, live fleet and change stream.
   description: |
     HTTP and WebSocket API over the Transit Lab engine. A trip verdict is
@@ -15,16 +15,20 @@ info:
     Access is deny-by-default. Every /api/v1 request carries an API key in
     the X-API-Key header. Roles (customer decisions of 28.11.2026):
     `dispatcher` (the controller is the same role) reads trips, vehicles,
-    link outages and the change stream, makes manual decisions («ручной
-    зачёт»), manages ГЛОНАСС/GPS interference zones, finalizes trips by
-    planned time and reads the summary and the audit log; `manager`
-    (transport company manager and administration representative; the old
-    name `viewer` is an alias) reads trips, vehicles, the stream and the
-    summary without any intervention; `engineer` (data engineer and
-    administrator) reads, reloads late history through the telemetry
-    endpoint, recomputes trips from stored history, reads the review queue
-    and the audit log; `ingest` only posts telemetry and beacon visits of
-    the source its key is bound to. GET /api/v1/me tells a client the
+    link outages, the evidence map, the daily work order and the change
+    stream, makes manual decisions («ручной зачёт»), manages ГЛОНАСС/GPS
+    interference zones, finalizes trips by planned time, recomputes one
+    trip within its recompute window, assigns vehicles, handles dispatcher
+    alerts and reads the summary and the audit log; `manager` (transport
+    company manager and administration representative; the old name
+    `viewer` is an alias) reads trips, vehicles, the evidence map, the
+    daily work order, the stream and the summary without any intervention;
+    `engineer` (data engineer and administrator) reads, reloads late
+    history through the telemetry endpoint, recomputes trips and ranges
+    from stored history, re-evaluates final verdicts under a new policy,
+    assigns vehicles, binds devices, handles engineer alerts and reads the
+    review queue and the audit log; `ingest` only posts telemetry and
+    beacon visits of the source its key is bound to. GET /api/v1/me tells a client the
     role and permissions of its key. The tenant of all data is
     taken from the key, never from the request: lists, trip cards,
     revisions, vehicles, outages, the review queue and every WebSocket
@@ -48,7 +52,28 @@ info:
     Times are RFC 3339 in UTC. Unknown times in the trip card are `null`,
     never a zero date. Distances are metres, durations seconds, speeds m/s
     in outputs and km/h in point inputs.
+
+    Wave 5 (customer decisions of 28.11.2026): the evidence map
+    (`/patterns`, `/trips/{tripId}/track`), the daily work order
+    (`/assignments`), re-evaluation (`/re-evaluations`) and alerts
+    (`/alerts`) are capabilities the engine provides beside the trip
+    operations; a server whose engine lacks one answers 409 NOT_SUPPORTED.
+    New fields of existing schemas are optional: a server that does not
+    fill them yet omits them. Repeatable user actions (a manual decision, a
+    vehicle assignment, a re-evaluation) accept an `Idempotency-Key`
+    header. Late data follows recompute windows
+    per trip: the engine recomputes automatically until the daily work
+    order date (service date in the plan time zone) ends; after that new
+    data is stored as pending and a person starts the recompute (the
+    dispatcher for one trip, the engineer for one trip or a range) until
+    the correction horizon (`correction_horizon_days` of the policy, 7 by
+    default, 1 to 31 per region) ends; after the horizon only the engineer
+    recomputes, with a reason. A manual decision is never overridden
+    automatically; new evidence updates `auto_result` beside it and raises
+    `needs_decision`.
 servers:
+  - url: /
+    description: The server that serves this document (Swagger UI at /api/docs/ sends «Try it out» requests here)
   - url: http://127.0.0.1:8080
     description: Local process (services bind to 127.0.0.1 only)
 security:
@@ -66,6 +91,10 @@ tags:
   - name: auth
   - name: stream
   - name: health
+  - name: maps
+  - name: assignments
+  - name: reevaluation
+  - name: alerts
 paths:
   /healthz:
     get:
@@ -476,6 +505,7 @@ paths:
       summary: Manual decision of the dispatcher («ручной зачёт» or «ручной незачёт»)
       parameters:
         - $ref: "#/components/parameters/TripId"
+        - $ref: "#/components/parameters/IdempotencyKey"
       description: |
         Role `dispatcher` only. Creates a new revision whose `result` is the
         dispatcher's decision (PASS or FAIL) with a required reason; the
@@ -489,6 +519,25 @@ paths:
         `auto X->Y` and `manual PASS kept`. Repeating the same decision
         (same result, reason and key) returns the current revision without
         a new one. Every decision is written to the audit log.
+
+        Wave 5 (customer decision 3): `expected_revision` is the revision
+        the dispatcher looked at,
+        and another latest revision answers 409 REVISION_CHANGED with
+        `current_revision` and is never retried automatically. `scope`
+        lists the violation event ids the decision covers (default: all
+        violations of that revision; an id that is not a violation of it is
+        400). The decision is never overridden automatically: a violation
+        outside the scope or another automatic result found within the
+        automatic recompute window keeps `result`, updates `auto_result`
+        and raises `needs_decision` (alert NEEDS_NEW_DECISION). `kind:
+        TRIP_CANCELLED` with `result: FAIL` cancels the trip: not credited,
+        reason TRIP_CANCELLED, shown separately in the summary (bucket
+        `cancelled`); there is no automatic cancellation rule. A repeated
+        request with the same `Idempotency-Key` of the same key returns the
+        first answer; the same key value with another body is 422
+        IDEMPOTENCY_KEY_REUSED. The dispatcher is usually a carrier
+        employee, so every decision keeps its author, time and reason, and
+        the manager sees them.
       requestBody:
         required: true
         content:
@@ -511,7 +560,9 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/NotEvaluated"
+          $ref: "#/components/responses/DecisionConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
         "500":
           $ref: "#/components/responses/Internal"
         "503":
@@ -555,13 +606,30 @@ paths:
       parameters:
         - $ref: "#/components/parameters/TripId"
       description: |
-        Role `engineer` only. Recomputes the trip from the full stored
-        history (observations, beacon visits, active interference zones). A
-        revision is created only when the decision changed; a manual
-        decision stays in force. A trip that has not run and has no data
-        gets no revision. Written to the audit log. Not supported in bus
-        ingest mode (409 NOT_SUPPORTED): there the ingest worker owns
-        recomputes.
+        Roles `dispatcher` and `engineer`. Recomputes the trip from the
+        full stored history (observations, beacon visits, active
+        interference zones). A revision is created only when the decision
+        changed; a manual decision stays in force. A trip that has not run
+        and has no data gets no revision. Written to the audit log. Not
+        supported in bus ingest mode (409 NOT_SUPPORTED): there the ingest
+        worker owns recomputes. An engine without recompute windows answers
+        the dispatcher 409 NOT_SUPPORTED (only the engineer recomputes
+        there).
+
+        Wave 5 (customer decisions 2 and 4): the dispatcher may recompute
+        one trip, the engineer keeps ranges (POST /api/v1/recompute). Stage
+        by the request time
+        (`stage` in the answer): AUTO until the daily work order date ends
+        and MANUAL until the correction horizon ends - the dispatcher or
+        the engineer; ENGINEER after the horizon - only the engineer, with
+        a `reason` (dispatcher: 403 RECOMPUTE_WINDOW_CLOSED; engineer
+        without a reason: 400 REASON_REQUIRED). The recompute applies the
+        data stored as pending (`applied_pending`) and clears `pending`.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TripRecomputeRequest" }
       responses:
         "200":
           description: Recompute result
@@ -573,7 +641,7 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthenticated"
         "403":
-          $ref: "#/components/responses/Forbidden"
+          $ref: "#/components/responses/RecomputeForbidden"
         "429":
           $ref: "#/components/responses/TooManyRequests"
         "404":
@@ -596,7 +664,13 @@ paths:
         engine recomputes the affected trips on ingest, and this call
         recomputes the whole range again, for example after a rule or zone
         change. `from` must be before `to`; the range is at most 31 days.
-        Written to the audit log. Not supported in bus ingest mode.
+        Written to the audit log. Not supported in bus ingest mode. Ranges
+        stay with the engineer in wave 5 (the dispatcher recomputes only one
+        trip). `reason` is optional and checked like the trip recompute
+        reason; it is written to the audit log and to the change reason of
+        new revisions. Trips past the correction horizon are recomputed only
+        with a reason; without one they are skipped and keep their pending
+        data (customer decision 2).
       requestBody:
         required: true
         content:
@@ -635,6 +709,17 @@ paths:
         ODOMETER_DETOUR) and manual decisions in force; the same counts per
         route number. The
         administration representative uses the manager role.
+
+        Wave 5: every trip falls into one bucket (`bucket` of the trip
+        summary; counters `credited_auto` ... `not_started`), so a proven
+        «Незачёт» (`failed_proven`: a deviation, a skipped section, an
+        odometer detour, missed checkpoints or stops) is shown apart from
+        one that waits for data (`failed_data`: insufficient evidence, gaps,
+        interference, no movement along the route, pending assignment) and
+        from plan or setting errors (`failed_config`). `no_show` counts
+        trips without data 5 minutes (policy `no_show_after_s`) after the
+        planned start; `pending_data` and `needs_decision` count trips that
+        wait for a person. Absent counters are 0.
       parameters:
         - name: date
           in: query
@@ -790,7 +875,7 @@ paths:
           schema: { type: string, format: date-time }
         - name: action
           in: query
-          schema: { type: string, enum: [decision.set, decision.revoke, zone.add, zone.remove, recompute.trip, recompute.range, history.reload, access.denied] }
+          schema: { $ref: "#/components/schemas/AuditAction" }
         - name: trip_id
           in: query
           schema: { type: string }
@@ -857,16 +942,23 @@ paths:
         1. Without `cursor` the first message is `snapshot`
            (StreamSnapshot) with the tenant fleet, the tenant's trip
            summaries and the stream cursor.
-        2. Then `position.delta` (StreamPositionDelta) and `trip.revised`
-           (StreamTripRevised) follow in stream order. Position versions and
+        2. Then `position.delta` (StreamPositionDelta), `trip.revised`
+           (StreamTripRevised), `trip.pending` (StreamTripPending: data of a
+           trip arrived after its automatic recompute window and waits for
+           a person; a summary with no `pending` means it was applied) and
+           `alert` (StreamAlert: an alert of the key role's audience was
+           raised or changed state; the dispatcher gets dispatcher alerts,
+           the engineer engineer alerts, the manager none) follow in stream
+           order. Position versions and
            trip revisions are independent; on one connection a device
            version and a trip revision never decrease and are never
            repeated. `trip.revised` invalidates the trip card and history:
            re-read GET /api/v1/trips/{tripId}.
         3. Every message carries `cursor`; store the latest one. On
            reconnect pass `?cursor=<latest>`. If the cursor is known the
-           server sends the current state of every device and trip changed
-           after it, then `resumed` (StreamResumed) with the new cursor. If
+           server sends the current state of every device, trip, pending
+           trip and alert changed after it, then `resumed` (StreamResumed)
+           with the new cursor. If
            the cursor is unknown (server restart, too old, malformed) the
            first message is a `snapshot` with `resync: true`.
         4. A client whose queue overflows receives a new `snapshot` with
@@ -902,7 +994,8 @@ paths:
         "101":
           description: |
             Switching protocols. Messages: StreamSnapshot,
-            StreamPositionDelta, StreamTripRevised, StreamResumed.
+            StreamPositionDelta, StreamTripRevised, StreamTripPending,
+            StreamAlert, StreamResumed.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/StreamMessage" }
@@ -914,6 +1007,358 @@ paths:
           $ref: "#/components/responses/TooManyRequests"
         "503":
           $ref: "#/components/responses/StreamUnavailable"
+  /api/v1/patterns/{patternId}:
+    get:
+      tags: [maps]
+      operationId: getPattern
+      summary: Route pattern geometry and stops for the evidence map
+      description: |
+        Roles `dispatcher`, `manager` (alias `viewer`), `engineer`. The
+        pattern of the key tenant's plan with its line in travel order
+        and its stop occurrences. A pattern that is not in the key
+        tenant's plans is PATTERN_NOT_FOUND.
+      parameters:
+        - $ref: "#/components/parameters/PatternId"
+      responses:
+        "200":
+          description: Route pattern
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoutePattern" }
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown pattern (PATTERN_NOT_FOUND)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          $ref: "#/components/responses/NotSupported"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/trips/{tripId}/track:
+    get:
+      tags: [maps]
+      operationId: getTripTrack
+      summary: Track of a trip for the evidence map
+      description: |
+        Roles `dispatcher`, `manager` (alias `viewer`), `engineer`.
+        Observations of the trip's device in its evaluation window in
+        canonical order with the marks of the latest revision: `usable`
+        points draw the track line, the others are shown grey with the
+        `excluded` reason. A trip of another tenant is TRIP_NOT_FOUND.
+      parameters:
+        - $ref: "#/components/parameters/TripId"
+      responses:
+        "200":
+          description: Trip track
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TripTrack" }
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/NotSupported"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/assignments:
+    get:
+      tags: [assignments]
+      operationId: listAssignments
+      summary: Vehicle assignments and device bindings of a service date
+      description: |
+        Roles `dispatcher`, `manager` (alias `viewer`), `engineer`. Trip
+        and block assignments of the service date (daily work order and
+        later changes, superseded ones included) and the device bindings
+        in force on that date.
+      parameters:
+        - $ref: "#/components/parameters/ServiceDate"
+      responses:
+        "200":
+          description: Assignments and bindings
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AssignmentList" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/NotSupported"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+    post:
+      tags: [assignments]
+      operationId: assignVehicle
+      summary: Assign a vehicle to a trip or a block (substitution)
+      description: |
+        Roles `dispatcher` and `engineer`. Records a vehicle assignment
+        with a required reason; author and time are set by the server.
+        With `suggestion_id` the suggestion must exist for the service
+        date and name the same trip (or block) and vehicle (400
+        otherwise); the source is then SUGGESTION, else the key's role.
+        A repeated request with the same `Idempotency-Key` returns the
+        first answer. Customer decision 4: a substitute recorded before or during the
+        trip is applied by an automatic recompute (`revised`); recorded
+        after the trip finished it marks the trip pending with
+        ASSIGNMENT_AFTER_TRIP (`pending`) and a person starts the
+        recompute, otherwise the trip is not credited. Written to the
+        audit log (assignment.set). Not supported in bus ingest mode.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AssignmentRequest" }
+      responses:
+        "201":
+          description: Stored assignment and affected trips
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AssignmentChange" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown trip, block or suggestion of the service date (TRIP_NOT_FOUND, BLOCK_NOT_FOUND, SUGGESTION_NOT_FOUND)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          $ref: "#/components/responses/NotSupported"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/assignments/bindings:
+    post:
+      tags: [assignments]
+      operationId: bindDevice
+      summary: Bind a device to a vehicle for a validity interval
+      description: |
+        Role `engineer` only. Records a device binding (primary or
+        secondary) with a required reason; trips whose observations change
+        their vehicle are recomputed (`revised`). Written to the audit log
+        (binding.set). Not supported in bus ingest mode.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BindingRequest" }
+      responses:
+        "201":
+          description: Stored binding and trips with a new revision
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BindingChange" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/NotSupported"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/assignments/suggestions:
+    get:
+      tags: [assignments]
+      operationId: listAssignmentSuggestions
+      summary: Track-fit vehicle suggestions of a service date
+      description: |
+        Roles `dispatcher` and `engineer`. Suggestions for trips without
+        a single vehicle by the daily work order (ASSIGNMENT_PENDING),
+        suspected substitutions and device id collisions; they never
+        change a verdict until a person accepts one with POST
+        /api/v1/assignments and `suggestion_id`.
+      parameters:
+        - $ref: "#/components/parameters/ServiceDate"
+      responses:
+        "200":
+          description: Suggestions
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AssignmentSuggestionList" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/NotSupported"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/re-evaluations:
+    post:
+      tags: [reevaluation]
+      operationId: reEvaluate
+      summary: Re-evaluate final verdicts under the current policy and algorithm
+      description: |
+        Role `engineer` only. A restart with another policy or algorithm
+        never rewrites final verdicts; this command does, for final trips
+        of the given service dates or ids whose latest revision was
+        computed under another `policy_sha256` or `algorithm_version`.
+        `dry_run` (default true) only reports the changes. A repeated
+        request with the same `Idempotency-Key` returns the first answer.
+        A run writes a
+        new final revision per changed trip with a change reason that
+        names the old and new rules; a manual decision stays in force and
+        only `auto_result` changes, raising `needs_decision`. Written to
+        the audit log (reevaluate.run or reevaluate.dry_run). Not
+        supported in bus ingest mode.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReEvaluationRequest" }
+      responses:
+        "200":
+          description: Re-evaluation report
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReEvaluationResult" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/NotSupported"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/alerts:
+    get:
+      tags: [alerts]
+      operationId: listAlerts
+      summary: Alerts and review items for the dispatcher and the engineer
+      description: |
+        Roles `dispatcher` and `engineer`. Alerts of the key's tenant,
+        newest first (by `raised_at`, then `id`); the dispatcher sees
+        dispatcher alerts (another `audience` is 403), the engineer sees
+        engineer alerts unless `audience` says otherwise. New alerts and
+        state changes also come over the stream (StreamAlert).
+      parameters:
+        - name: state
+          in: query
+          schema: { type: string, enum: [NEW, ACK, RESOLVED] }
+        - name: audience
+          in: query
+          schema: { type: string, enum: [dispatcher, engineer] }
+        - name: code
+          in: query
+          schema: { type: string }
+        - name: trip_id
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, default: 100 }
+        - name: cursor
+          in: query
+          schema: { type: string }
+          description: Opaque cursor from `next_cursor`; valid only with the same filter.
+      responses:
+        "200":
+          description: One page of alerts
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AlertPage" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/NotSupported"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
+  /api/v1/alerts/{alertId}/ack:
+    post:
+      tags: [alerts]
+      operationId: ackAlert
+      summary: Take an alert in work
+      description: |
+        Roles `dispatcher` and `engineer`. Moves the alert to ACK with
+        the key name and time so that a second person does not handle it
+        again; a repeat returns the same state. Written to the audit log
+        (alert.ack). An alert of another tenant is ALERT_NOT_FOUND.
+      parameters:
+        - $ref: "#/components/parameters/AlertId"
+      responses:
+        "200":
+          description: Alert after the change
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Alert" }
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown alert (ALERT_NOT_FOUND)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          $ref: "#/components/responses/NotSupported"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/Internal"
+        "503":
+          $ref: "#/components/responses/Timeout"
 components:
   securitySchemes:
     ApiKeyHeader:
@@ -932,9 +1377,35 @@ components:
       in: path
       required: true
       schema: { type: string }
+    PatternId:
+      name: patternId
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Identifier" }
+    AlertId:
+      name: alertId
+      in: path
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 256 }
+    ServiceDate:
+      name: service_date
+      in: query
+      required: false
+      schema: { type: string, format: date, example: "2026-11-24" }
+      description: Service date (daily work order date) YYYY-MM-DD in the plan time zone; default - the current service date.
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Client-generated unique value of one user action (for example a
+        UUID), kept per API key for 24 hours. A repeated request with the
+        same value returns the first answer without a second change; the
+        same value with another body is 422 IDEMPOTENCY_KEY_REUSED.
+      schema: { type: string, pattern: "^[A-Za-z0-9._:-]{8,128}$" }
   responses:
     BadRequest:
-      description: Malformed request (codes INVALID_JSON, INVALID_CSV, CSV_MISSING_COLUMN, EMPTY_BATCH, MISSING_SOURCE_ID, INVALID_PARAMETER, INVALID_CURSOR)
+      description: Malformed request (codes INVALID_JSON, INVALID_CSV, CSV_MISSING_COLUMN, EMPTY_BATCH, MISSING_SOURCE_ID, INVALID_PARAMETER, INVALID_CURSOR, REASON_REQUIRED)
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
@@ -949,7 +1420,7 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
     NotFound:
-      description: Unknown trip, vehicle, zone or manual decision (TRIP_NOT_FOUND, VEHICLE_NOT_FOUND, ZONE_NOT_FOUND, DECISION_NOT_FOUND)
+      description: Unknown trip, vehicle, zone, manual decision, route pattern, alert, block or suggestion (TRIP_NOT_FOUND, VEHICLE_NOT_FOUND, ZONE_NOT_FOUND, DECISION_NOT_FOUND, PATTERN_NOT_FOUND, ALERT_NOT_FOUND, BLOCK_NOT_FOUND, SUGGESTION_NOT_FOUND)
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
@@ -1000,12 +1471,33 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
     NotSupported:
-      description: The operation is not performed by the server in its ingest mode (NOT_SUPPORTED)
+      description: The operation is not performed by the server in its ingest mode, or its engine does not provide this capability (NOT_SUPPORTED)
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
     NotReady:
       description: Service is not ready (NOT_READY)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    DecisionConflict:
+      description: |
+        The trip has no evaluated revision yet (TRIP_NOT_EVALUATED), or the
+        latest revision is not `expected_revision` (REVISION_CHANGED, wave
+        5, with `current_revision`; the decision is not taken).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/RevisionConflict" }
+    IdempotencyKeyReused:
+      description: The Idempotency-Key value was already used by this key for a request with another body (IDEMPOTENCY_KEY_REUSED, wave 5)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    RecomputeForbidden:
+      description: |
+        Role is not allowed (FORBIDDEN), or the trip is past the correction
+        horizon and only the engineer may recompute it
+        (RECOMPUTE_WINDOW_CLOSED, wave 5)
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
@@ -1034,6 +1526,24 @@ components:
         reason: { type: string }
         decided_by: { type: string, description: Name of the dispatcher key. }
         decided_at: { type: string, format: date-time }
+        kind: { $ref: "#/components/schemas/DecisionKind" }
+        scope: { $ref: "#/components/schemas/EventScope" }
+        base_revision: { type: integer, minimum: 1, description: Revision the decision was taken on. }
+        base_auto_result: { $ref: "#/components/schemas/Tri" }
+        idempotency_key: { type: string, description: Idempotency-Key of the request that made the decision. }
+    DecisionKind:
+      type: string
+      enum: [TRIP_CREDIT, TRIP_FAIL, TRIP_CANCELLED]
+      description: |
+        TRIP_CREDIT - «ручной зачёт» (result PASS); TRIP_FAIL - «ручной
+        незачёт» (result FAIL); TRIP_CANCELLED - the trip is cancelled by
+        the dispatcher (result FAIL, reason TRIP_CANCELLED, shown
+        separately; no automatic rule). Absent in decisions made before
+        wave 5: then the kind follows `result`.
+    EventScope:
+      type: object
+      description: Set of control events, event id -> event type (keys sorted in the JSON encoding).
+      additionalProperties: { type: string }
     DecisionRequest:
       type: object
       required: [result, reason]
@@ -1041,6 +1551,27 @@ components:
       properties:
         result: { type: string, enum: [PASS, FAIL], description: PASS - «ручной зачёт», FAIL - «ручной незачёт». }
         reason: { type: string, minLength: 1, maxLength: 500, description: Required reason, for example an accident or an agreed detour. Line breaks and tabs are allowed, other control characters are not. }
+        kind: { $ref: "#/components/schemas/DecisionKind" }
+        scope:
+          type: array
+          maxItems: 500
+          items: { type: string }
+          description: Violation event ids of the decision revision that the dispatcher considered; absent or empty - all of them.
+        expected_revision: { type: integer, minimum: 1, description: Revision the dispatcher looked at; another latest revision is 409 REVISION_CHANGED. }
+    TripRecomputeRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 500, description: Required after the correction horizon (engineer only); optional before it. Written to the audit log and the revision change reason. }
+    RecomputeStage:
+      type: string
+      enum: [AUTO, MANUAL, ENGINEER]
+      description: |
+        AUTO - until the daily work order date ends the engine recomputes
+        by itself; MANUAL - until the correction horizon ends new data waits
+        as pending and the dispatcher or the engineer recomputes one trip;
+        ENGINEER - after the horizon only the engineer recomputes, with a
+        reason.
     TripRecomputeResult:
       type: object
       required: [trip_id, revised, trip]
@@ -1051,6 +1582,8 @@ components:
           oneOf:
             - $ref: "#/components/schemas/TripView"
             - type: "null"
+        stage: { $ref: "#/components/schemas/RecomputeStage" }
+        applied_pending: { type: integer, description: Pending observations and beacon visits the recompute applied. }
     RecomputeRequest:
       type: object
       required: [from, to]
@@ -1058,6 +1591,7 @@ components:
       properties:
         from: { type: string, format: date-time }
         to: { type: string, format: date-time }
+        reason: { type: string, minLength: 1, maxLength: 500, description: Wave 5; required when the range reaches past the correction horizon. }
     RangeRecomputeResult:
       type: object
       required: [from, to, trips, revised]
@@ -1077,8 +1611,20 @@ components:
         scheduled: { type: integer, description: Trips without a revision. }
         provisional: { type: integer }
         final: { type: integer }
-        deviations: { type: integer, description: Confirmed deviations from the route - OFF_ROUTE and ODOMETER_DETOUR violations (ROUTE_NOT_COMPLETED is not counted). }
+        deviations: { type: integer, description: Confirmed deviations from the route - OFF_ROUTE and ODOMETER_DETOUR violations, and SECTION_SKIPPED in wave 5 (ROUTE_NOT_COMPLETED is not counted). }
         manual_decisions: { type: integer, description: Latest revisions with a manual decision in force. }
+        credited_auto: { type: integer, description: Bucket credited_auto (absent - 0). }
+        credited_manual: { type: integer, description: Bucket credited_manual (absent - 0). }
+        failed_proven: { type: integer, description: Bucket failed_proven - «Незачёт» proven by observations (absent - 0). }
+        failed_data: { type: integer, description: Bucket failed_data - «Незачёт» waiting for data, may change after late data (absent - 0). }
+        failed_config: { type: integer, description: Bucket failed_config - plan or setting error (absent - 0). }
+        failed_manual: { type: integer, description: Bucket failed_manual (absent - 0). }
+        cancelled: { type: integer, description: Bucket cancelled (absent - 0). }
+        in_progress: { type: integer, description: Bucket in_progress (absent - 0). }
+        no_show: { type: integer, description: Bucket no_show - not started no_show_after_s after the planned start (absent - 0). }
+        not_started: { type: integer, description: Bucket not_started (absent - 0). }
+        pending_data: { type: integer, description: Trips with data stored after the automatic recompute window and not applied yet (absent - 0). }
+        needs_decision: { type: integer, description: Trips whose manual decision needs a new decision (absent - 0). }
     RouteSummary:
       allOf:
         - $ref: "#/components/schemas/SummaryCounts"
@@ -1158,7 +1704,7 @@ components:
         at: { type: string, format: date-time }
         actor: { type: string, description: Key name (or role and key fingerprint); never the key value. }
         role: { type: string }
-        action: { type: string, enum: [decision.set, decision.revoke, zone.add, zone.remove, recompute.trip, recompute.range, history.reload, access.denied] }
+        action: { $ref: "#/components/schemas/AuditAction" }
         trip_id: { type: string }
         zone_id: { type: string }
         source_id: { type: string }
@@ -1169,6 +1715,14 @@ components:
         revision: { type: integer }
         revised: { type: array, items: { type: string } }
         detail: { type: string }
+    AuditAction:
+      type: string
+      enum: [decision.set, decision.revoke, zone.add, zone.remove, recompute.trip, recompute.range, history.reload, access.denied, assignment.set, binding.set, reevaluate.run, reevaluate.dry_run, alert.ack]
+      description: |
+        Audited actions. Wave 5 adds assignment.set (vehicle assignment of a
+        trip or block), binding.set (device binding), reevaluate.run and
+        reevaluate.dry_run (re-evaluation of final verdicts under a new
+        policy or algorithm) and alert.ack (an alert taken in work).
     AuditPage:
       type: object
       required: [items]
@@ -1185,7 +1739,14 @@ components:
         name: { type: string }
         permissions:
           type: array
-          items: { type: string, enum: [advance, audit, decide, ingest, read, recompute, review, self, summary, zones] }
+          description: |
+            Wave 5 permissions: recompute - one trip (dispatcher and
+            engineer, by recompute stage); recompute_range - a time range
+            (engineer); assign - vehicle assignments (dispatcher and
+            engineer); bind - device bindings (engineer); reevaluate -
+            re-evaluation under a new policy (engineer); alerts - read and
+            acknowledge alerts (dispatcher and engineer).
+          items: { type: string, enum: [advance, alerts, assign, audit, bind, decide, ingest, read, recompute, recompute_range, reevaluate, review, self, summary, zones] }
     Error:
       type: object
       required: [code, message]
@@ -1223,8 +1784,17 @@ components:
             - NOT_SUPPORTED
             - NOT_READY
             - INTERNAL
+            - REVISION_CHANGED
+            - IDEMPOTENCY_KEY_REUSED
+            - RECOMPUTE_WINDOW_CLOSED
+            - REASON_REQUIRED
+            - PATTERN_NOT_FOUND
+            - ALERT_NOT_FOUND
+            - BLOCK_NOT_FOUND
+            - SUGGESTION_NOT_FOUND
         message:
           type: string
+          description: Explanation for a person, in Russian.
     StatusBody:
       type: object
       required: [status]
@@ -1274,6 +1844,9 @@ components:
         rejected: { type: integer, description: Records the engine could not parse. }
         live_advanced: { type: array, items: { type: string }, description: Devices whose live position moved forward. }
         revised: { type: array, items: { type: string }, description: Trips that received a new verdict revision. }
+        cross_source_duplicates: { type: integer, description: Wave 5. Measurements already accepted from another source (absent - 0). }
+        id_reused: { type: integer, description: Wave 5. Points accepted under a derived id because the source repeated an event id with another time (absent - 0). }
+        pending: { type: array, items: { type: string }, description: Wave 5. Trips whose data arrived after the automatic recompute window; stored, waiting for a person to recompute. }
     Tri:
       type: string
       enum: [PASS, FAIL, UNKNOWN]
@@ -1303,6 +1876,7 @@ components:
         bearing_deg: { type: number }
         version: { type: integer, description: Version of the vehicle's live record; grows by one with every forward move of the position and with every change of `stale`. }
         stale: { type: boolean, description: No data for longer than the policy stale_after_s by receive time. }
+        suspect: { type: boolean, description: Wave 5. The latest point is implausible (a jump faster than the vehicle or far from the trip line); the marker stays at the previous position until two consistent points arrive. }
     VehicleList:
       type: object
       required: [items, server_time]
@@ -1324,6 +1898,62 @@ components:
         result: { $ref: "#/components/schemas/Tri" }
         revision: { type: integer }
         reason_codes: { type: array, items: { type: string } }
+        service_date: { type: string, format: date, description: Wave 5. Service date (daily work order date) in the plan time zone. }
+        timezone: { type: string, description: Wave 5. IANA time zone of the plan, for showing times in the route's local time. }
+        block_id: { type: string, description: Wave 5. Block (vehicle duty of the daily work order). }
+        bucket: { $ref: "#/components/schemas/SummaryBucket" }
+        pending: { $ref: "#/components/schemas/PendingData" }
+        needs_decision: { type: boolean, description: Wave 5. The manual decision in force needs a new decision. }
+        recompute_window: { $ref: "#/components/schemas/RecomputeWindow" }
+    SummaryBucket:
+      type: string
+      enum: [cancelled, credited_manual, failed_manual, credited_auto, failed_proven, failed_config, failed_data, in_progress, no_show, not_started]
+      description: |
+        One bucket per trip, by the latest revision, first match in this
+        order: cancelled (cancelled by the dispatcher); credited_manual and
+        failed_manual (manual decision in force); for a finished trip
+        credited_auto, failed_proven (at least one reason proven by
+        observations: OFF_ROUTE, SECTION_SKIPPED, ODOMETER_DETOUR,
+        ROUTE_NOT_COMPLETED, CHECKPOINT_MISSED, CHECKPOINT_OUT_OF_WINDOW,
+        STOP_SHARE_BELOW_MIN, STOP_OUT_OF_WINDOW), failed_config (a plan or
+        setting error: NO_CHECKPOINTS_CONFIGURED, NO_SCHEDULE,
+        POLICY_INVALID, PLAN_MISSING, ASSIGNMENT_UNRESOLVED), failed_data
+        (otherwise: «Незачёт: недостаточно данных», may change after late
+        data); for a trip that is not finished in_progress (has a
+        revision), no_show (no revision no_show_after_s after the planned
+        start), not_started.
+    PendingData:
+      type: object
+      required: [count, since, newest_event_time, reason]
+      description: |
+        Data stored for the trip after its automatic recompute window and
+        not applied yet; a recompute started by a person applies it.
+      properties:
+        count: { type: integer, minimum: 1 }
+        since: { type: string, format: date-time, description: Receive time of the first pending record. }
+        newest_event_time: { type: string, format: date-time }
+        reason:
+          type: string
+          enum: [LATE_DATA_PENDING, LATE_DATA_AFTER_HORIZON, ASSIGNMENT_AFTER_TRIP]
+          description: LATE_DATA_PENDING - the dispatcher or the engineer may recompute; LATE_DATA_AFTER_HORIZON - only the engineer, with a reason; ASSIGNMENT_AFTER_TRIP - a substitute vehicle was recorded after the trip ended.
+    RecomputeWindow:
+      type: object
+      required: [auto_until, horizon_until]
+      description: Recompute stages of the trip (see RecomputeStage).
+      properties:
+        auto_until: { type: string, format: date-time, description: End of the daily work order date in the plan time zone, not earlier than the planned end plus the finalize grace. }
+        horizon_until: { type: string, format: date-time, description: End of the correction horizon. }
+    NeedsDecision:
+      type: object
+      required: [since]
+      description: |
+        The manual decision in force needs a new decision: an automatic
+        recompute found violations outside its scope (`events`) or another
+        automatic result than when it was taken. Cleared only by a new
+        decision or a revocation.
+      properties:
+        since: { type: string, format: date-time }
+        events: { $ref: "#/components/schemas/EventScope" }
     TripPage:
       type: object
       required: [items]
@@ -1343,7 +1973,16 @@ components:
         id: { type: string }
         type:
           type: string
-          enum: [OFF_ROUTE, MISSED_STOP, STOP_EARLY, STOP_LATE, CHECKPOINT_MISSED, CHECKPOINT_EARLY, CHECKPOINT_LATE, OBSERVATION_GAP, LINK_OUTAGE, POSITION_SPIKE, SPEED_INVALID, SPEED_SUSPECT, GROSS_POSITION_ERROR, COORD_INVALID, LONG_DWELL, GNSS_INTERFERENCE, LOW_ACCURACY, ODOMETER_DETOUR, ROUTE_NOT_COMPLETED]
+          enum: [OFF_ROUTE, MISSED_STOP, STOP_EARLY, STOP_LATE, CHECKPOINT_MISSED, CHECKPOINT_EARLY, CHECKPOINT_LATE, OBSERVATION_GAP, LINK_OUTAGE, POSITION_SPIKE, SPEED_INVALID, SPEED_SUSPECT, GROSS_POSITION_ERROR, COORD_INVALID, LONG_DWELL, GNSS_INTERFERENCE, LOW_ACCURACY, ODOMETER_DETOUR, ROUTE_NOT_COMPLETED, SECTION_SKIPPED, PRE_DEPARTURE, FROZEN_POSITION, BUFFER_REPLAY, TELEPORT_RUN, AXIS_SWAPPED, WARMUP, CLOCK_SKEW, SPEED_UNITS_SUSPECT]
+          description: |
+            Wave 5: SECTION_SKIPPED (violation: a route section skipped
+            during an observation gap, counted as a deviation), PRE_DEPARTURE
+            (off-route points before the first movement along the route; no
+            effect on criterion C) and the quality events FROZEN_POSITION,
+            BUFFER_REPLAY, TELEPORT_RUN, AXIS_SWAPPED, WARMUP, CLOCK_SKEW
+            and SPEED_UNITS_SUSPECT (explanations, never fail reasons). A
+            server emits them once the route control rules produce them.
+        subtype: { $ref: "#/components/schemas/EventSubtype" }
         trip_id: { type: string }
         start: { $ref: "#/components/schemas/TimeBound" }
         end: { $ref: "#/components/schemas/TimeBound" }
@@ -1356,6 +1995,17 @@ components:
         confirmed: { type: boolean }
         evidence: { type: array, items: { type: string }, description: Event ids of supporting observations. }
         note: { type: string }
+    EventSubtype:
+      type: string
+      enum: [OUT_OF_SEQUENCE, WRONG_DIRECTION, STATIONARY_GAP, SECTION_UNOBSERVED]
+      description: |
+        Wave 5 refinement of an event type. OUT_OF_SEQUENCE and
+        WRONG_DIRECTION - an OFF_ROUTE close to the line but outside the
+        allowed progress window or against the direction; STATIONARY_GAP -
+        an OBSERVATION_GAP whose ends are within 50 m on the route (likely
+        a stop without transmission); SECTION_UNOBSERVED - an
+        OBSERVATION_GAP across which progress grew faster than the policy
+        trace_gap_service_kmh (criterion C unknown until late data).
     StopVisit:
       type: object
       required: [seq, stop_id, name, is_checkpoint, status]
@@ -1366,13 +2016,34 @@ components:
         is_checkpoint: { type: boolean }
         status:
           type: string
-          enum: [ON_TIME, EARLY, LATE, VISITED_NO_SCHEDULE, MISSED, PENDING, UNKNOWN]
+          enum: [ON_TIME, EARLY, LATE, VISITED_NO_SCHEDULE, MISSED, PENDING, UNKNOWN, PASSED_UNOBSERVED]
+          description: |
+            One visit time per stop: departure for the first stop, arrival
+            for the others (customer decision of 28.11.2026). Wave 5:
+            PASSED_UNOBSERVED - the vehicle passed the stop position between
+            two points without a point in the radius (`pass_bounds`); open
+            like UNKNOWN unless the policy counts it.
         planned_time: { type: string, format: date-time }
         actual_time: { type: string, format: date-time }
         delta_s: { type: integer, description: Actual minus planned, seconds. }
         min_distance_m: { type: number }
         evidence: { type: array, items: { type: string } }
         method: { type: string, enum: [radius, beacon], description: How the visit is proved; absent when not visited. }
+        miss_proof: { $ref: "#/components/schemas/StopMissProof" }
+        pass_bounds: { $ref: "#/components/schemas/TimeBound" }
+    StopMissProof:
+      type: string
+      enum: [WINDOW_COVERED, TRACE_KNOWN, BYPASSED, NOT_REACHED]
+      description: |
+        Wave 5. How a MISSED status is proven: WINDOW_COVERED - the whole
+        tolerance window is covered by observations and no point could be
+        in the radius; BYPASSED - the track went around the stop off the
+        route; NOT_REACHED - the vehicle could not reach the stop radius:
+        progress never got to the stop, or the radius was unreachable at
+        the policy vehicle_max_kmh within an observation gap. TRACE_KNOWN
+        (a stop without a planned time on a trip whose criterion C is known)
+        appears only in revisions written before wave 5: such stops are now
+        proven over [window start, trip end] like the others.
     Coverage:
       type: object
       required: [total_points, usable_points, observed_s, unknown_s, gap_count, first_event_time, last_event_time, last_received_at]
@@ -1414,6 +2085,18 @@ components:
         force, `result` is the decision, `manual` describes it and
         `auto_result` keeps the automatic result; a change of either
         creates a revision.
+
+        Wave 5 fields are absent in revisions written before wave 5 and
+        while the engine does not fill them: `service_date`; the rules that
+        produced the revision (`policy_sha256` with `policy_id`,
+        `policy_version` and `algorithm_version`); the evidence chain
+        (`input_digest` of the observation set the evaluation read,
+        `input_max_offset`, `prev_sha256` = `content_sha256` of the previous
+        revision, `content_sha256` = SHA-256 of this revision's JSON with an
+        empty `content_sha256`, `committed_at`, `actor`); how the trip
+        finished (`finish_trigger`, `finished_at`); the vehicle assignment
+        used (`assignment_id`); data pending at commit time (`pending`)
+        and `needs_decision`.
       required: [trip_id, tenant_id, pattern_id, plan_version, policy_id, policy_version, algorithm_version, revision, lifecycle, status, result, reason_codes, criterion_a, criterion_b, criterion_c, combined, stop_counts, stops, violations, gaps, dwells, quality_events, coverage, evidence_complete, input_revision, input_watermark, evaluated_at]
       properties:
         trip_id: { type: string }
@@ -1448,6 +2131,27 @@ components:
         evaluated_at: { type: string, format: date-time }
         manual: { $ref: "#/components/schemas/ManualDecision" }
         auto_result: { $ref: "#/components/schemas/Tri" }
+        service_date: { type: string, format: date }
+        policy_sha256: { type: string, pattern: "^[0-9a-f]{64}$", description: SHA-256 of the policy content without its id and version. }
+        input_digest: { type: string, pattern: "^[0-9a-f]{64}$", description: SHA-256 of the observation set the evaluation read. }
+        input_max_offset: { type: integer, description: Largest ingest offset among those observations; a revision built from older input is refused. }
+        prev_sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
+        content_sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
+        committed_at: { type: string, format: date-time }
+        actor: { type: string, description: Key name for a manual decision or a requested recompute; "engine" for automatic revisions. }
+        finish_trigger: { $ref: "#/components/schemas/FinishTrigger" }
+        finished_at: { type: string, format: date-time }
+        assignment_id: { type: string, description: Vehicle assignment that selected the trip's observations. }
+        pending: { $ref: "#/components/schemas/PendingData" }
+        needs_decision: { $ref: "#/components/schemas/NeedsDecision" }
+    FinishTrigger:
+      type: string
+      enum: [ARRIVAL, PLANNED_END_FALLBACK, SOURCE_EVENT, MANUAL]
+      description: |
+        Wave 5. ARRIVAL - proven arrival at the terminal and 120 s without
+        further movement along the route; PLANNED_END_FALLBACK - planned end
+        plus the finalize grace without a proven arrival; SOURCE_EVENT -
+        an end-of-trip event of the source; MANUAL - a person (cancellation).
     TripView:
       type: object
       required: [trip_id, pattern_id, vehicle_id, lifecycle, status, result, revision, supersedes, evaluated_at, input_revision, input_watermark, coverage, reason_codes, last_event_time, last_received_at, verdict]
@@ -1469,6 +2173,13 @@ components:
         last_event_time: { type: [string, "null"], format: date-time, description: Last observation by measurement time. }
         last_received_at: { type: [string, "null"], format: date-time, description: Last observation by receive time. }
         verdict: { $ref: "#/components/schemas/Verdict" }
+        service_date: { type: string, format: date, description: Wave 5. Service date in the plan time zone. }
+        timezone: { type: string, description: Wave 5. IANA time zone of the plan; the card shows trip times in it. }
+        block_id: { type: string, description: Wave 5. Block of the daily work order. }
+        bucket: { $ref: "#/components/schemas/SummaryBucket" }
+        pending: { $ref: "#/components/schemas/PendingData" }
+        needs_decision: { $ref: "#/components/schemas/NeedsDecision" }
+        recompute_window: { $ref: "#/components/schemas/RecomputeWindow" }
     RevisionList:
       type: object
       required: [trip_id, items]
@@ -1495,6 +2206,7 @@ components:
         outcome: { type: string, enum: [UNASSIGNED, AMBIGUOUS] }
         candidates: { type: array, items: { type: string }, description: Candidate trips of an AMBIGUOUS observation. }
         reason: { type: string }
+        code: { type: string, description: "Wave 5. Machine code of the reason when there is one: PLAN_MISSING (no published plan for the service date), TZ_SUSPECT, GPS_WEEK_ROLLOVER, TIME_IMPLAUSIBLE, AXIS_SWAPPED and other quality codes." }
     ReviewPage:
       type: object
       required: [items, total]
@@ -1525,6 +2237,10 @@ components:
         result: { $ref: "#/components/schemas/Tri" }
         reason_codes: { type: array, items: { type: string } }
         evaluated_at: { type: string, format: date-time }
+        significance: { type: string, enum: [MAJOR, MINOR], description: "Wave 5. MAJOR - result, status, criteria, reasons or the set of violations changed (show a banner); MINOR - stop progress or refined bounds only." }
+        bucket: { $ref: "#/components/schemas/SummaryBucket" }
+        pending: { $ref: "#/components/schemas/PendingData" }
+        needs_decision: { type: boolean }
     StreamSnapshot:
       type: object
       required: [type, cursor, resync, server_time, fleet, trips]
@@ -1566,6 +2282,8 @@ components:
         - $ref: "#/components/schemas/StreamSnapshot"
         - $ref: "#/components/schemas/StreamPositionDelta"
         - $ref: "#/components/schemas/StreamTripRevised"
+        - $ref: "#/components/schemas/StreamTripPending"
+        - $ref: "#/components/schemas/StreamAlert"
         - $ref: "#/components/schemas/StreamResumed"
       discriminator:
         propertyName: type
@@ -1573,4 +2291,321 @@ components:
           snapshot: "#/components/schemas/StreamSnapshot"
           position.delta: "#/components/schemas/StreamPositionDelta"
           trip.revised: "#/components/schemas/StreamTripRevised"
+          trip.pending: "#/components/schemas/StreamTripPending"
+          alert: "#/components/schemas/StreamAlert"
           resumed: "#/components/schemas/StreamResumed"
+    StreamTripPending:
+      type: object
+      required: [type, cursor, trip_id, trip]
+      description: |
+        Wave 5 stream message. Data for a trip arrived after its automatic
+        recompute window and waits for a person to recompute; `trip` is the
+        trip summary with `pending` (absent `pending` - nothing waits any
+        more).
+      properties:
+        type: { const: trip.pending }
+        cursor: { type: string }
+        seq: { type: integer }
+        trip_id: { type: string }
+        trip: { $ref: "#/components/schemas/TripSummary" }
+    StreamAlert:
+      type: object
+      required: [type, cursor, alert]
+      description: Wave 5 stream message. An alert of the key role's audience was raised or changed its state.
+      properties:
+        type: { const: alert }
+        cursor: { type: string }
+        seq: { type: integer }
+        alert: { $ref: "#/components/schemas/Alert" }
+    RevisionConflict:
+      description: Error body of a 409 answer; `current_revision` is set with REVISION_CHANGED (wave 5).
+      allOf:
+        - $ref: "#/components/schemas/Error"
+        - type: object
+          properties:
+            current_revision: { type: integer }
+    StopOccurrence:
+      type: object
+      required: [seq, stop_id, name, pos, pos_source, is_checkpoint]
+      description: Stop occurrence of a route pattern in travel order (domain.StopOccurrence).
+      properties:
+        seq: { type: integer, minimum: 1 }
+        stop_id: { type: string }
+        name: { type: string }
+        pos: { $ref: "#/components/schemas/LatLon" }
+        pos_source: { type: string, enum: [PROVIDED, DERIVED_LINEAR_REF] }
+        dist_along_m: { type: number, description: Distance from the line start, metres. }
+        planned_offset_s: { type: integer, description: Planned arrival offset from the trip start, seconds. }
+        is_checkpoint: { type: boolean }
+        beacon_id: { type: string, description: Bluetooth beacon of the stop. }
+    RoutePattern:
+      type: object
+      required: [pattern_id, route_number, direction, is_loop, source_profile, plan_version, shape, stops]
+      description: |
+        Route pattern of the plan (domain.RoutePattern): line geometry in
+        travel order and stop occurrences. A temporary scheme (wave 5) has
+        `valid_from` and `valid_to` and replaces `replaces_pattern_id` for
+        trips that start inside the interval.
+      properties:
+        pattern_id: { type: string }
+        route_number: { type: string }
+        direction: { type: string, enum: [forward, reverse] }
+        is_loop: { type: boolean }
+        source_profile: { type: string }
+        plan_version: { type: string }
+        shape: { type: array, items: { $ref: "#/components/schemas/LatLon" } }
+        stops: { type: array, items: { $ref: "#/components/schemas/StopOccurrence" } }
+        end_along_m: { type: number, description: Explicit end of the trip along the line, metres. }
+        valid_from: { type: string, format: date-time }
+        valid_to: { type: string, format: date-time }
+        replaces_pattern_id: { type: string }
+        reason: { type: string }
+        created_by: { type: string }
+    TrackPoint:
+      type: object
+      required: [event_id, source_id, event_time, received_at, pos, usable]
+      properties:
+        event_id: { type: string }
+        source_id: { type: string }
+        event_time: { type: string, format: date-time }
+        received_at: { type: string, format: date-time }
+        pos:
+          oneOf:
+            - $ref: "#/components/schemas/LatLon"
+            - type: "null"
+        speed_mps: { type: number }
+        bearing_deg: { type: number }
+        accuracy_m: { type: number }
+        odometer_m: { type: number }
+        source_kind: { type: string, enum: [gnss, dead_reckoning, wifi] }
+        usable: { type: boolean, description: The point is evidence of position for this trip. }
+        excluded: { type: string, description: "Why the point is not evidence: a quality event type or flag, for example POSITION_SPIKE, GROSS_POSITION_ERROR, GNSS_INTERFERENCE, LOW_ACCURACY, FROZEN_POSITION, or AFTER_ARRIVAL for a point after the arrival at the end terminal (not evaluated); absent for a usable point." }
+        flags: { type: array, items: { type: string } }
+        distance_m: { type: number, description: Distance to the pattern line, metres. }
+        progress_m: { type: number, description: Position along the pattern line, metres. }
+    TripTrack:
+      type: object
+      required: [trip_id, tenant_id, window_start, window_end, revision, items]
+      properties:
+        trip_id: { type: string }
+        tenant_id: { type: string }
+        device_id: { type: string }
+        window_start: { type: string, format: date-time }
+        window_end: { type: string, format: date-time }
+        revision: { type: integer, description: Revision the usable and excluded marks agree with; 0 - no revision. }
+        items: { type: array, items: { $ref: "#/components/schemas/TrackPoint" } }
+    DeviceRole:
+      type: string
+      enum: [primary, secondary]
+      description: Points of a secondary device fill only gaps of the primary one longer than the policy observation_gap_s.
+    DeviceBinding:
+      type: object
+      required: [id, tenant_id, device_id, vehicle_id, role, valid_from, created_by, created_at]
+      description: |
+        Device-to-vehicle binding with the validity interval [valid_from,
+        valid_to) (domain.DeviceBinding): an observation goes to the vehicle
+        its device is bound to at the observation's event time. Records are
+        only added; moving a tracker is a new binding that closes the old
+        one.
+      properties:
+        id: { type: string }
+        tenant_id: { type: string }
+        device_id: { type: string }
+        vehicle_id: { type: string }
+        role: { $ref: "#/components/schemas/DeviceRole" }
+        valid_from: { type: string, format: date-time }
+        valid_to: { type: string, format: date-time, description: Absent - open-ended. }
+        reason: { type: string }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }
+    AssignmentSource:
+      type: string
+      enum: [ORDER, DISPATCHER, ENGINEER, SUGGESTION]
+      description: ORDER - the daily work order of the carrier; DISPATCHER and ENGINEER - a person; SUGGESTION - an accepted track-fit suggestion.
+    VehicleAssignment:
+      type: object
+      required: [id, tenant_id, service_date, vehicle_id, source, reason, created_by, created_at]
+      description: |
+        Vehicle assignment of a trip or a block for a service date
+        (domain.VehicleAssignment); exactly one of `trip_id` and `block_id`
+        is set. The latest record for the same trip or block replaces the
+        earlier one (`supersedes`). Customer decision 4: recorded before
+        the trip finished, the trip is recomputed automatically with the new
+        vehicle; recorded after, the trip gets `pending` with
+        ASSIGNMENT_AFTER_TRIP and a person starts the recompute, otherwise
+        the trip is not credited. Several vehicles on one route are assigned
+        by the daily work order; without an order the engine only suggests
+        a vehicle by track fit.
+      properties:
+        id: { type: string }
+        tenant_id: { type: string }
+        service_date: { type: string, format: date }
+        trip_id: { type: string }
+        block_id: { type: string }
+        vehicle_id: { type: string }
+        effective_from: { type: string, format: date-time, description: From when the vehicle serves the trip or block; absent - from the start of the service day. }
+        source: { $ref: "#/components/schemas/AssignmentSource" }
+        reason: { type: string }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }
+        supersedes: { type: string }
+    AssignmentRequest:
+      type: object
+      required: [service_date, vehicle_id, reason]
+      additionalProperties: false
+      description: Exactly one of `trip_id` and `block_id`. `suggestion_id` accepts a track-fit suggestion (source SUGGESTION).
+      properties:
+        service_date: { type: string, format: date }
+        trip_id: { type: string, minLength: 1, maxLength: 256 }
+        block_id: { type: string, minLength: 1, maxLength: 128 }
+        vehicle_id: { type: string, minLength: 1, maxLength: 128 }
+        effective_from: { type: string, format: date-time }
+        reason: { type: string, minLength: 1, maxLength: 500 }
+        suggestion_id: { type: string, minLength: 1, maxLength: 256 }
+    BindingRequest:
+      type: object
+      required: [device_id, vehicle_id, role, valid_from, reason]
+      additionalProperties: false
+      properties:
+        device_id: { type: string, minLength: 1, maxLength: 128 }
+        vehicle_id: { type: string, minLength: 1, maxLength: 128 }
+        role: { $ref: "#/components/schemas/DeviceRole" }
+        valid_from: { type: string, format: date-time }
+        valid_to: { type: string, format: date-time }
+        reason: { type: string, minLength: 1, maxLength: 500 }
+    AssignmentList:
+      type: object
+      required: [service_date, items, bindings]
+      properties:
+        service_date: { type: string, format: date }
+        items: { type: array, items: { $ref: "#/components/schemas/VehicleAssignment" }, description: Assignments of the date, superseded ones included, by creation time. }
+        bindings: { type: array, items: { $ref: "#/components/schemas/DeviceBinding" }, description: Bindings in force on the service date. }
+    AssignmentChange:
+      type: object
+      required: [assignment, revised, pending]
+      properties:
+        assignment: { $ref: "#/components/schemas/VehicleAssignment" }
+        revised: { type: array, items: { type: string }, description: Trips recomputed automatically. }
+        pending: { type: array, items: { type: string }, description: Trips that had finished before the assignment was recorded; a person starts their recompute. }
+    BindingChange:
+      type: object
+      required: [binding, revised]
+      properties:
+        binding: { $ref: "#/components/schemas/DeviceBinding" }
+        revised: { type: array, items: { type: string } }
+    AssignmentSuggestion:
+      type: object
+      required: [id, tenant_id, service_date, trip_id, vehicle_id, device_id, code, score, margin, created_at]
+      description: |
+        Track-fit suggestion for a trip: a review item for the dispatcher,
+        never an automatic assignment while the policy assign_auto_accept
+        is off (default). `score` is the share of the trip's stop
+        occurrences visited in route order within the tolerance window,
+        provided at least 75 % of usable points between the first and the
+        last visit lie within the deviation threshold of the line (0
+        otherwise); a substitution needs 90 % and at least half of the
+        stops. Shown when `score` is at least the policy
+        assign_suggest_min_score (0.8) and `margin` at least
+        assign_suggest_min_margin (0.2). The score counts all stops of the
+        trip, so a trip in progress reaches it only near its end.
+      properties:
+        id: { type: string }
+        tenant_id: { type: string }
+        service_date: { type: string, format: date }
+        trip_id: { type: string }
+        block_id: { type: string }
+        vehicle_id: { type: string }
+        device_id: { type: string }
+        code: { type: string, enum: [ASSIGNMENT_PENDING, SUBSTITUTION_SUSPECTED, DEVICE_ID_COLLISION] }
+        score: { type: number, minimum: 0, maximum: 1 }
+        margin: { type: number, minimum: 0, maximum: 1 }
+        current_vehicle_id: { type: string, description: Vehicle assigned now (SUBSTITUTION_SUSPECTED). }
+        note: { type: string }
+        created_at: { type: string, format: date-time }
+    AssignmentSuggestionList:
+      type: object
+      required: [service_date, items]
+      properties:
+        service_date: { type: string, format: date }
+        items: { type: array, items: { $ref: "#/components/schemas/AssignmentSuggestion" } }
+    ReEvaluationRequest:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      description: Service dates [from, to] (at most 31 days) or `trip_ids`. `dry_run` is true unless false is given.
+      properties:
+        from: { type: string, format: date }
+        to: { type: string, format: date }
+        trip_ids: { type: array, maxItems: 1000, items: { type: string } }
+        dry_run: { type: boolean, default: true }
+        reason: { type: string, minLength: 1, maxLength: 500 }
+    ReEvaluationChange:
+      type: object
+      required: [trip_id, service_date, from_revision, from_result, to_result, from_reasons, to_reasons, from_policy_sha256, from_algorithm_version, manual]
+      properties:
+        trip_id: { type: string }
+        service_date: { type: string, format: date }
+        from_revision: { type: integer }
+        to_revision: { type: integer, description: Absent on a dry run. }
+        from_result: { $ref: "#/components/schemas/Tri" }
+        to_result: { $ref: "#/components/schemas/Tri" }
+        from_reasons: { type: array, items: { type: string } }
+        to_reasons: { type: array, items: { type: string } }
+        from_policy_sha256: { type: string }
+        from_algorithm_version: { type: string }
+        manual: { type: boolean, description: A manual decision is in force; the result stays manual, auto_result changes and needs_decision is raised. }
+    ReEvaluationResult:
+      type: object
+      required: [dry_run, policy_id, policy_version, policy_sha256, algorithm_version, trips, unchanged, changed]
+      properties:
+        dry_run: { type: boolean }
+        from: { type: string, format: date }
+        to: { type: string, format: date }
+        policy_id: { type: string }
+        policy_version: { type: integer }
+        policy_sha256: { type: string }
+        algorithm_version: { type: string }
+        trips: { type: integer, description: Final trips considered. }
+        unchanged: { type: integer }
+        changed: { type: array, items: { $ref: "#/components/schemas/ReEvaluationChange" } }
+    Alert:
+      type: object
+      required: [id, tenant_id, code, audience, state, priority, raised_at, updated_at]
+      description: |
+        Alert or review item for a person, one per condition: `id` is the
+        dedup key, a repeated condition updates `updated_at` and `count`.
+        TRIP_NOT_STARTED - no usable point of the assigned vehicle
+        no_show_after_s (300 s) after the planned start; NEEDS_NEW_DECISION -
+        the manual decision in force needs a new one; NO_ROUTE_MOVEMENT -
+        the track ran beside the route without movement along it;
+        LATE_DATA_PENDING and LATE_DATA_AFTER_HORIZON - stored late data
+        waits for a recompute; ASSIGNMENT_PENDING, ASSIGNMENT_AFTER_TRIP,
+        SUBSTITUTION_SUSPECTED and DEVICE_ID_COLLISION - vehicle assignment
+        needs a person; PLAN_MISSING - no plan for the service date;
+        CLOCK_SKEW, TZ_SUSPECT, GPS_WEEK_ROLLOVER, AXIS_SWAPPED and
+        SPEED_UNITS_SUSPECT - a source or device setting for the engineer.
+      properties:
+        id: { type: string }
+        tenant_id: { type: string }
+        code: { type: string, enum: [TRIP_NOT_STARTED, NEEDS_NEW_DECISION, NO_ROUTE_MOVEMENT, LATE_DATA_PENDING, LATE_DATA_AFTER_HORIZON, ASSIGNMENT_PENDING, ASSIGNMENT_AFTER_TRIP, SUBSTITUTION_SUSPECTED, DEVICE_ID_COLLISION, PLAN_MISSING, CLOCK_SKEW, TZ_SUSPECT, GPS_WEEK_ROLLOVER, AXIS_SWAPPED, SPEED_UNITS_SUSPECT] }
+        audience: { type: string, enum: [dispatcher, engineer] }
+        state: { type: string, enum: [NEW, ACK, RESOLVED] }
+        priority: { type: string, enum: [HIGH, NORMAL] }
+        trip_id: { type: string }
+        device_id: { type: string }
+        vehicle_id: { type: string }
+        service_date: { type: string, format: date }
+        event_ids: { type: array, items: { type: string } }
+        raised_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        acked_by: { type: string }
+        acked_at: { type: string, format: date-time }
+        resolved_at: { type: string, format: date-time }
+        count: { type: integer }
+        note: { type: string, description: Explanation for a person, in Russian. }
+    AlertPage:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Alert" } }
+        next_cursor: { type: string, description: Absent on the last page. }

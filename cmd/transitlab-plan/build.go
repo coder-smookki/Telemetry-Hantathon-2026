@@ -18,25 +18,56 @@ import (
 // обязательных параметрах и несогласованных входных данных.
 var errInput = errors.New("transitlab-plan: invalid input")
 
+// errValidation возвращается (в обёртке со списком ошибок), если проверка
+// собранного плана (plan.Validate) нашла ошибки: такой план не
+// записывается.
+var errValidation = errors.New("transitlab-plan: plan has validation errors")
+
+// Форматы идентификаторов рейсов (-trip-ids).
+const (
+	// tripIDsStable - устойчивый идентификатор plan.TripID
+	// (<маршрут>/<дата>/<F|R>/<ЧЧММ>[/<выход>], stops-17).
+	tripIDsStable = "stable"
+	// tripIDsRound - идентификатор контрольной точки 1
+	// (<маршрут>/<дата>/<кругорейс><F|R>) для сверки со старыми списками
+	// рейсов.
+	tripIDsRound = "round"
+)
+
 // planInput - входные параметры сборки плана: пути к файлам геометрии,
 // остановок и расписания, дата рейсов (YYYY-MM-DD), часовой пояс
-// расписания, номер маршрута, профиль источника, версия плана и
-// необязательное устройство всех рейсов.
+// расписания, номер маршрута, профиль источника, версия плана,
+// необязательное устройство всех рейсов, выход (блок) всех кругорейсов,
+// формат идентификаторов рейсов, арендатор, начало действия версии (RFC
+// 3339), начало суток обслуживания (ЧЧ:ММ), файл календаря и тип дня
+// расписания, обрезка линии после последней остановки, проверка КП и
+// радиус остановки для проверки плана.
 type planInput struct {
-	ForwardPath  string
-	ReversePath  string
-	StopsPath    string
-	SchedulePath string
-	ServiceDate  string
-	Timezone     string
-	Route        string
-	Profile      string
-	PlanVersion  string
-	VehicleID    string
+	ForwardPath         string
+	ReversePath         string
+	StopsPath           string
+	SchedulePath        string
+	ServiceDate         string
+	Timezone            string
+	Route               string
+	Profile             string
+	PlanVersion         string
+	VehicleID           string
+	BlockID             string
+	TripIDs             string
+	TenantID            string
+	EffectiveFrom       string
+	ServiceDayStart     string
+	CalendarPath        string
+	DayType             string
+	TrimPastLastStop    bool
+	CheckpointsRequired bool
+	StopRadiusM         float64
 }
 
 // scheduleStop - остановка направления в schedule.json: порядковый номер,
-// название и плановые времена "HH:MM" по ключам round_trip_<N>.
+// название и плановые времена "ЧЧ:ММ" по ключам round_trip_<N> (часы 24 и
+// больше - после полуночи своих суток обслуживания).
 type scheduleStop struct {
 	Order   int               `json:"order"`
 	Name    string            `json:"name"`
@@ -66,28 +97,63 @@ var directions = []struct {
 	{domain.DirectionReverse, "R"},
 }
 
+// roundRow - строка расписания кругорейса k направления с суффиксом suffix.
+type roundRow struct {
+	k      int
+	dirIdx int
+	row    domain.ScheduleTrip
+}
+
 // buildPlan читает файлы in и собирает план: варианты маршрута по
 // направлениям с остановками в порядке point_order (оси координат
-// выбираются по совпадению с геометрией, первая и последняя остановки -
-// КП) и рейсы по кругорейсам расписания с плановыми временами остановок в
-// UTC. Возвращает план и предупреждения (переставленные оси, расхождение
-// названий). Ошибка errInput - отсутствуют параметры, число остановок в
-// расписании и в файле координат не совпадает или у рейса нет времени
-// первой или последней остановки.
+// выбираются по совпадению с геометрией, положение вдоль линии - по
+// порядку следования, первая и последняя остановки - КП) и рейсы по
+// кругорейсам расписания. Времена расписания - секунды суток обслуживания
+// (plan.ParseServiceTime): время остановки меньше предыдущего в рейсе и
+// начало рейса раньше начала предыдущего рейса выхода переносятся на 24 ч
+// вперёд с предупреждением (stops-14). Рейсы материализуются на дату
+// plan.Materialize: с календарём (-calendar, -day-type) план хранит
+// календарь и строки расписания, без него - только рейсы даты.
+// Идентификаторы рейсов - устойчивые (plan.TripID) или, при -trip-ids
+// round, прежние по номеру кругорейса. Собранный план проверяется
+// plan.Validate: ошибки - errValidation, предупреждения записываются в
+// Plan.Issues и возвращаются вместе с предупреждениями сборки
+// (переставленные оси, расхождение названий, перенос на 24 ч, обрезка
+// линии). Ошибка errInput - отсутствуют параметры, число остановок в
+// расписании и в файле координат не совпадает, у рейса нет времени первой
+// или последней остановки, неверное время, дата, пояс или календарь.
 func buildPlan(in planInput) (domain.Plan, []string, error) {
 	switch {
 	case in.ForwardPath == "" || in.ReversePath == "" || in.StopsPath == "" || in.SchedulePath == "":
 		return domain.Plan{}, nil, fmt.Errorf("%w: flags -forward, -reverse, -stops and -schedule are required", errInput)
 	case in.Route == "":
 		return domain.Plan{}, nil, fmt.Errorf("%w: flag -route is required", errInput)
+	case in.TripIDs != "" && in.TripIDs != tripIDsStable && in.TripIDs != tripIDsRound:
+		return domain.Plan{}, nil, fmt.Errorf("%w: -trip-ids must be %s or %s", errInput, tripIDsStable, tripIDsRound)
+	case (in.CalendarPath == "") != (in.DayType == ""):
+		return domain.Plan{}, nil, fmt.Errorf("%w: flags -calendar and -day-type go together", errInput)
 	}
-	date, err := time.Parse("2006-01-02", in.ServiceDate)
-	if err != nil {
+	if _, err := time.Parse(time.DateOnly, in.ServiceDate); err != nil {
 		return domain.Plan{}, nil, fmt.Errorf("%w: service date %q: %v", errInput, in.ServiceDate, err)
 	}
-	loc, err := parseLocation(in.Timezone)
-	if err != nil {
-		return domain.Plan{}, nil, err
+	if _, err := plan.LoadLocation(in.Timezone); err != nil {
+		return domain.Plan{}, nil, fmt.Errorf("%w: %v", errInput, err)
+	}
+	dayStart := 0
+	if in.ServiceDayStart != "" {
+		s, err := plan.ParseServiceTime(in.ServiceDayStart)
+		if err != nil || s >= 86400 {
+			return domain.Plan{}, nil, fmt.Errorf("%w: service day start %q", errInput, in.ServiceDayStart)
+		}
+		dayStart = s
+	}
+	var effective time.Time
+	if in.EffectiveFrom != "" {
+		t, err := time.Parse(time.RFC3339, in.EffectiveFrom)
+		if err != nil {
+			return domain.Plan{}, nil, fmt.Errorf("%w: effective from %q: %v", errInput, in.EffectiveFrom, err)
+		}
+		effective = t.UTC()
 	}
 	sched, err := readSchedule(in.SchedulePath)
 	if err != nil {
@@ -106,10 +172,11 @@ func buildPlan(in planInput) (domain.Plan, []string, error) {
 	if version == "" {
 		version = in.Profile + "/" + in.ServiceDate
 	}
-	out := domain.Plan{PlanVersion: version, SourceProfile: in.Profile, Timezone: in.Timezone}
+	out := domain.Plan{PlanVersion: version, SourceProfile: in.Profile, Timezone: in.Timezone, TenantID: in.TenantID,
+		ServiceDate: in.ServiceDate, Status: domain.PlanPublished, EffectiveFrom: effective, ServiceDayStartS: dayStart}
 	var warnings []string
-	byRound := map[int][]domain.TripInstance{}
-	for _, d := range directions {
+	var all []roundRow
+	for di, d := range directions {
 		path := in.ForwardPath
 		if d.dir == domain.DirectionReverse {
 			path = in.ReversePath
@@ -149,69 +216,177 @@ func buildPlan(in planInput) (domain.Plan, []string, error) {
 			Shape:         shape,
 			Stops:         occ,
 		}
+		if in.TrimPastLastStop {
+			trimmed, changed, err := plan.TrimPastLastStop(pattern, in.StopRadiusM)
+			if err != nil {
+				return domain.Plan{}, nil, err
+			}
+			if changed {
+				pattern = trimmed
+				warnings = append(warnings, fmt.Sprintf("variant %s: trip end set to the first approach to the last stop, %.0f m of %.0f m (-trim-past-last-stop)", pattern.PatternID, *pattern.EndAlongM, line.Length()))
+			}
+		}
 		rounds := sd.RoundTrips
 		if len(rounds) == 0 {
 			rounds = roundTripsOf(stops)
 		}
-		var trips []domain.TripInstance
 		for _, k := range rounds {
-			t, err := buildTrip(in, date, loc, pattern, d.suffix, k, stops)
+			row, rowWarnings, err := scheduleRow(in, pattern, d.suffix, k, stops)
 			if err != nil {
 				return domain.Plan{}, nil, err
 			}
-			trips = append(trips, t)
-			byRound[k] = append(byRound[k], t)
+			warnings = append(warnings, rowWarnings...)
+			all = append(all, roundRow{k: k, dirIdx: di, row: row})
 		}
-		setOffsets(&pattern, trips)
 		out.Patterns = append(out.Patterns, pattern)
 	}
-	rounds := make([]int, 0, len(byRound))
-	for k := range byRound {
-		rounds = append(rounds, k)
+	warnings = append(warnings, orderBlock(all)...)
+	for _, r := range all {
+		out.Schedule = append(out.Schedule, r.row)
 	}
-	sort.Ints(rounds)
-	for _, k := range rounds {
-		out.Trips = append(out.Trips, byRound[k]...)
+	materialized, err := materialize(in, out)
+	if err != nil {
+		return domain.Plan{}, nil, err
 	}
-	sort.SliceStable(out.Trips, func(i, j int) bool { return out.Trips[i].PlannedStart.Before(out.Trips[j].PlannedStart) })
+	out.Trips = materialized.Trips
+	if in.TripIDs == tripIDsRound {
+		for i := range out.Trips {
+			out.Trips[i].TripID = fmt.Sprintf("%s/%s/%s", in.Route, in.ServiceDate, out.Trips[i].ScheduleID)
+		}
+	}
+	for i := range out.Patterns {
+		var trips []domain.TripInstance
+		for _, t := range out.Trips {
+			if t.PatternID == out.Patterns[i].PatternID {
+				trips = append(trips, t)
+			}
+		}
+		setOffsets(&out.Patterns[i], trips)
+	}
+	if in.CalendarPath == "" {
+		out.Schedule = nil
+	} else {
+		out.Calendar, out.Schedule = materialized.Calendar, materialized.Schedule
+	}
+	issues := plan.Validate(out, plan.ValidateOptions{StopRadiusM: in.StopRadiusM, CheckpointsRequired: in.CheckpointsRequired})
+	if errs := plan.Errors(issues); len(errs) > 0 {
+		var msgs []string
+		for _, is := range errs {
+			msgs = append(msgs, fmt.Sprintf("%s %s: %s", is.Code, is.PatternID+is.TripID, is.Message))
+		}
+		return domain.Plan{}, nil, fmt.Errorf("%w:\n  %s", errValidation, strings.Join(msgs, "\n  "))
+	}
+	for _, is := range issues {
+		warnings = append(warnings, fmt.Sprintf("%s %s: %s", is.Code, is.PatternID, is.Message))
+	}
+	out.Issues = issues
 	return out, warnings, nil
 }
 
-// buildTrip строит рейс кругорейса k варианта pattern: идентификатор
-// <маршрут>/<дата>/<k><F|R>, плановые времена остановок из расписания в
-// поясе loc, переведённые в UTC, начало - время первой остановки,
-// окончание - время последней. Остановка без времени получает нулевое
-// время. Ошибка errInput - нет времени первой или последней остановки или
-// время не в формате HH:MM.
-func buildTrip(in planInput, date time.Time, loc *time.Location, pattern domain.RoutePattern, suffix string, k int, stops []scheduleStop) (domain.TripInstance, error) {
-	key := fmt.Sprintf("round_trip_%d", k)
-	t := domain.TripInstance{
-		TripID:      fmt.Sprintf("%s/%s/%d%s", in.Route, in.ServiceDate, k, suffix),
-		PatternID:   pattern.PatternID,
-		VehicleID:   in.VehicleID,
-		ServiceDate: in.ServiceDate,
-		StopTimes:   make([]time.Time, len(stops)),
+// materialize материализует рейсы плана p на дату in.ServiceDate: с
+// календарём in.CalendarPath строки расписания получают тип дня
+// in.DayType, и дата без движения по этому типу - errInput; без календаря
+// действуют все строки.
+func materialize(in planInput, p domain.Plan) (domain.Plan, error) {
+	if in.CalendarPath != "" {
+		raw, err := os.ReadFile(in.CalendarPath)
+		if err != nil {
+			return domain.Plan{}, err
+		}
+		var cal domain.ServiceCalendar
+		if err := json.Unmarshal(raw, &cal); err != nil {
+			return domain.Plan{}, fmt.Errorf("%s: %w", in.CalendarPath, err)
+		}
+		p.Calendar = &cal
+		rows := make([]domain.ScheduleTrip, len(p.Schedule))
+		for i, r := range p.Schedule {
+			r.DayType = in.DayType
+			rows[i] = r
+		}
+		p.Schedule = rows
+		dt, ok, err := cal.DayTypeOn(in.ServiceDate)
+		if err != nil {
+			return domain.Plan{}, fmt.Errorf("%w: %v", errInput, err)
+		}
+		if !ok || dt != in.DayType {
+			return domain.Plan{}, fmt.Errorf("%w: service date %s has day type %q in calendar %s, the schedule is for %q", errInput, in.ServiceDate, dt, cal.CalendarID, in.DayType)
+		}
 	}
+	m, _, err := plan.Materialize(p, in.ServiceDate)
+	if err != nil {
+		return domain.Plan{}, fmt.Errorf("%w: %v", errInput, err)
+	}
+	return m, nil
+}
+
+// scheduleRow строит строку расписания кругорейса k варианта pattern:
+// идентификатор строки <k><F|R>, плановые времена остановок в секундах
+// суток обслуживания (время меньше предыдущего в рейсе переносится на 24 ч
+// вперёд с предупреждением; остановка без времени получает -1), начало -
+// время первой остановки, окончание - время последней. Ошибка errInput -
+// нет времени первой или последней остановки или время не в формате
+// ЧЧ:ММ.
+func scheduleRow(in planInput, pattern domain.RoutePattern, suffix string, k int, stops []scheduleStop) (domain.ScheduleTrip, []string, error) {
+	key := fmt.Sprintf("round_trip_%d", k)
+	row := domain.ScheduleTrip{ScheduleID: fmt.Sprintf("%d%s", k, suffix), PatternID: pattern.PatternID, BlockID: in.BlockID, VehicleID: in.VehicleID,
+		StopTimesS: make([]int, len(stops))}
+	var warnings []string
+	prev, shift := -1, 0
 	for i, s := range stops {
+		row.StopTimesS[i] = -1
 		hm, ok := s.Planned[key]
 		if !ok || strings.TrimSpace(hm) == "" {
 			continue
 		}
-		clock, err := time.Parse("15:04", strings.TrimSpace(hm))
+		sec, err := plan.ParseServiceTime(hm)
 		if err != nil {
-			return domain.TripInstance{}, fmt.Errorf("%w: trip %s stop %d: planned time %q: %v", errInput, t.TripID, i+1, hm, err)
+			return domain.ScheduleTrip{}, nil, fmt.Errorf("%w: round trip %s stop %d: planned time %q: %v", errInput, row.ScheduleID, i+1, hm, err)
 		}
-		t.StopTimes[i] = time.Date(date.Year(), date.Month(), date.Day(), clock.Hour(), clock.Minute(), 0, 0, loc).UTC()
+		sec += shift
+		if prev >= 0 && sec < prev {
+			shift += 86400
+			sec += 86400
+			warnings = append(warnings, fmt.Sprintf("round trip %s stop %d: planned time %s is earlier than the previous stop, moved 24 h forward (%s)", row.ScheduleID, i+1, strings.TrimSpace(hm), plan.FormatServiceTime(sec)))
+		}
+		row.StopTimesS[i] = sec
+		prev = sec
 	}
-	first, last := t.StopTimes[0], t.StopTimes[len(t.StopTimes)-1]
-	if first.IsZero() || last.IsZero() {
-		return domain.TripInstance{}, fmt.Errorf("%w: trip %s has no planned time for the first or last stop", errInput, t.TripID)
+	first, last := row.StopTimesS[0], row.StopTimesS[len(row.StopTimesS)-1]
+	if first < 0 || last < 0 {
+		return domain.ScheduleTrip{}, nil, fmt.Errorf("%w: round trip %s has no planned time for the first or last stop", errInput, row.ScheduleID)
 	}
-	if last.Before(first) {
-		return domain.TripInstance{}, fmt.Errorf("%w: trip %s ends before it starts", errInput, t.TripID)
+	row.StartS, row.EndS = first, last
+	return row, warnings, nil
+}
+
+// orderBlock упорядочивает строки расписания выхода по кругорейсу и
+// направлению и переносит на 24 ч вперёд рейс, который начинается раньше
+// начала предыдущего рейса выхода (рейс после полуночи, записанный
+// временем 00:30 после рейса 23:50), с предупреждением.
+func orderBlock(rows []roundRow) []string {
+	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i].k != rows[j].k {
+			return rows[i].k < rows[j].k
+		}
+		return rows[i].dirIdx < rows[j].dirIdx
+	})
+	var warnings []string
+	prevStart := -1
+	for i := range rows {
+		r := &rows[i].row
+		if prevStart >= 0 && r.StartS < prevStart {
+			for k := range r.StopTimesS {
+				if r.StopTimesS[k] >= 0 {
+					r.StopTimesS[k] += 86400
+				}
+			}
+			r.StartS += 86400
+			r.EndS += 86400
+			warnings = append(warnings, fmt.Sprintf("round trip %s starts before the previous trip of the block, moved 24 h forward (%s)", r.ScheduleID, plan.FormatServiceTime(r.StartS)))
+		}
+		prevStart = r.StartS
 	}
-	t.PlannedStart, t.PlannedEnd = first, last
-	return t, nil
+	return warnings
 }
 
 // setOffsets заполняет PlannedOffsetS остановок варианта, если смещение
@@ -225,7 +400,7 @@ func setOffsets(pattern *domain.RoutePattern, trips []domain.TripInstance) {
 		var offset *int
 		agree := true
 		for _, t := range trips {
-			if t.StopTimes[i].IsZero() {
+			if i >= len(t.StopTimes) || t.StopTimes[i].IsZero() {
 				agree = false
 				break
 			}
@@ -292,30 +467,6 @@ func readLine(path string) ([]domain.LatLon, *geo.Polyline, error) {
 		return nil, nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return pts, line, nil
-}
-
-// parseLocation разбирает часовой пояс расписания: "UTC", смещение вида
-// +05:00 или IANA-имя. Ошибка errInput - пустое или нераспознанное значение.
-func parseLocation(tz string) (*time.Location, error) {
-	switch tz {
-	case "":
-		return nil, fmt.Errorf("%w: flag -tz is required", errInput)
-	case "UTC", "Z", "+00:00":
-		return time.UTC, nil
-	}
-	if strings.HasPrefix(tz, "+") || strings.HasPrefix(tz, "-") {
-		t, err := time.Parse("-07:00", tz)
-		if err != nil {
-			return nil, fmt.Errorf("%w: timezone %q: %v", errInput, tz, err)
-		}
-		_, off := t.Zone()
-		return time.FixedZone(tz, off), nil
-	}
-	loc, err := time.LoadLocation(tz)
-	if err != nil {
-		return nil, fmt.Errorf("%w: timezone %q: %v", errInput, tz, err)
-	}
-	return loc, nil
 }
 
 // sameName сравнивает названия остановок без учёта регистра и пробелов по

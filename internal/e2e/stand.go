@@ -16,13 +16,17 @@ import (
 	"transitlab/internal/sim"
 )
 
-// Ключи доступа испытательного сервера и его арендатор: диспетчер,
-// руководитель (прежнее имя роли viewer) и инженер данных.
+// Ключи доступа испытательного сервера, его арендатор и источник:
+// диспетчер, руководитель (прежнее имя роли viewer), инженер данных и приём
+// телематики живого потока (роль ingest источника StandSource для любого
+// устройства арендатора).
 const (
 	StandDispatcherKey = "e2e-dispatcher-key-0001"
 	StandViewerKey     = "e2e-viewer-key-000000001"
 	StandEngineerKey   = "e2e-engineer-key-0000001"
+	StandIngestKey     = "e2e-ingest-key-000000001"
 	StandTenant        = engine.DefaultTenant
+	StandSource        = "sim"
 )
 
 // Предел частоты запросов ключа испытательного сервера: стенд проигрывает
@@ -63,7 +67,8 @@ func (c *ManualClock) Set(t time.Time) {
 
 // Stand - испытательный сервер в процессе: ядро и обработчик API на
 // httptest.Server с часами Clock и ключами StandDispatcherKey,
-// StandViewerKey и StandEngineerKey. Close останавливает сервер.
+// StandViewerKey, StandEngineerKey и StandIngestKey. Close останавливает
+// сервер.
 type Stand struct {
 	Server *httptest.Server
 	Engine *engine.Engine
@@ -85,6 +90,7 @@ func NewStand(p domain.Plan, pol domain.Policy, clock *ManualClock, sources map[
 			StandDispatcherKey: {Role: api.RoleDispatcher, TenantID: StandTenant, Name: "e2e-dispatcher"},
 			StandViewerKey:     {Role: api.RoleViewer, TenantID: StandTenant},
 			StandEngineerKey:   {Role: api.RoleEngineer, TenantID: StandTenant, Name: "e2e-engineer"},
+			StandIngestKey:     {Role: api.RoleIngest, TenantID: StandTenant, SourceID: StandSource, Name: "e2e-ingest", Devices: []string{"*"}},
 		},
 		Now: clock.Now, BaseContext: ctx, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		RateLimit: standRateLimit, RateBurst: standRateBurst,
@@ -104,10 +110,12 @@ func (s *Stand) AdvanceAt(t time.Time) time.Time {
 }
 
 // Client возвращает клиент сервера стенда: телематику передаёт ключом
-// инженера (роль с правом приёма), остальные запросы - ключом диспетчера.
+// приёма живого потока (StandIngestKey; ключ инженера сделал бы её
+// загрузкой истории, которая не двигает live-позицию), пересчёт - ключом
+// инженера, остальные запросы - ключом диспетчера.
 func (s *Stand) Client() *Client {
 	c := NewClient(s.Server.URL, StandDispatcherKey)
-	c.IngestKey = StandEngineerKey
+	c.IngestKey, c.EngineerKey = StandIngestKey, StandEngineerKey
 	return c
 }
 

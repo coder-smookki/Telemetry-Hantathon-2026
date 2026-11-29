@@ -56,10 +56,10 @@ test.beforeEach(async ({ page }) => {
 test('sign-in rejects unknown keys and keys without read access', async ({ page }) => {
   const errors = trackErrors(page);
   await signIn(page, 'unknown-key-0123456789abcdef');
-  await expect(page.getByRole('alert')).toContainText('Ключ не принят');
+  await expect(page.getByRole('alert')).toContainText('Ключ не найден');
   await page.getByLabel('Ключ доступа').fill(env('E2E_INGEST_KEY'));
   await page.getByRole('button', { name: 'Войти' }).click();
-  await expect(page.getByRole('alert')).toContainText('роль не даёт права');
+  await expect(page.getByRole('alert')).toContainText('Роль не назначена');
   expect(errors).toEqual([]);
 });
 
@@ -72,12 +72,14 @@ test('overview shows live counters, vehicles and trips that need attention', asy
   const metrics = page.getByRole('group', { name: 'Сводка' });
   await expect(metrics.locator('.metric').filter({ hasText: 'Завершено' }).locator('.metric__value')).toHaveText('4');
   await expect(metrics.locator('.metric').filter({ hasText: 'Требуют внимания' }).locator('.metric__value')).toHaveText('1');
+  const attention = page.getByRole('region', { name: 'Требуют внимания' });
+  await expect(attention.getByRole('link', { name: /SYN-V1/ }).first()).toBeVisible();
+  await expect(attention).toContainText('Сход с маршрута');
+  await expect(page.getByRole('region', { name: 'Карта положения ТС' })).toBeVisible();
+  await page.getByRole('button', { name: 'Список' }).click();
   await expect(page.getByTestId('vehicle-SYN-V1')).toBeVisible();
   await expect(page.getByTestId('vehicle-SYN-V2')).toBeVisible();
-  const attention = page.getByRole('region', { name: 'Нужно внимание' });
-  await expect(attention.getByRole('link', { name: /SYN-V1-01F/ })).toBeVisible();
-  await expect(attention).toContainText('Незачёт');
-  await expect(page.getByRole('region', { name: 'Карта положения ТС' })).toBeVisible();
+  await page.getByRole('button', { name: 'Карта' }).click();
   await expect(page.locator('.maplibregl-ctrl-attrib')).toContainText('OpenStreetMap contributors');
   await snapshot(page, 'overview-desktop');
   await page.setViewportSize({ width: 390, height: 844 });
@@ -90,43 +92,43 @@ test('trip list filters by state and the trip card explains the verdict', async 
   await signIn(page, env('E2E_DISPATCHER_KEY'));
   await expect(page.getByTestId('role-badge')).toHaveText('Диспетчер');
   await page.getByRole('navigation', { name: 'Основная навигация' }).getByRole('link', { name: 'Рейсы' }).click();
-  await page.getByRole('button', { name: 'Завершены' }).click();
+  await page.getByRole('button', { name: /^Завершены/ }).click();
   const rows = page.locator('table.table--trips tbody tr');
   await expect(rows).toHaveCount(4);
   await page.getByLabel('Решение').selectOption('FAIL');
   await expect(rows).toHaveCount(1);
   await expect(rows.first()).toContainText('Незачёт');
-  await expect(rows.first()).toContainText('Окончательный');
-  await rows.first().getByRole('link', { name: 'SYN-V1-01F' }).click();
+  await rows.first().getByRole('link', { name: /SYN-V1-01F/ }).first().click();
 
-  await expect(page.getByRole('heading', { level: 1, name: 'Рейс SYN-V1-01F' })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1, name: /^Рейс / })).toBeVisible();
+  await expect(page.locator('.page-head__subtitle')).toContainText('SYN-V1-01F');
   const verdict = page.getByRole('region', { name: 'Решение по рейсу' });
   await expect(verdict.locator('.verdict__label')).toHaveText('Незачёт');
-  await expect(verdict).toContainText('Окончательное решение');
+  await expect(verdict).toContainText('окончательный');
   const criteria = verdict.locator('.criteria__item');
-  await expect(criteria.filter({ hasText: 'Контрольные пункты' })).toContainText('выполнен');
-  await expect(criteria.filter({ hasText: 'Трасса' })).toContainText('не выполнен');
+  await expect(criteria.filter({ hasText: 'A · КП' })).toContainText('выполнен');
+  await expect(criteria.filter({ hasText: 'C · Трасса' })).toContainText('не выполнен');
   await expect(verdict).toContainText('2 подтверждённых схода с маршрута');
-  const deviations = page.getByRole('region', { name: 'Сходы с маршрута' });
-  await expect(deviations.locator('tbody tr')).toHaveCount(2);
-  const stops = page.getByRole('region', { name: 'Остановки и контрольные пункты' });
-  await expect(stops.locator('tbody tr')).toHaveCount(16);
-  await expect(stops).toContainText('В графике');
-  const revisions = page.getByRole('region', { name: 'История ревизий' });
-  await expect(revisions.locator('.revisions__item--current')).toContainText('текущая');
-  await expect(revisions.locator('.revisions__item').first()).toContainText('Повод');
-  await expect(revisions.locator('.revisions__item')).toHaveCount(5);
-  await revisions.getByRole('button', { name: /Показать все ревизии/ }).click();
-  await expect(revisions.locator('.revisions__item').nth(5)).toBeVisible();
-  const evidence = page.getByRole('region', { name: 'Карта доказательств' });
-  await expect(evidence.getByText(/геометрию маршрута|На карте \d+ из 2 участков схода/).first()).toBeVisible();
+  const deviations = page.getByRole('region', { name: /Сходы рейса/ });
+  await expect(deviations.locator('.attention__item').filter({ hasText: 'Сход №' })).toHaveCount(2);
+  await expect(page.getByRole('region', { name: 'Карта рейса' }).getByText(/трассу маршрута|План/).first()).toBeVisible();
+  await verdict.getByRole('button', { name: /История решения/ }).click();
+  const history = page.getByRole('dialog', { name: 'История решения' });
+  await expect(history.locator('.revisions__item--current')).toContainText('текущая');
+  await expect(history.locator('.revisions__item').first()).toContainText('Повод');
+  await page.keyboard.press('Escape');
   await snapshot(page, 'trip-card-desktop');
+  await page.getByRole('link', { name: 'Остановки и зачёт' }).click();
+  const stops = page.getByRole('region', { name: 'Остановки · план и факт' });
+  await expect(stops.locator('.stop')).toHaveCount(16);
+  await expect(stops).toContainText('Вовремя');
   expect(errors).toEqual([]);
 });
 
 test('live position update arrives over the WebSocket stream', async ({ page, request }) => {
   const errors = trackErrors(page);
   await signIn(page, env('E2E_DISPATCHER_KEY'));
+  await page.getByRole('button', { name: 'Список' }).click();
   const row = page.getByTestId('vehicle-SYN-V1');
   await expect(row).toBeVisible();
   const plan = JSON.parse(readFileSync(join(env('E2E_WORK_DIR'), 'plan.json'), 'utf8')) as { patterns: { shape: { lat: number; lon: number }[] }[] };
@@ -146,7 +148,17 @@ test('live position update arrives over the WebSocket stream', async ({ page, re
   expect(errors).toEqual([]);
 });
 
-test('overview opens full screen, read-only with large counters', async ({ page }) => {
+/** Виды виджетов табло по порядку. */
+function boardKinds(page: Page): Promise<string[]> {
+  return page.locator('.wb-cell').evaluateAll((els) => els.map((e) => (e instanceof HTMLElement ? (e.dataset.kind ?? '') : '')));
+}
+
+/** Страница помещается в окно без прокрутки по обеим осям. */
+async function fitsViewport(page: Page): Promise<boolean> {
+  return page.evaluate(() => document.documentElement.scrollHeight <= window.innerHeight && document.documentElement.scrollWidth <= window.innerWidth);
+}
+
+test('overview opens the full-screen board: read-only widgets with live counters and the attention list', async ({ page }) => {
   const errors = trackErrors(page);
   await signIn(page, env('E2E_DISPATCHER_KEY'));
   await expect(page.locator('.freshness__label')).toHaveText('В реальном времени');
@@ -154,11 +166,104 @@ test('overview opens full screen, read-only with large counters', async ({ page 
   await page.getByRole('button', { name: 'Во весь экран' }).click();
   const board = page.getByRole('main', { name: 'Обзор во весь экран' });
   await expect(board).toBeVisible();
-  await expect(board.locator('.board__metric--fail .board__value')).toHaveText('1');
-  await expect(board.locator('.board__row')).toContainText(['SYN-V1-01F']);
+  await expect(board.locator('[data-kind="kpi-failing"] .wb-kpi__value')).toHaveText('1');
+  await expect(board.locator('[data-kind="kpi-passed"] .wb-kpi__value')).toHaveText('3/4');
+  await expect(board.locator('[data-kind="clock"]')).toContainText(/\d{2}:\d{2}/);
+  await expect(board.locator('.wb-head .wb-status--good .wb-status__dot')).toHaveCount(1);
+  await expect(board.locator('.wb-head .wb-fresh')).toHaveCount(0);
+  const attention = board.locator('[data-kind="list-attention"]');
+  await expect(attention).toContainText('SYN-V1-01F');
+  await expect(attention).toContainText(/сход с маршрута/i);
+  await expect(board.locator('[data-kind="map"]')).toContainText('Трассы маршрутов');
+  await expect(board.locator('[data-kind="map"]')).not.toContainText('сервер не отдаёт');
   await expect(page.getByRole('navigation')).toHaveCount(0);
-  await expect(board.getByRole('button')).toHaveCount(0);
+  await expect(board.getByRole('button', { name: 'Настроить' })).toBeVisible();
+  await expect(board.locator('.wb-edit')).toHaveCount(0);
+  await expect(board.getByRole('button', { name: /Убрать виджет|Зачесть|Ручной|Пересчитать/ })).toHaveCount(0);
+  await expect(attention.getByRole('link')).toHaveCount(0);
+  expect(await fitsViewport(page)).toBe(true);
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await expect.poll(() => fitsViewport(page)).toBe(true);
   await snapshot(page, 'wallboard');
+  expect(errors).toEqual([]);
+});
+
+test('board is configured by keyboard and drag and drop, saved on the device, reset to a preset and left with Esc', async ({ page }) => {
+  const errors = trackErrors(page);
+  await signIn(page, env('E2E_DISPATCHER_KEY'));
+  await expect(page.getByRole('heading', { level: 1, name: 'Город в движении' })).toBeVisible();
+  await page.goto('/#/board');
+  const board = page.getByRole('main', { name: 'Обзор во весь экран' });
+  await expect(board.locator('[data-kind="kpi-failing"] .wb-kpi__value')).toHaveText('1');
+  const defaults = await boardKinds(page);
+  expect(defaults).toEqual(['clock', 'kpi-in-progress', 'kpi-failing', 'kpi-decisions', 'map', 'list-attention', 'chart-hours', 'kpi-passed', 'kpi-stale']);
+
+  await board.getByRole('button', { name: 'Настроить' }).focus();
+  await page.keyboard.press('Enter');
+  await expect(board.getByRole('heading', { level: 1, name: 'Настройка табло' })).toBeVisible();
+  await expect(board.getByRole('button', { name: 'Добавить виджет' })).toBeFocused();
+
+  const clock = board.locator('[data-kind="clock"]');
+  const box = await clock.boundingBox();
+  await board.locator('[data-kind="kpi-stale"]').dragTo(clock, { targetPosition: { x: 8, y: (box?.height ?? 100) / 2 } });
+  await expect.poll(async () => (await boardKinds(page)).slice(0, 2)).toEqual(['kpi-stale', 'clock']);
+  const later = board.getByRole('button', { name: 'Переместить «ТС без свежих данных» позже' });
+  await later.focus();
+  await page.keyboard.press('Enter');
+  await expect.poll(async () => (await boardKinds(page)).slice(0, 2)).toEqual(['clock', 'kpi-stale']);
+  await expect(later).toBeFocused();
+
+  const map = board.locator('[data-kind="map"]');
+  await map.getByRole('button', { name: 'Размер 1x1' }).click();
+  await expect(map).toHaveClass(/wb-cell--1x1/);
+
+  await board.getByRole('button', { name: 'Добавить виджет' }).click();
+  const catalog = page.getByRole('dialog', { name: 'Добавить виджет' });
+  await catalog.getByRole('button', { name: 'Добавить «Последние события»' }).click();
+  await expect(catalog.getByRole('button', { name: '«Последние события» уже на табло' })).toBeVisible();
+  await catalog.getByRole('button', { name: 'Добавить «Опоздания по маршрутам»' }).click();
+  await catalog.getByRole('button', { name: 'Добавить «Сходы за последние 2 часа»' }).click();
+  await page.keyboard.press('Escape');
+  await expect(catalog).toBeHidden();
+  await expect(board.getByRole('heading', { level: 1, name: 'Настройка табло' })).toBeVisible();
+
+  await board.getByRole('button', { name: 'Убрать виджет «Рейсы по часам»' }).click();
+  await expect(board.locator('[data-kind="chart-hours"]')).toHaveCount(0);
+  await board.getByRole('button', { name: 'Вернуть' }).click();
+  await expect(board.locator('[data-kind="chart-hours"]')).toHaveCount(1);
+
+  await page.keyboard.press('Escape');
+  await expect(board.getByRole('button', { name: 'Настроить' })).toBeFocused();
+  await expect(board.locator('.wb-edit')).toHaveCount(0);
+  await expect(board.locator('[data-kind="list-events"]')).toContainText('Очередь событий недоступна');
+  await expect(board.locator('[data-kind="chart-recent"]')).toContainText('Сходы за 2 часа');
+  await expect(board.locator('[data-kind="chart-delays"]')).toContainText('Опоздания по маршрутам');
+  await snapshot(page, 'wallboard-custom');
+
+  const saved = await boardKinds(page);
+  await page.reload();
+  await expect(board.locator('.wb-cell')).toHaveCount(saved.length);
+  expect(await boardKinds(page)).toEqual(saved);
+  await expect(board.locator('[data-kind="map"]')).toHaveClass(/wb-cell--1x1/);
+
+  await board.getByRole('button', { name: 'Настроить' }).click();
+  await board.getByRole('button', { name: 'Сбросить' }).click();
+  expect(await boardKinds(page)).toEqual(defaults);
+  await board.getByLabel('Набор').selectOption('manager');
+  await expect(board.locator('[data-kind="chart-decisions"]')).toHaveCount(1);
+  await board.getByRole('button', { name: 'Готово' }).click();
+  await expect(board.locator('[data-kind="chart-decisions"]')).toContainText('Незачёт');
+  await expect(board.locator('[data-kind="chart-deviations"]')).toContainText('Сходы по маршрутам');
+  await snapshot(page, 'wallboard-manager');
+
+  await page.evaluate(() => {
+    window.localStorage.setItem('transitlab.wallboard.v1', '{"version":1,"preset":"dispatcher","items":"broken"}');
+  });
+  await page.reload();
+  await expect(board.locator('.wb-cell')).toHaveCount(defaults.length);
+  expect(await boardKinds(page)).toEqual(defaults);
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('heading', { level: 1, name: 'Город в движении' })).toBeVisible();
   expect(errors).toEqual([]);
 });
 

@@ -1,33 +1,27 @@
 import { describe, expect, it } from 'vitest';
 import { capabilitiesFor } from '../auth/role';
 import { navItems, routeAllowed } from './access';
-import { emptyTripsQuery, type Route } from './router';
 
-const labels = (role: 'dispatcher' | 'manager' | 'engineer') => navItems(capabilitiesFor(role)).map((n) => n.label);
-
-describe('navigation by role', () => {
-  it('shows each role only its sections', () => {
-    expect(labels('dispatcher')).toEqual(['Обзор', 'Рейсы', 'События', 'Помехи', 'Сводка', 'Журнал']);
-    expect(labels('manager')).toEqual(['Сводка', 'Рейсы', 'Обзор']);
-    expect(labels('engineer')).toEqual(['Обзор', 'Рейсы', 'События', 'Журнал']);
+describe('access', () => {
+  it('gives the dispatcher every working section', () => {
+    expect(navItems(capabilitiesFor('dispatcher')).map((n) => n.label)).toEqual(['Обзор', 'Рейсы', 'События', 'Правила', 'Помехи', 'Отчёты', 'Журнал']);
   });
 
-  it('has no separate wallboard item: full screen is part of the overview', () => {
-    for (const role of ['dispatcher', 'manager', 'engineer'] as const) {
-      expect(labels(role)).not.toContain('Табло');
-      const overview = navItems(capabilitiesFor(role)).find((n) => n.label === 'Обзор');
-      expect(overview?.match).toContain('board');
-    }
+  it('starts the manager with the park and hides zones, events and audit', () => {
+    const caps = capabilitiesFor('manager');
+    expect(navItems(caps).map((n) => n.label)).toEqual(['Работа парка', 'Отчёты', 'Рейсы', 'Правила']);
+    expect(routeAllowed({ name: 'zones' }, caps)).toBe(false);
+    expect(routeAllowed({ name: 'audit' }, caps)).toBe(false);
+    expect(routeAllowed({ name: 'events', query: { state: '', type: '', route: '', sort: '', id: '' } }, caps)).toBe(false);
+    expect(routeAllowed({ name: 'park' }, caps)).toBe(true);
+    expect(routeAllowed({ name: 'policies' }, caps)).toBe(true);
   });
 
-  it('guards routes that a role does not use', () => {
-    const zones: Route = { name: 'zones' };
-    const summary: Route = { name: 'summary', date: '' };
-    const audit: Route = { name: 'audit' };
-    const trips: Route = { name: 'trips', query: emptyTripsQuery };
-    expect([zones, summary, audit, trips].map((r) => routeAllowed(r, capabilitiesFor('dispatcher')))).toEqual([true, true, true, true]);
-    expect([zones, summary, audit, trips].map((r) => routeAllowed(r, capabilitiesFor('manager')))).toEqual([false, true, false, true]);
-    expect([zones, summary, audit, trips].map((r) => routeAllowed(r, capabilitiesFor('engineer')))).toEqual([false, false, true, true]);
-    expect(routeAllowed({ name: 'events' }, capabilitiesFor('manager'))).toBe(false);
+  it('shows the generator only in demo mode', () => {
+    const caps = capabilitiesFor('engineer');
+    expect(navItems(caps).map((n) => n.label)).toEqual(['Обзор', 'Рейсы', 'События', 'Правила', 'Отчёты', 'Журнал']);
+    expect(navItems(caps, true).at(-1)?.label).toBe('Генератор');
+    expect(routeAllowed({ name: 'demo' }, caps)).toBe(false);
+    expect(routeAllowed({ name: 'demo' }, caps, true)).toBe(true);
   });
 });

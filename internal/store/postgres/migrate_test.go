@@ -97,6 +97,52 @@ func TestRevisionTenantMigration(t *testing.T) {
 	}
 }
 
+// TestEvidenceChainMigration проверяет миграции волны 5 (бэклог 22,
+// product-19): история наблюдений получает построчный запрет изменения,
+// каждая неизменяемая таблица - запрет TRUNCATE, новые таблицы реестров и
+// наряда неизменяемы, а откат снимает триггеры в обратном порядке.
+func TestEvidenceChainMigration(t *testing.T) {
+	migs, err := Migrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]Migration{}
+	all := ""
+	for _, m := range migs {
+		byName[m.Name] = m
+		all += m.Up
+	}
+	ev, ok := byName["evidence_chain"]
+	if !ok {
+		t.Fatal("migration evidence_chain not embedded")
+	}
+	for _, want := range []string{
+		"CREATE TRIGGER observations_append_only\n    BEFORE UPDATE OR DELETE ON observations",
+		"CREATE TRIGGER verdict_revisions_guard\n    BEFORE INSERT ON verdict_revisions",
+		"USING ERRCODE = '" + sqlstateLifecycleRegression + "'",
+		"USING ERRCODE = '" + sqlstateChainLink + "'",
+	} {
+		if !strings.Contains(ev.Up, want) {
+			t.Errorf("evidence_chain up lacks %q", want)
+		}
+	}
+	for _, tbl := range []string{"raw_telemetry", "dedup_ledger", "observations", "verdict_revisions", "beacon_visits", "audit_log",
+		"policy_versions", "plan_versions", "device_bindings", "vehicle_assignments", "storage_settings"} {
+		if !strings.Contains(all, "CREATE TRIGGER "+tbl+"_no_truncate\n    BEFORE TRUNCATE ON "+tbl) {
+			t.Errorf("table %s has no TRUNCATE guard", tbl)
+		}
+		if tbl != "observations" && tbl != "verdict_revisions" && !strings.Contains(all, "BEFORE UPDATE OR DELETE ON "+tbl) {
+			t.Errorf("table %s has no append-only trigger", tbl)
+		}
+	}
+	if !strings.Contains(byName["outbox_retention"].Up, "track_retention_days = 0 OR track_retention_days >= 365") {
+		t.Error("retention setting allows less than a year")
+	}
+	if strings.Index(ev.Down, "DROP TRIGGER observations_append_only") < strings.Index(ev.Down, "DROP TRIGGER raw_telemetry_no_truncate") {
+		t.Error("evidence_chain down must drop triggers in reverse order")
+	}
+}
+
 // TestLoadMigrationsValidation проверяет порядок версий и отказ при неполной
 // паре файлов, неверном имени, расхождении имён, пустом файле, нулевой и
 // повторной версии.

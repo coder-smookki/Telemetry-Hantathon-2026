@@ -30,10 +30,14 @@ func decodeError(t *testing.T, body []byte) ErrorBody {
 // маршрута (L15 role deny, решения заказчика 28.11.2026): без ключа и с
 // неизвестным или коротким ключом - 401, роль без разрешения - 403 FORBIDDEN,
 // разрешённая роль проходит проверку. Роли: диспетчер (чтение, сводка,
-// ручное решение, зоны, завершение рейсов, аудит), руководитель и прежнее
-// имя viewer (чтение и сводка), инженер (чтение, загрузка истории,
-// пересчёт, очередь разбора, аудит), источник (только приём своего
-// источника).
+// ручное решение, зоны, завершение рейсов, пересчёт одного рейса,
+// назначение ТС и предложения, оповещения, аудит), руководитель и прежнее
+// имя viewer (чтение, карта доказательств, наряд и сводка), инженер
+// (чтение, загрузка истории, пересчёт рейса и интервала, переоценка,
+// назначение ТС, привязка устройств, оповещения, очередь разбора, аудит),
+// источник (только приём своего источника). Решения заказчика 2 и 4
+// (product-17, stream-22): диспетчер пересчитывает один рейс, интервал и
+// переоценка остаются у инженера.
 func TestRoleMatrix(t *testing.T) {
 	type route struct {
 		method, path, contentType, body string
@@ -59,19 +63,30 @@ func TestRoleMatrix(t *testing.T) {
 		"zone-remove":     {http.MethodDelete, "/api/v1/zones/zone-404", "", "", http.StatusNotFound},
 		"audit":           {http.MethodGet, "/api/v1/audit", "", "", http.StatusOK},
 		"me":              {http.MethodGet, "/api/v1/me", "", "", http.StatusOK},
+		"pattern":         {http.MethodGet, "/api/v1/patterns/P1", "", "", http.StatusOK},
+		"track":           {http.MethodGet, "/api/v1/trips/T1/track", "", "", http.StatusOK},
+		"assignments":     {http.MethodGet, "/api/v1/assignments?service_date=2026-11-28", "", "", http.StatusOK},
+		"assign":          {http.MethodPost, "/api/v1/assignments", MediaJSON, `{"service_date":"2026-11-28","trip_id":"T1","vehicle_id":"BUS2","reason":"подмена ТС до выхода"}`, http.StatusCreated},
+		"bind":            {http.MethodPost, "/api/v1/assignments/bindings", MediaJSON, `{"device_id":"D9","vehicle_id":"BUS2","role":"primary","valid_from":"2026-11-28T00:00:00Z","reason":"перенос трекера"}`, http.StatusCreated},
+		"suggestions":     {http.MethodGet, "/api/v1/assignments/suggestions?service_date=2026-11-28", "", "", http.StatusOK},
+		"reevaluate":      {http.MethodPost, "/api/v1/re-evaluations", MediaJSON, `{"from":"2026-11-27","to":"2026-11-27","reason":"новая версия правил"}`, http.StatusOK},
+		"alerts":          {http.MethodGet, "/api/v1/alerts", "", "", http.StatusOK},
+		"alert-ack":       {http.MethodPost, "/api/v1/alerts/A1/ack", "", "", http.StatusNotFound},
 	}
-	read := []string{"trips", "trip", "revisions", "vehicles", "live", "outages"}
+	read := []string{"trips", "trip", "revisions", "vehicles", "live", "outages", "pattern", "track", "assignments"}
 	allow := map[string][]string{
 		keyViewer:     append([]string{"summary", "me"}, read...),
 		keyManager:    append([]string{"summary", "me"}, read...),
-		keyDispatcher: append([]string{"summary", "advance", "decide", "revoke", "zones", "zone-add", "zone-remove", "audit", "me"}, read...),
-		keyEngineer:   append([]string{"ingest", "review", "recompute", "recompute-range", "audit", "me"}, read...),
+		keyDispatcher: append([]string{"summary", "advance", "decide", "revoke", "zones", "zone-add", "zone-remove", "audit", "me", "recompute", "assign", "suggestions", "alerts", "alert-ack"}, read...),
+		keyEngineer:   append([]string{"ingest", "review", "recompute", "recompute-range", "audit", "me", "assign", "bind", "suggestions", "reevaluate", "alerts", "alert-ack"}, read...),
 		keyIngestSrc:  {"ingest", "me"},
 	}
 	for key, names := range allow {
 		eng := newFakeEngine()
 		eng.addVerdict(domain.Verdict{TripID: "T1", TenantID: "t1", Revision: 1, Result: domain.TriFail})
 		eng.setPosition(ports.LivePosition{TenantID: "t1", DeviceID: "D1", Version: 1})
+		eng.state5().patterns["t1/P1"] = domain.RoutePattern{PatternID: "P1"}
+		eng.state5().tracks["T1"] = ports.TripTrack{TripID: "T1", TenantID: "t1"}
 		h := newTestAPI(t, eng, nil)
 		for name, rt := range routes {
 			t.Run(key+"/"+name, func(t *testing.T) {
@@ -143,8 +158,8 @@ func TestMe(t *testing.T) {
 		perms           []string
 	}{
 		{keyViewer, "manager", "manager-", []string{"read", "self", "summary"}},
-		{keyDispatcher, "dispatcher", "disp-1", []string{"advance", "audit", "decide", "read", "self", "summary", "zones"}},
-		{keyEngineer, "engineer", "eng-1", []string{"audit", "ingest", "read", "recompute", "review", "self"}},
+		{keyDispatcher, "dispatcher", "disp-1", []string{"advance", "alerts", "assign", "audit", "decide", "read", "recompute", "self", "summary", "zones"}},
+		{keyEngineer, "engineer", "eng-1", []string{"alerts", "assign", "audit", "bind", "ingest", "read", "recompute", "recompute_range", "reevaluate", "review", "self"}},
 		{keyIngestSrc, "ingest", "ingest-", []string{"ingest", "self"}},
 	}
 	for _, c := range cases {

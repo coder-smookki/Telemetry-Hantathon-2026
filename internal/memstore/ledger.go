@@ -37,25 +37,32 @@ type Conflict struct {
 // Ledger - журнал дедупликации в памяти по ключу (TenantID, SourceID,
 // EventID). Хранит копию сырого сообщения первого приёма; повтор с тем же
 // содержимым возвращает исходную запись без изменения FirstReceivedAt, повтор
-// с другим содержимым попадает в карантин. Безопасен для конкурентного
-// использования.
+// с другим содержимым попадает в карантин. measured - источник, от которого
+// измерение (domain.MeasurementKey) впервые принято как новое. Безопасен для
+// конкурентного использования.
 type Ledger struct {
 	mu         sync.Mutex
 	entries    map[eventKey]ports.LedgerEntry
 	raw        map[eventKey][]byte
+	measured   map[domain.MeasurementKey]string
 	quarantine []Conflict
 	next       int64
 }
 
 // NewLedger создаёт пустой журнал.
 func NewLedger() *Ledger {
-	return &Ledger{entries: map[eventKey]ports.LedgerEntry{}, raw: map[eventKey][]byte{}}
+	return &Ledger{entries: map[eventKey]ports.LedgerEntry{}, raw: map[eventKey][]byte{}, measured: map[domain.MeasurementKey]string{}}
 }
 
 // Record реализует ports.Ledger. Для нового ключа сохраняет копию raw и
 // запись с FirstReceivedAt = obs.ReceivedAt и IngestOffset = obs.IngestOffset
-// (при нулевом - следующий номер журнала). Возвращает ошибку при отменённом
-// ctx или пустом EventID; в этом случае ничего не сохраняется.
+// (при нулевом - следующий номер журнала). Новый ключ, измерение которого
+// (domain.MeasurementOf) уже принято как новое от другого источника, даёт
+// ports.LedgerCrossSource (telemetry-08, то же правило, что у журнала
+// PostgreSQL): запись и сырьё сохраняются (повторная доставка -
+// LedgerDuplicate), а ядро не пополняет историю наблюдений. Возвращает
+// ошибку при отменённом ctx или пустом EventID; в этом случае ничего не
+// сохраняется.
 func (l *Ledger) Record(ctx context.Context, obs domain.Observation, payloadSHA256 string, raw []byte) (ports.LedgerOutcome, ports.LedgerEntry, error) {
 	if err := ctx.Err(); err != nil {
 		return "", ports.LedgerEntry{}, err
@@ -88,6 +95,12 @@ func (l *Ledger) Record(ctx context.Context, obs domain.Observation, payloadSHA2
 	}
 	l.entries[k] = e
 	l.raw[k] = cloneBytes(raw)
+	if mk, ok := domain.MeasurementOf(obs); ok {
+		if src, seen := l.measured[mk]; seen && src != obs.SourceID {
+			return ports.LedgerCrossSource, e, nil
+		}
+		l.measured[mk] = obs.SourceID
+	}
 	return ports.LedgerNew, e, nil
 }
 

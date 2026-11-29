@@ -21,6 +21,9 @@ func TestRunRejectsBadArguments(t *testing.T) {
 		{"zero steps", []string{"down", "-steps", "0"}, "postgres://x", "-steps"},
 		{"extra argument", []string{"up", "now"}, "postgres://x", "unexpected arguments"},
 		{"unknown flag", []string{"-force", "up"}, "postgres://x", "flag provided but not defined"},
+		{"retention under a year", []string{"retention", "-days", "90", "-by", "engineer"}, "postgres://x", "at least 365"},
+		{"retention without author", []string{"retention", "-days", "400"}, "postgres://x", "-by"},
+		{"verify extra argument", []string{"verify", "trip-1"}, "postgres://x", "unexpected arguments"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

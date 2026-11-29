@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -144,13 +145,16 @@ func inCustomerData(rel string) bool {
 
 // contentRule - правило поиска по содержимому файла: идентификатор, шаблон,
 // функция пояснения по найденному фрагменту, признак применения только к
-// текстовым файлам и признак исключения тестов и каталогов testdata.
+// текстовым файлам, признак исключения тестов и каталогов testdata и
+// признак исключения файлов сторонних выпусков в каталогах third_party
+// (isVendoredPath).
 type contentRule struct {
-	id        string
-	pattern   *regexp.Regexp
-	describe  func(match []byte) string
-	textOnly  bool
-	skipTests bool
+	id           string
+	pattern      *regexp.Regexp
+	describe     func(match []byte) string
+	textOnly     bool
+	skipTests    bool
+	skipVendored bool
 }
 
 // contentRules - правила поиска по содержимому. Пояснения секретов и кодов
@@ -161,10 +165,10 @@ var contentRules = []contentRule{
 	{id: ruleSecret, pattern: regexp.MustCompile(`\bKGAT_[A-Za-z0-9_-]{16,}`), describe: fixed("токен Kaggle")},
 	{id: ruleSecret, pattern: regexp.MustCompile(`\bglpat-[A-Za-z0-9_.-]{20,}`), describe: fixed("токен GitLab")},
 	{id: ruleSecret, pattern: regexp.MustCompile(`\b(AKIA|ASIA)[0-9A-Z]{16}\b`), describe: fixed("ключ доступа AWS")},
-	{id: ruleSecret, pattern: regexp.MustCompile(`(?i)pass(?:word|wd)(=[^\s"'&;,$=]+|["']?\s*[:=]\s*("[^"\s$]+"|'[^'\s$]+'))`), describe: fixed("пароль в присваивании"), textOnly: true, skipTests: true},
+	{id: ruleSecret, pattern: regexp.MustCompile(`(?i)pass(?:word|wd)(=[^\s"'&;,$=]+|["']?\s*[:=]\s*("[^"\s$]+"|'[^'\s$]+'))`), describe: fixed("пароль в присваивании"), textOnly: true, skipTests: true, skipVendored: true},
 	{id: ruleCustomer, pattern: regexp.MustCompile(`\b[0-9]{4}MK([0-9]|\b)`), describe: fixed("код бортового устройства из данных заказчика")},
 	{id: ruleCustomer, pattern: routeCodePattern(), describe: fixed("код маршрута из данных заказчика")},
-	{id: ruleDash, pattern: regexp.MustCompile(`[\x{2013}\x{2014}\x{2190}\x{2192}]`), describe: describeRune, textOnly: true},
+	{id: ruleDash, pattern: regexp.MustCompile(`[\x{2013}\x{2014}\x{2190}\x{2192}]`), describe: describeRune, textOnly: true, skipVendored: true},
 	{id: ruleTool, pattern: toolPattern(), describe: describeTool},
 }
 
@@ -340,6 +344,17 @@ func isTestPath(rel string) bool {
 	return false
 }
 
+// isVendoredPath сообщает, лежит ли файл rel в каталоге third_party на
+// любой глубине: там хранятся файлы сторонних выпусков без изменений
+// (например, сжатый swagger-ui-bundle.js), к которым не применяются
+// правила о тире и стрелках и о пароле в присваивании - они срабатывают на
+// чужом сжатом коде и не исправляются без правки выпуска. Остальные
+// правила, в том числе поиск закрытых ключей и токенов, действуют.
+func isVendoredPath(rel string) bool {
+	parts := strings.Split(rel, "/")
+	return slices.Contains(parts[:len(parts)-1], "third_party")
+}
+
 // isBinary сообщает, двоичное ли содержимое: нулевой байт в первых 8000
 // байтах, как в эвристике git.
 func isBinary(data []byte) bool {
@@ -371,10 +386,11 @@ func checkFile(root, rel string) []Finding {
 func checkContent(rel string, data []byte) []Finding {
 	binary := isBinary(data)
 	test := isTestPath(rel)
+	vendored := isVendoredPath(rel)
 	starts := lineStarts(data)
 	var out []Finding
 	for _, r := range contentRules {
-		if (r.textOnly && binary) || (r.skipTests && test) || (r.id == ruleCustomer && inCustomerData(rel)) {
+		if (r.textOnly && binary) || (r.skipTests && test) || (r.skipVendored && vendored) || (r.id == ruleCustomer && inCustomerData(rel)) {
 			continue
 		}
 		last := -1

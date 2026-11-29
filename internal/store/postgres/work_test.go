@@ -3,8 +3,10 @@ package postgres
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -52,7 +54,8 @@ func TestIngestBatchContext(t *testing.T) {
 }
 
 // TestWorkInputValidation проверяет отказ до обращения к базе: пустая пачка
-// в CompleteBatch, неположительный limit, нулевое время публикации.
+// в CompleteBatch, неположительный limit, нулевое время публикации и
+// пустой владелец ретрансляции.
 func TestWorkInputValidation(t *testing.T) {
 	s := New(nil, WithDirtyRanges())
 	if !s.dirty {
@@ -68,14 +71,34 @@ func TestWorkInputValidation(t *testing.T) {
 	if n, err := s.CompleteDirtyRanges(ctx, nil); n != 0 || err != nil {
 		t.Fatalf("CompleteDirtyRanges(nil) = %d, %v; want 0, nil", n, err)
 	}
-	publish := func(context.Context, []OutboxMessage) error { return nil }
-	if _, err := s.RelayOutbox(ctx, 0, time.Now(), publish); !errors.Is(err, ErrInvalidInput) {
+	publish := func(_ context.Context, msgs []OutboxMessage) []error { return make([]error, len(msgs)) }
+	opt := RelayOptions{Owner: "relay-1"}
+	if _, err := s.RelayOutbox(ctx, 0, time.Now(), opt, publish); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("RelayOutbox(limit 0) = %v, want ErrInvalidInput", err)
 	}
-	if _, err := s.RelayOutbox(ctx, 10, time.Time{}, publish); !errors.Is(err, ErrInvalidInput) {
+	if _, err := s.RelayOutbox(ctx, 10, time.Time{}, opt, publish); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("RelayOutbox(zero time) = %v, want ErrInvalidInput", err)
+	}
+	if _, err := s.RelayOutbox(ctx, 10, time.Now(), RelayOptions{}, publish); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("RelayOutbox(no owner) = %v, want ErrInvalidInput", err)
+	}
+	if _, err := s.DeadOutbox(ctx, 0); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("DeadOutbox(limit 0) = %v, want ErrInvalidInput", err)
 	}
 	if New(nil).dirty {
 		t.Fatal("New without options enabled dirty ranges")
+	}
+}
+
+// TestErrorTextBounded проверяет текст ошибки для столбца last_error:
+// не длиннее предела в байтах, без NUL и с допустимым UTF-8.
+func TestErrorTextBounded(t *testing.T) {
+	long := errors.New(strings.Repeat("ошибка ", 400) + "\x00\xff")
+	got := errorText(long)
+	if len(got) > maxRelayErrorBytes || strings.ContainsRune(got, 0) || !utf8.ValidString(got) {
+		t.Fatalf("errorText: %d bytes, NUL %v, valid UTF-8 %v", len(got), strings.ContainsRune(got, 0), utf8.ValidString(got))
+	}
+	if got := errorText(errors.New("broker\x00down")); got != "broker�down" {
+		t.Fatalf("errorText(NUL) = %q", got)
 	}
 }

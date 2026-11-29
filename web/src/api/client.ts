@@ -4,7 +4,7 @@
  * машинным кодом из тела {code, message}. Отсутствие сети - ApiError с
  * видом "offline", чтобы интерфейс показал отдельное состояние.
  */
-import type { ApiErrorBody, AuditPage, AuditRecord, LatLon, ManualResult, RevisionList, RoutePattern, ServerDaySummary, Track, TripCard, TripPage, RangeRecomputeResult, TripRecomputeResult, VehicleList, WhoAmI, ZoneChange, ZoneInput, ZoneList, ZoneSuggestion } from './types';
+import type { ApiErrorBody, AuditPage, AuditRecord, EventQueue, EventState, LatLon, ManualResult, PolicyBook, PolicyDraftInput, PolicyPreview, QueueEvent, RevisionList, RoutePattern, ServerDaySummary, Track, TripCard, TripPage, RangeRecomputeResult, TripRecomputeResult, VehicleList, WhoAmI, ZoneChange, ZoneInput, ZoneList, ZoneSuggestion } from './types';
 
 /** Вид ошибки для выбора состояния экрана. */
 export type ApiErrorKind = 'unauthenticated' | 'forbidden' | 'not-found' | 'conflict' | 'offline' | 'unavailable' | 'rate-limited' | 'bad-request' | 'server';
@@ -253,6 +253,41 @@ export class ApiClient {
   async audit(limit = 200, signal?: AbortSignal): Promise<AuditRecord[]> {
     const page = await this.get<AuditPage>(`/api/v1/audit?order=desc&limit=${String(limit)}`, signal);
     return page.items;
+  }
+
+  /** Правила зачёта: действующая версия, черновик и история (предлагаемое расширение контракта). */
+  policy(signal?: AbortSignal): Promise<PolicyBook> {
+    return this.get<PolicyBook>('/api/v1/policy', signal);
+  }
+
+  /** Создаёт или изменяет черновик правил зачёта. */
+  savePolicyDraft(input: PolicyDraftInput, signal?: AbortSignal): Promise<PolicyBook> {
+    return this.post<PolicyBook>('/api/v1/policy/draft', input, signal);
+  }
+
+  /** Шаг согласования черновика: отправить, отозвать, утвердить или удалить. */
+  policyDraftAction(action: 'submit' | 'withdraw' | 'approve' | 'discard', signal?: AbortSignal): Promise<PolicyBook> {
+    return this.post<PolicyBook>(`/api/v1/policy/draft/${action}`, undefined, signal);
+  }
+
+  /** Предпросмотр черновика на завершённых рейсах даты date. */
+  policyPreview(date: string, signal?: AbortSignal): Promise<PolicyPreview> {
+    return this.get<PolicyPreview>(`/api/v1/policy/draft/preview?date=${encodeURIComponent(date)}`, signal);
+  }
+
+  /** Очередь событий в состоянии state (предлагаемое расширение контракта). */
+  events(state: EventState | '', signal?: AbortSignal): Promise<EventQueue> {
+    return this.get<EventQueue>(`/api/v1/events${state ? `?state=${state}` : ''}`, signal);
+  }
+
+  /** Берёт событие id в работу; assignee - кому назначен разбор (пусто - себе). */
+  takeEvent(id: string, assignee = '', note = '', signal?: AbortSignal): Promise<QueueEvent> {
+    return this.post<QueueEvent>(`/api/v1/events/${encodeURIComponent(id)}/take`, { assignee, note }, signal);
+  }
+
+  /** Закрывает событие id с итогом разбора resolution. */
+  closeEvent(id: string, resolution: string, signal?: AbortSignal): Promise<QueueEvent> {
+    return this.post<QueueEvent>(`/api/v1/events/${encodeURIComponent(id)}/close`, { resolution }, signal);
   }
 
   /** Адрес потока изменений WebSocket с ключом в параметре api_key и курсором cursor. */

@@ -122,6 +122,20 @@ export function timeZoneLabel(at: Date, timeZone?: string): string {
   return offset === '' || offset === '+0' || offset === '-0' ? 'UTC' : `UTC${offset}`;
 }
 
+/**
+ * Текст со строчной первой буквой для середины фразы: "Длинный разрыв в
+ * данных ГЛОНАСС/GPS" -> "длинный разрыв в данных ГЛОНАСС/GPS".
+ * Аббревиатура в начале (КП, ГЛОНАСС/GPS) не меняется, остальной текст
+ * тоже.
+ */
+export function lowerFirst(text: string): string {
+  const first = text.split(/[\s/-]/)[0] ?? '';
+  if (first.length < 2 || first.slice(1) !== first.slice(1).toLowerCase()) {
+    return text;
+  }
+  return text.charAt(0).toLowerCase() + text.slice(1);
+}
+
 /** Склонение существительного после числа n: plural(5, 'рейс', 'рейса', 'рейсов') = "рейсов". */
 export function plural(n: number, one: string, few: string, many: string): string {
   const mod10 = Math.abs(n) % 10;

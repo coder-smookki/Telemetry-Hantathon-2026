@@ -103,8 +103,11 @@ func TestValidateVerdict(t *testing.T) {
 func TestObservationArgsNullsAndFlags(t *testing.T) {
 	o := validObservation()
 	args := observationArgs(o)
-	if len(args) != 21 {
-		t.Fatalf("got %d args, want 21", len(args))
+	if len(args) != 22 {
+		t.Fatalf("got %d args, want 22", len(args))
+	}
+	if src, ok := args[21].(string); !ok || src != "" {
+		t.Errorf("empty source event id must map to an empty string, got %#v", args[21])
 	}
 	if kind, ok := args[19].(string); !ok || kind != "" {
 		t.Errorf("empty source kind must map to an empty string, got %#v", args[19])

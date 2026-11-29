@@ -3,6 +3,7 @@ package policy
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"transitlab/internal/domain"
 )
@@ -182,5 +183,50 @@ func TestEvaluateStopsRules(t *testing.T) {
 	}
 	if c, _ := EvaluateStops(mk(on, domain.VisitUnknown, miss, miss), p); c.State != domain.TriUnknown {
 		t.Fatalf("open share: %s", c.State)
+	}
+}
+
+// TestPassedUnobservedStops06 проверяет правило stops-06 для критерия B:
+// проезд остановки между точками (PASSED_UNOBSERVED) по умолчанию открыт,
+// как UNKNOWN (не пропуск и не посещение), а при StopPassedUnobservedCounts
+// засчитывается по интервалу проезда: весь интервал в окне допуска - в
+// окне, весь вне окна - вне окна, частично в окне или без интервала -
+// открыт.
+func TestPassedUnobservedStops06(t *testing.T) {
+	planned := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
+	visit := func(s domain.VisitStatus) domain.StopVisit {
+		p := planned
+		return domain.StopVisit{Status: s, PlannedTime: &p}
+	}
+	pass := func(from, to time.Duration) domain.StopVisit {
+		v := visit(domain.VisitPassedUnobserved)
+		v.PassBounds = domain.TimeBound{Earliest: planned.Add(from), Latest: planned.Add(to)}
+		return v
+	}
+	on := visit(domain.VisitOnTime)
+	missed := visit(domain.VisitMissed)
+	cases := []struct {
+		name   string
+		counts bool
+		visits []domain.StopVisit
+		want   domain.Tri
+		reason string
+	}{
+		{"open by default", false, []domain.StopVisit{on, pass(-30*time.Second, 10*time.Second), missed, missed}, domain.TriUnknown, ""},
+		{"not a visit by default", false, []domain.StopVisit{on, pass(0, 20*time.Second), on, missed}, domain.TriPass, ""},
+		{"counted in window", true, []domain.StopVisit{on, pass(-30*time.Second, 10*time.Second), missed, missed}, domain.TriPass, ""},
+		{"counted late", true, []domain.StopVisit{on, pass(16*time.Minute, 17*time.Minute), on, missed}, domain.TriFail, domain.ReasonStopOutOfWindow},
+		{"counted early", true, []domain.StopVisit{on, pass(-12*time.Minute, -11*time.Minute), on, missed}, domain.TriFail, domain.ReasonStopOutOfWindow},
+		{"straddles the window", true, []domain.StopVisit{on, pass(14*time.Minute, 16*time.Minute), missed, missed}, domain.TriUnknown, ""},
+		{"no bounds", true, []domain.StopVisit{on, visit(domain.VisitPassedUnobserved), missed, missed}, domain.TriUnknown, ""},
+		{"without the pass the share is below the minimum", false, []domain.StopVisit{on, missed, missed, missed}, domain.TriFail, domain.ReasonStopShareBelowMin},
+	}
+	for _, c := range cases {
+		pol := domain.DefaultPolicy("p", 100)
+		pol.StopPassedUnobservedCounts = c.counts
+		got, _ := EvaluateStops(c.visits, pol)
+		if got.State != c.want || (c.reason != "" && (len(got.Reasons) != 1 || got.Reasons[0] != c.reason)) {
+			t.Errorf("%s: B = %s %v, want %s %s", c.name, got.State, got.Reasons, c.want, c.reason)
+		}
 	}
 }

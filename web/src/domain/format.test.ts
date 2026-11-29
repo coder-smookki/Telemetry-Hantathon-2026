@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { NO_VALUE, formatAgo, formatDateTime, formatDelta, formatDistance, formatDuration, formatTime, formatWindow, parseTime, plural, timeZoneLabel } from './format';
+import { NO_VALUE, formatAgo, formatDateTime, formatDelta, formatDistance, formatDuration, formatTime, formatWindow, lowerFirst, parseTime, plural, timeZoneLabel } from './format';
 
 describe('format', () => {
   it('formats times in an explicit time zone', () => {
@@ -45,5 +45,14 @@ describe('format', () => {
     expect(plural(3, 'рейс', 'рейса', 'рейсов')).toBe('рейса');
     expect(plural(11, 'рейс', 'рейса', 'рейсов')).toBe('рейсов');
     expect(plural(25, 'рейс', 'рейса', 'рейсов')).toBe('рейсов');
+  });
+
+  it('lowers the first letter but keeps acronyms', () => {
+    expect(lowerFirst('Длинный разрыв в данных ГЛОНАСС/GPS')).toBe('длинный разрыв в данных ГЛОНАСС/GPS');
+    expect(lowerFirst('Сегодня')).toBe('сегодня');
+    expect(lowerFirst('КП пройден раньше допуска')).toBe('КП пройден раньше допуска');
+    expect(lowerFirst('ГЛОНАСС/GPS-выброс')).toBe('ГЛОНАСС/GPS-выброс');
+    expect(lowerFirst('№ 7')).toBe('№ 7');
+    expect(lowerFirst('')).toBe('');
   });
 });

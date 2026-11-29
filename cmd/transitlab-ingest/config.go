@@ -25,39 +25,47 @@ var errConfig = errors.New("transitlab-ingest: invalid configuration")
 // период и возраст подбора зависшей работы, FaultExitAfterCommit и
 // FaultExitAfterIngest - внедрение сбоя для проверки L09: завершить процесс
 // кодом 75 после N-й фиксации пачки или N-го пересчёта до подтверждения
-// брокеру (0 - выключено).
+// брокеру (0 - выключено). PolicyVersion - версия политики в реестре
+// политик (тот же идентификатор и версия с другими настройками - отказ
+// запуска), CorrectionHorizonDays - горизонт исправлений региона в сутках
+// (1-31), RelayTimeout - срок публикации страницы outbox, OrderPath - файл
+// суточного наряда, который загружается в ядро при запуске.
 type config struct {
-	PlanPath             string
-	TenantID             string
-	PolicyID             string
-	ThresholdM           float64
-	HoldS                int
-	FinalizeGraceS       int
-	SourceTZ             listFlag
-	DevicePatterns       listFlag
-	DatabaseURL          string
-	NatsURL              string
-	Migrate              bool
-	PoolSize             int
-	Batch                int
-	Linger               time.Duration
-	LiveWorkers          int
-	LateWorkers          int
-	AckWait              time.Duration
-	MaxAckPending        int
-	RawMaxBytes          int64
-	RawMaxAge            time.Duration
-	IsolateAfter         int
-	AdvanceEvery         time.Duration
-	DrainEvery           time.Duration
-	DrainAge             time.Duration
-	Relay                bool
-	RelayEvery           time.Duration
-	StatsOut             string
-	StatsEvery           time.Duration
-	ShutdownTimeout      time.Duration
-	FaultExitAfterCommit int
-	FaultExitAfterIngest int
+	PlanPath              string
+	OrderPath             string
+	TenantID              string
+	PolicyID              string
+	PolicyVersion         int
+	ThresholdM            float64
+	HoldS                 int
+	FinalizeGraceS        int
+	CorrectionHorizonDays int
+	SourceTZ              listFlag
+	DevicePatterns        listFlag
+	DatabaseURL           string
+	NatsURL               string
+	Migrate               bool
+	PoolSize              int
+	Batch                 int
+	Linger                time.Duration
+	LiveWorkers           int
+	LateWorkers           int
+	AckWait               time.Duration
+	MaxAckPending         int
+	RawMaxBytes           int64
+	RawMaxAge             time.Duration
+	IsolateAfter          int
+	AdvanceEvery          time.Duration
+	DrainEvery            time.Duration
+	DrainAge              time.Duration
+	Relay                 bool
+	RelayEvery            time.Duration
+	RelayTimeout          time.Duration
+	StatsOut              string
+	StatsEvery            time.Duration
+	ShutdownTimeout       time.Duration
+	FaultExitAfterCommit  int
+	FaultExitAfterIngest  int
 }
 
 // listFlag - повторяемый строковый флаг.
@@ -94,6 +102,12 @@ func (c config) validate() error {
 		return fmt.Errorf("%w: -isolate-after must be at least 1", errConfig)
 	case c.FaultExitAfterCommit < 0 || c.FaultExitAfterIngest < 0:
 		return fmt.Errorf("%w: fault counters must not be negative", errConfig)
+	case c.PolicyVersion < 1:
+		return fmt.Errorf("%w: -policy-version must be at least 1", errConfig)
+	case c.CorrectionHorizonDays < domain.MinCorrectionHorizonDays || c.CorrectionHorizonDays > domain.MaxCorrectionHorizonDays:
+		return fmt.Errorf("%w: -correction-horizon-days must be %d-%d", errConfig, domain.MinCorrectionHorizonDays, domain.MaxCorrectionHorizonDays)
+	case c.RelayTimeout < 100*time.Millisecond:
+		return fmt.Errorf("%w: -relay-timeout must be at least 100ms", errConfig)
 	}
 	return nil
 }
@@ -118,19 +132,28 @@ func readPlan(path string) (domain.Plan, error) {
 	return p, nil
 }
 
-// buildPolicy возвращает политику по умолчанию с идентификатором id,
-// порогом схода thresholdM (м), удержанием holdS (с) и допуском FINISHED
-// graceS (с; отрицательное значение оставляет значение по умолчанию), как
-// transitlab-api. Ошибка errConfig - порог не положителен или удержание
-// отрицательно.
-func buildPolicy(id string, thresholdM float64, holdS, graceS int) (domain.Policy, error) {
-	if thresholdM <= 0 || holdS < 0 {
+// buildPolicy возвращает политику по умолчанию с идентификатором и
+// версией из cfg, порогом схода -threshold (м), удержанием -hold (с),
+// допуском FINISHED -finalize-grace (с; отрицательное значение оставляет
+// значение по умолчанию) и горизонтом исправлений
+// -correction-horizon-days, как transitlab-api. Ошибка errConfig - порог
+// не положителен, удержание отрицательно, версия меньше 1 или горизонт вне
+// 1-31 суток.
+func buildPolicy(cfg config) (domain.Policy, error) {
+	switch {
+	case cfg.ThresholdM <= 0 || cfg.HoldS < 0:
 		return domain.Policy{}, fmt.Errorf("%w: -threshold must be positive and -hold non-negative", errConfig)
+	case cfg.PolicyVersion < 1:
+		return domain.Policy{}, fmt.Errorf("%w: -policy-version must be at least 1", errConfig)
+	case cfg.CorrectionHorizonDays < domain.MinCorrectionHorizonDays || cfg.CorrectionHorizonDays > domain.MaxCorrectionHorizonDays:
+		return domain.Policy{}, fmt.Errorf("%w: -correction-horizon-days must be %d-%d", errConfig, domain.MinCorrectionHorizonDays, domain.MaxCorrectionHorizonDays)
 	}
-	pol := domain.DefaultPolicy(id, thresholdM)
-	pol.TraceHoldS = holdS
-	if graceS >= 0 {
-		pol.FinalizeGraceS = graceS
+	pol := domain.DefaultPolicy(cfg.PolicyID, cfg.ThresholdM)
+	pol.Version = cfg.PolicyVersion
+	pol.TraceHoldS = cfg.HoldS
+	pol.CorrectionHorizonDays = cfg.CorrectionHorizonDays
+	if cfg.FinalizeGraceS >= 0 {
+		pol.FinalizeGraceS = cfg.FinalizeGraceS
 	}
 	return pol, nil
 }

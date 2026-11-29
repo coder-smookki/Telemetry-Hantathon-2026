@@ -287,3 +287,38 @@ func TestCompareEval(t *testing.T) {
 		t.Fatalf("RevisionsContiguous = %v, want [T1]", bad)
 	}
 }
+
+// TestRecentPlanInAutoWindow проверяет план сквозной проверки относительно
+// текущего момента (решение заказчика 2): все рейсы завершены по плану с
+// допуском, относятся к одной дате обслуживания, и момент запуска лежит в
+// окне автоматического пересчёта каждого рейса, в том числе когда план
+// пересекает полночь UTC.
+func TestRecentPlanInAutoWindow(t *testing.T) {
+	cfg := sim.DefaultScenario().Builtin
+	cfg.Vehicles, cfg.RoundTrips = 4, 2
+	pol := domain.DefaultPolicy("e2e", 100)
+	for _, now := range []time.Time{
+		time.Date(2026, 12, 3, 14, 7, 31, 0, time.UTC),
+		time.Date(2026, 12, 4, 1, 30, 0, 0, time.UTC),
+		time.Date(2026, 12, 4, 23, 59, 0, 0, time.UTC),
+	} {
+		p, err := RecentPlan(cfg, now, pol.FinalizeGraceS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loc := time.UTC
+		for _, tr := range p.Trips {
+			if !tr.PlannedEnd.Add(time.Duration(pol.FinalizeGraceS) * time.Second).Before(now) {
+				t.Fatalf("now %v: trip %s ends at %v, not finished by plan", now, tr.TripID, tr.PlannedEnd)
+			}
+			if tr.ServiceDate != p.ServiceDate || domain.ServiceDateOf(tr.PlannedStart, loc, p.ServiceDayStartS) != p.ServiceDate {
+				t.Fatalf("now %v: trip %s date %s, plan %s, by service day %s", now, tr.TripID, tr.ServiceDate, p.ServiceDate,
+					domain.ServiceDateOf(tr.PlannedStart, loc, p.ServiceDayStartS))
+			}
+			w, err := domain.NewRecomputeWindow(tr.ServiceDate, loc, p.ServiceDayStartS, tr.PlannedEnd, pol.FinalizeGraceS, pol.CorrectionHorizonDays)
+			if err != nil || w.Stage(now.Add(10*time.Minute)) != domain.RecomputeAuto {
+				t.Fatalf("now %v: trip %s window %+v (%v), want AUTO for the run", now, tr.TripID, w, err)
+			}
+		}
+	}
+}

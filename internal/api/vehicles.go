@@ -84,7 +84,7 @@ func (s *server) handleLive(w http.ResponseWriter, r *http.Request) {
 	k, _ := keyFrom(r.Context())
 	id, valid := unescapedParam(r, "deviceID")
 	if !valid {
-		writeError(w, http.StatusBadRequest, CodeInvalidParameter, "device id is not valid percent-encoding")
+		writeError(w, http.StatusBadRequest, CodeInvalidParameter, "идентификатор устройства экранирован неверно")
 		return
 	}
 	pos, ok, err := s.engine.Live(r.Context(), k.TenantID, id)
@@ -93,7 +93,7 @@ func (s *server) handleLive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok || (pos.TenantID != "" && pos.TenantID != k.TenantID) {
-		writeError(w, http.StatusNotFound, CodeVehicleNotFound, "vehicle not found")
+		writeError(w, http.StatusNotFound, CodeVehicleNotFound, "ТС не найдено")
 		return
 	}
 	writeJSON(w, http.StatusOK, pos)
@@ -107,7 +107,7 @@ func (s *server) handleOutages(w http.ResponseWriter, r *http.Request) {
 	k, _ := keyFrom(r.Context())
 	id, valid := unescapedParam(r, "deviceID")
 	if !valid {
-		writeError(w, http.StatusBadRequest, CodeInvalidParameter, "device id is not valid percent-encoding")
+		writeError(w, http.StatusBadRequest, CodeInvalidParameter, "идентификатор устройства экранирован неверно")
 		return
 	}
 	items, err := s.engine.LinkOutages(r.Context(), k.TenantID, id)
@@ -122,7 +122,7 @@ func (s *server) handleOutages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !ok || (pos.TenantID != "" && pos.TenantID != k.TenantID) {
-			writeError(w, http.StatusNotFound, CodeVehicleNotFound, "vehicle not found")
+			writeError(w, http.StatusNotFound, CodeVehicleNotFound, "ТС не найдено")
 			return
 		}
 		items = []domain.Event{}
@@ -143,14 +143,14 @@ func (s *server) handleAdvance(w http.ResponseWriter, r *http.Request) {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAdvanceBody))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-		writeRequestError(w, bodyError(err, CodeInvalidJSON, "body must be {\"as_of\": RFC 3339 time} or empty"))
+		writeRequestError(w, bodyError(err, CodeInvalidJSON, "тело: {\"as_of\": время RFC 3339} или пусто"))
 		return
 	}
 	now := s.opts.Now().UTC()
 	asOf := now
 	if req.AsOf != nil {
 		if req.AsOf.After(now) {
-			writeError(w, http.StatusBadRequest, CodeInvalidParameter, "as_of must not be in the future")
+			writeError(w, http.StatusBadRequest, CodeInvalidParameter, "as_of не может быть в будущем")
 			return
 		}
 		asOf = req.AsOf.UTC()
@@ -193,7 +193,7 @@ func (s *server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		if err := s.opts.Ready(ctx); err != nil {
 			s.log.Warn("api: not ready", "error", err)
-			writeError(w, http.StatusServiceUnavailable, CodeNotReady, "service is not ready")
+			writeError(w, http.StatusServiceUnavailable, CodeNotReady, "сервис не готов")
 			return
 		}
 	}

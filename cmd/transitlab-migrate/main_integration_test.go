@@ -17,9 +17,10 @@ import (
 	"transitlab/internal/store/postgres"
 )
 
-// TestRunAgainstDatabase проверяет команды up, status и down на отдельной
-// схеме базы DATABASE_URL: применение, повторный up без изменений, откат и
-// повторное применение.
+// TestRunAgainstDatabase проверяет команды up, status, verify, retention и
+// down на отдельной схеме базы DATABASE_URL: применение, повторный up без
+// изменений, проверку пустых цепочек, срок хранения по умолчанию и
+// заданный, откат и повторное применение.
 func TestRunAgainstDatabase(t *testing.T) {
 	raw := os.Getenv("DATABASE_URL")
 	if raw == "" {
@@ -62,18 +63,25 @@ func TestRunAgainstDatabase(t *testing.T) {
 		{[]string{"up"}, "applied 0001_core"},
 		{[]string{"up"}, "schema is up to date"},
 		{[]string{"status"}, "0001_core applied"},
-		{[]string{"status"}, "0002_dirty_ranges applied"},
-		{[]string{"status"}, "0003_revision_tenant applied"},
+		{[]string{"status"}, "0005_evidence_chain applied"},
+		{[]string{"status"}, "0008_outbox_retention applied"},
+		{[]string{"verify"}, "chains 0, revisions 0, verified 0, without hash 0, breaks 0"},
+		{[]string{"retention"}, "track retention 365 days (default, not set)"},
+		{[]string{"retention", "-days", "730", "-by", "engineer"}, "track retention 730 days, set by engineer"},
+		{[]string{"retention"}, "track retention 730 days, set by engineer"},
+		{[]string{"retention", "-days", "0", "-by", "engineer"}, "track retention unlimited"},
+		{[]string{"down"}, "reverted 0008_outbox_retention"},
+		{[]string{"status"}, "0008_outbox_retention pending"},
+		{[]string{"down", "-steps", "3"}, "reverted 0005_evidence_chain"},
 		{[]string{"status"}, "0004_roles_evidence applied"},
 		{[]string{"down"}, "reverted 0004_roles_evidence"},
-		{[]string{"status"}, "0004_roles_evidence pending"},
 		{[]string{"down"}, "reverted 0003_revision_tenant"},
 		{[]string{"status"}, "0003_revision_tenant pending"},
 		{[]string{"down"}, "reverted 0002_dirty_ranges"},
 		{[]string{"status"}, "0002_dirty_ranges pending"},
 		{[]string{"-database-url", dsn, "down", "-steps", "3"}, "reverted 0001_core"},
 		{[]string{"-database-url", dsn, "down", "-steps", "3"}, "nothing to revert"},
-		{[]string{"up"}, "applied 0004_roles_evidence"},
+		{[]string{"up"}, "applied 0008_outbox_retention"},
 	}
 	for _, s := range steps {
 		var stdout, stderr bytes.Buffer

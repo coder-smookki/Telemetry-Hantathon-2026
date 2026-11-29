@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"transitlab/internal/api"
+	"transitlab/internal/domain"
 )
 
 func main() {
@@ -56,6 +57,10 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.StringVar(&cfg.KeysPath, "keys", "", "JSON ключей доступа: {\"<ключ> или sha256:<hex SHA-256 ключа>\": {\"role\": \"dispatcher|manager|engineer|ingest\", \"tenant_id\": \"...\", \"source_id\": \"...\", \"devices\": [\"BUS-1\", \"SYN-V*\"], \"name\": \"...\"}}; ключ ingest обязан иметь source_id и devices ([\"*\"] - любое устройство), viewer - прежнее имя manager")
 	fs.StringVar(&cfg.TenantID, "tenant", "default", "арендатор плана")
 	fs.StringVar(&cfg.PolicyID, "policy-id", "default", "идентификатор политики зачёта")
+	fs.IntVar(&cfg.PolicyVersion, "policy-version", 1, "версия политики в реестре политик: другие настройки под той же парой идентификатора и версии отклоняют запуск, для новых настроек увеличьте версию")
+	fs.IntVar(&cfg.CorrectionHorizonDays, "correction-horizon-days", domain.DefaultCorrectionHorizonDays, "горизонт исправлений региона в сутках после конца даты суточного наряда (1-31): после него пересчёт запускает только инженер с причиной")
+	fs.Var(&cfg.ServiceDates, "service-date", "дата обслуживания YYYY-MM-DD, на которую рейсы плана материализуются по календарю и расписанию плана; можно повторять; без флага - рейсы плана как есть")
+	fs.StringVar(&cfg.OrderPath, "order", "", "JSON суточного наряда {\"service_date\": ..., \"assignments\": [...], \"bindings\": [...]}: назначения ТС рейсам и выходам и привязки устройств загружаются при запуске (повтор того же наряда ничего не меняет)")
 	fs.Float64Var(&cfg.ThresholdM, "threshold", 100, "порог схода с трассы, м (строго больше)")
 	fs.IntVar(&cfg.HoldS, "hold", 15, "минимальная длительность схода, с")
 	fs.IntVar(&cfg.FinalizeGraceS, "finalize-grace", -1, "допуск перевода рейса в FINISHED после планового окончания, с; -1 - из политики по умолчанию")
@@ -72,6 +77,13 @@ func newFlags(cfg *config) *flag.FlagSet {
 	fs.Var(&cfg.AllowedOrigins, "allowed-origin", "хост другого адреса веб-клиента, которому браузер разрешает запросы к API и WebSocket (CORS), например dispatch.example.ru или *.example.ru; можно повторять; по умолчанию - только собственный адрес")
 	fs.Float64Var(&cfg.RateLimit, "rate-limit", api.DefaultRateLimit, "допустимая частота запросов одного ключа в секунду; сверх неё - 429 с Retry-After; 0 - без ограничения")
 	fs.IntVar(&cfg.RateBurst, "rate-burst", api.DefaultRateBurst, "наибольший всплеск запросов одного ключа сверх частоты -rate-limit")
+	fs.Int64Var(&cfg.Limits.MaxBodyBytes, "max-body-bytes", api.DefaultMaxBodyBytes, "наибольший размер тела запроса телематики, байт")
+	fs.IntVar(&cfg.Limits.MaxRecords, "max-records", api.DefaultMaxRecords, "наибольшее число записей в одной пачке телематики")
+	fs.IntVar(&cfg.Limits.MaxIngestPerKey, "max-ingest-per-key", api.DefaultMaxIngestPerKey, "наибольшее число пачек телематики в обработке на один ключ (сверх - 429)")
+	fs.IntVar(&cfg.Limits.MaxIngest, "max-ingest", api.DefaultMaxIngest, "наибольшее число пачек телематики в обработке на весь сервис (сверх - 503)")
+	fs.IntVar(&cfg.Limits.WSMaxPerKey, "ws-max-per-key", api.DefaultWSMaxPerKey, "наибольшее число открытых потоков WebSocket на один ключ (сверх - 429)")
+	fs.IntVar(&cfg.Limits.WSMaxPerTenant, "ws-max-per-tenant", api.DefaultWSMaxPerTenant, "наибольшее число открытых потоков WebSocket на арендатора (сверх - 429)")
+	fs.IntVar(&cfg.Limits.WSMax, "ws-max", api.DefaultWSMax, "наибольшее число открытых потоков WebSocket на весь сервис (сверх - 503)")
 	return fs
 }
 

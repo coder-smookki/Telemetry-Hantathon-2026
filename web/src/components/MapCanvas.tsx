@@ -4,13 +4,17 @@
  * точек задаются данными GeoJSON, подписи ТС - кнопками-маркерами DOM
  * (доступны с клавиатуры и экранному диктору). Щелчок по карте передаётся
  * onMapClick (центр зоны помех). Если браузер не поддерживает WebGL, вместо
- * карты показывается текст; таблицы и поля ввода дублируют карту.
+ * карты показывается текст; таблицы и поля ввода дублируют карту. Без
+ * подписей ТС (настройка устройства) обычные ТС - точки, а ТС с незачётом
+ * и без связи подписаны всегда; при уменьшенной анимации камера карты
+ * перемещается без плавного перехода.
  */
 import { AttributionControl, LngLatBounds, Map as MapLibreMap, Marker, NavigationControl, setWorkerUrl, type GeoJSONSource, type StyleSpecification } from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import type { FeatureCollection } from 'geojson';
 import { useEffect, useRef, useState } from 'react';
+import { useReducedMotion, useSettings } from '../app/useSettings';
 
 setWorkerUrl(workerUrl);
 
@@ -51,7 +55,7 @@ export interface MapMarker {
   lngLat: [number, number];
   label: string;
   description: string;
-  tone: 'active' | 'stale' | 'alert';
+  tone: 'active' | 'stale' | 'alert' | 'lost' | 'flag' | 'label' | 'label-fail' | 'bus' | 'cp';
   onSelect?: () => void;
 }
 
@@ -153,11 +157,14 @@ function syncLayers(map: MapLibreMap, polygons: PolygonLayer[], lines: LineLayer
   }
 }
 
-/** Элемент DOM маркера: кнопка с подписью и описанием. */
-function markerElement(m: MapMarker): HTMLElement {
+/** Метки ТС, которые без подписей показываются точкой: обычные и устаревшие; незачёт и потеря связи подписаны всегда. */
+const COMPACT_TONES: readonly MapMarker['tone'][] = ['active', 'stale'];
+
+/** Элемент DOM маркера: кнопка с подписью и описанием; compact - точка без подписи (описание остаётся). */
+function markerElement(m: MapMarker, compact: boolean): HTMLElement {
   const el = document.createElement(m.onSelect ? 'button' : 'span');
-  el.className = `map-marker map-marker--${m.tone}`;
-  el.textContent = m.label;
+  el.className = m.tone === 'label-fail' ? 'map-marker map-marker--label map-marker--label-fail' : `map-marker map-marker--${m.tone}${compact ? ' map-marker--dot' : ''}`;
+  el.textContent = compact ? '' : m.label;
   el.setAttribute('aria-label', m.description);
   el.title = m.description;
   if (el instanceof HTMLButtonElement) {
@@ -167,8 +174,11 @@ function markerElement(m: MapMarker): HTMLElement {
 }
 
 /**
- * Карта высотой height с подписью ariaLabel. fit - точки, по которым карта
- * один раз подстраивает видимую область для каждого значения fitKey.
+ * Карта высотой height (пиксели или длина CSS, например "100%") с подписью
+ * ariaLabel; на больших мониторах стили увеличивают высоту пропорционально.
+ * fit - точки, по которым карта один раз подстраивает видимую область для
+ * каждого значения fitKey. controls = false убирает кнопки масштаба (табло
+ * на телевизоре).
  */
 export function MapCanvas({
   ariaLabel,
@@ -179,6 +189,8 @@ export function MapCanvas({
   fit,
   fitKey,
   height = 360,
+  pitch = 0,
+  controls = true,
   onMapClick,
 }: {
   ariaLabel: string;
@@ -188,7 +200,9 @@ export function MapCanvas({
   markers?: MapMarker[];
   fit: [number, number][];
   fitKey: string;
-  height?: number;
+  height?: number | string;
+  pitch?: number;
+  controls?: boolean;
   onMapClick?: (lngLat: [number, number]) => void;
 }) {
   const container = useRef<HTMLDivElement | null>(null);
@@ -196,11 +210,14 @@ export function MapCanvas({
   const loaded = useRef(false);
   const fitted = useRef<string | null>(null);
   const markerRefs = useRef(new globalThis.Map<string, { marker: Marker; key: string }>());
-  const latest = useRef({ lines, points, polygons, markers, fit, fitKey, onMapClick });
+  const latest = useRef({ lines, points, polygons, markers, fit, fitKey, controls, onMapClick });
   const [failed, setFailed] = useState(false);
   const [tilesFailed, setTilesFailed] = useState(false);
+  const { settings } = useSettings();
+  const reducedMotion = useReducedMotion();
+  const labels = settings.vehicleLabels;
   useEffect(() => {
-    latest.current = { lines, points, polygons, markers, fit, fitKey, onMapClick };
+    latest.current = { lines, points, polygons, markers, fit, fitKey, controls, onMapClick };
   });
 
   useEffect(() => {
@@ -226,7 +243,9 @@ export function MapCanvas({
       return;
     }
     map.addControl(new AttributionControl({ compact: false }), 'bottom-right');
-    map.addControl(new NavigationControl({ showCompass: false }), 'top-right');
+    if (latest.current.controls) {
+      map.addControl(new NavigationControl({ showCompass: false }), 'top-right');
+    }
     map.on('error', (ev) => {
       if ('sourceId' in ev && ev.sourceId === 'osm') {
         setTilesFailed(true);
@@ -270,6 +289,10 @@ export function MapCanvas({
   }, [fit, fitKey]);
 
   useEffect(() => {
+    mapRef.current?.easeTo({ pitch, duration: reducedMotion ? 0 : 400 });
+  }, [pitch, reducedMotion]);
+
+  useEffect(() => {
     const map = mapRef.current;
     if (!map) {
       return;
@@ -278,18 +301,19 @@ export function MapCanvas({
     const seen = new Set<string>();
     for (const m of markers) {
       seen.add(m.id);
-      const key = `${m.label}|${m.description}|${m.tone}`;
+      const compact = !labels && COMPACT_TONES.includes(m.tone);
+      const key = `${m.label}|${m.description}|${m.tone}|${compact ? 'dot' : 'label'}`;
       const existing = refs.get(m.id);
       if (existing && existing.key === key) {
         existing.marker.setLngLat(m.lngLat);
         continue;
       }
       existing?.marker.remove();
-      const el = markerElement(m);
+      const el = markerElement(m, compact);
       if (m.onSelect) {
         el.addEventListener('click', m.onSelect);
       }
-      const marker = new Marker({ element: el }).setLngLat(m.lngLat).addTo(map);
+      const marker = new Marker({ element: el, anchor: m.tone === 'label' || m.tone === 'label-fail' ? 'bottom' : 'center' }).setLngLat(m.lngLat).addTo(map);
       refs.set(m.id, { marker, key });
     }
     for (const [id, ref] of refs) {
@@ -298,24 +322,31 @@ export function MapCanvas({
         refs.delete(id);
       }
     }
-  }, [markers]);
+  }, [markers, labels]);
 
+  // Число - высота в пикселях, строка - готовая длина CSS (например "100%" на табло).
+  const size = { ['--map-h' as string]: typeof height === 'number' ? `${String(height)}px` : height };
   if (failed) {
     return (
-      <div className="map map--fallback" style={{ height }} role="note">
+      <div className="map map--fallback" style={size} role="note">
         Карта недоступна в этом браузере (нет WebGL). Данные карты приведены в таблицах ниже.
       </div>
     );
   }
   return (
     <div className="map-wrap">
-      <div ref={container} className={`map ${onMapClick ? 'map--pick' : ''}`} style={{ height }} role="region" aria-label={ariaLabel} />
+      <div ref={container} className={`map ${onMapClick ? 'map--pick' : ''}`} style={size} role="region" aria-label={ariaLabel} />
       {tilesFailed ? <p className="map-note">Подложка OpenStreetMap не загрузилась; линии и точки показаны без неё.</p> : null}
     </div>
   );
 }
 
-/** Подстраивает видимую область карты под точки fit, если для fitKey это ещё не сделано. */
+/**
+ * Подстраивает видимую область карты под точки fit, если для fitKey это
+ * ещё не сделано. Перед подстройкой карта перечитывает размер контейнера:
+ * он мог измениться в той же отрисовке (размер виджета табло). Отступ - 40
+ * пикселей, на маленькой карте - не больше четверти её меньшей стороны.
+ */
 function fitTo(map: MapLibreMap, fit: [number, number][], fitKey: string, fitted: { current: string | null }): void {
   if (fit.length === 0 || fitted.current === fitKey) {
     return;
@@ -324,7 +355,10 @@ function fitTo(map: MapLibreMap, fit: [number, number][], fitKey: string, fitted
   if (!first) {
     return;
   }
+  map.resize();
+  const box = map.getContainer();
+  const padding = Math.max(0, Math.min(40, Math.floor(Math.min(box.clientWidth, box.clientHeight) / 4)));
   const bounds = fit.reduce((b, p) => b.extend(p), new LngLatBounds(first, first));
-  map.fitBounds(bounds, { padding: 48, maxZoom: 16, duration: 0 });
+  map.fitBounds(bounds, { padding, maxZoom: 17, duration: 0 });
   fitted.current = fitKey;
 }

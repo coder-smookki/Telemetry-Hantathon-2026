@@ -35,6 +35,55 @@ const (
 	FlagOdometerInvalid      QualityFlag = "ODOMETER_INVALID"
 )
 
+// Признаки качества волны 5 (сценарии отказов telemetry-01..21). Пока их
+// никто не ставит; смысл признака закреплён контрактом и методами
+// UsableForGeometry и TimeTrusted.
+//
+// Координата не доказательство положения (UsableForGeometry = false):
+// FlagFrozenPosition - точка серии с побитно одинаковыми координатами
+// дольше 60 с при признаках движения, кроме первой точки серии
+// (telemetry-09); FlagBufferReplay - точка повторно отправленного буфера с
+// новыми метками времени, совпадающая с более ранней историей устройства
+// (telemetry-15); FlagAxisSwapped - у источника переставлены широта и
+// долгота (telemetry-16); FlagCoordFormatSuspect - координаты похожи на
+// запись ddmm.mmmm вместо градусов (telemetry-16); FlagGNSSSpoofSuspected -
+// точка участка телепорта между двумя неправдоподобными переходами
+// (telemetry-10); FlagWarmup - фиксы первых 60 с после молчания устройства
+// дольше 10 мин (route-08, telemetry-14); FlagTimeConflict - точка того же
+// устройства и того же времени дальше 30 м от согласованной с соседями
+// (telemetry-08).
+//
+// Время не подтверждено (TimeTrusted = false, а значит и UsableForGeometry
+// = false): FlagGPSWeekRollover - время смещено на кратное 1024 неделям GPS
+// (telemetry-03); FlagTZSuspect - пояс пачки по сверке с историей и
+// расписанием не совпадает с настроенным (telemetry-02);
+// FlagTimeImplausible - время раньше 2010-01-01 или старше горизонта
+// исправлений при живом приёме (telemetry-03). Поправку применяет только
+// инженер.
+//
+// Наблюдение остаётся доказательством: FlagClockSkew - часы устройства
+// стабильно смещены на 60-600 с (оценка в ClockOffsetEstimate, EventTime -
+// время устройства как прислано, telemetry-01); FlagSpeedUnitsSuspect -
+// скорость похожа на другие единицы измерения, сама скорость не
+// доказательство (telemetry-21); FlagIDReused - источник повторил event_id
+// с другим временем, точка принята под производным идентификатором, а
+// исходный хранится в SourceEventID (telemetry-07).
+const (
+	FlagFrozenPosition     QualityFlag = "FROZEN_POSITION"
+	FlagBufferReplay       QualityFlag = "BUFFER_REPLAY"
+	FlagAxisSwapped        QualityFlag = "AXIS_SWAPPED"
+	FlagCoordFormatSuspect QualityFlag = "COORD_FORMAT_SUSPECT"
+	FlagGNSSSpoofSuspected QualityFlag = "GNSS_SPOOF_SUSPECTED"
+	FlagWarmup             QualityFlag = "WARMUP"
+	FlagTimeConflict       QualityFlag = "TIME_CONFLICT"
+	FlagGPSWeekRollover    QualityFlag = "GPS_WEEK_ROLLOVER"
+	FlagTZSuspect          QualityFlag = "TZ_SUSPECT"
+	FlagTimeImplausible    QualityFlag = "TIME_IMPLAUSIBLE"
+	FlagClockSkew          QualityFlag = "CLOCK_SKEW"
+	FlagSpeedUnitsSuspect  QualityFlag = "SPEED_UNITS_SUSPECT"
+	FlagIDReused           QualityFlag = "ID_REUSED"
+)
+
 // Виды источника координаты наблюдения (Observation.SourceKind). Пустое
 // значение означает спутниковую навигацию ГЛОНАСС/GPS. Счисление пути
 // (dead_reckoning) - координата по вращению колёс и инерциальным датчикам
@@ -69,6 +118,9 @@ const (
 // погрешность координаты в метрах (nil - не передана; для спутниковых точек
 // справочная, для альтернативных источников - граница ошибки). OdometerM -
 // накопленный пробег ТС по одометру в метрах (nil - не передан).
+// SourceEventID - исходный event_id источника, если точка принята под
+// производным идентификатором из-за повтора номера (признак FlagIDReused;
+// пусто - EventID и есть идентификатор источника).
 type Observation struct {
 	TenantID       string        `json:"tenant_id"`
 	SourceID       string        `json:"source_id"`
@@ -90,6 +142,7 @@ type Observation struct {
 	Flags          []QualityFlag `json:"flags,omitempty"`
 	QualityVersion string        `json:"quality_version"`
 	RawRef         string        `json:"raw_ref,omitempty"`
+	SourceEventID  string        `json:"source_event_id,omitempty"`
 }
 
 // HasFlag сообщает, установлен ли у наблюдения признак качества f.
@@ -111,17 +164,21 @@ func (o *Observation) AddFlag(f QualityFlag) {
 
 // UsableForGeometry сообщает, можно ли использовать координаты наблюдения как
 // доказательство положения по признакам качества: координаты валидны, время
-// измерения подтверждено и не лежит в будущем, точка не признана
-// кинематическим выбросом. Зоны помех ГЛОНАСС/GPS и точность
-// альтернативных источников проверяет контроль трассы
-// (routecontrol), потому что они зависят от зон арендатора и политики.
+// измерения подтверждено (TimeTrusted), точка не признана кинематическим
+// выбросом и не несёт признаков волны 5, исключающих координату
+// (заморозка, повтор буфера, переставленные оси или формат ddmm, телепорт,
+// прогрев после молчания, конфликт одновременных точек). Зоны помех
+// ГЛОНАСС/GPS и точность альтернативных источников проверяет контроль
+// трассы (routecontrol), потому что они зависят от зон арендатора и
+// политики.
 func (o Observation) UsableForGeometry() bool {
-	if o.Pos == nil || o.EventTime.IsZero() {
+	if o.Pos == nil || !o.TimeTrusted() {
 		return false
 	}
 	for _, f := range o.Flags {
 		switch f {
-		case FlagCoordInvalid, FlagTimeInvalid, FlagTimeUnconfirmedTZ, FlagTimeFuture, FlagPositionSpike:
+		case FlagCoordInvalid, FlagPositionSpike, FlagFrozenPosition, FlagBufferReplay, FlagAxisSwapped,
+			FlagCoordFormatSuspect, FlagGNSSSpoofSuspected, FlagWarmup, FlagTimeConflict:
 			return false
 		}
 	}
@@ -130,12 +187,20 @@ func (o Observation) UsableForGeometry() bool {
 
 // TimeTrusted сообщает, что время измерения подтверждено и пригодно для
 // расчётов по времени: оно задано, пояс источника подтверждён, метка не
-// повреждена и не лежит в будущем.
+// повреждена, не лежит в будущем и не помечена признаками неправдоподобного
+// времени волны 5 (смена недели GPS, подозрение на пояс, неправдоподобная
+// дата).
 func (o Observation) TimeTrusted() bool {
 	if o.EventTime.IsZero() {
 		return false
 	}
-	return !o.HasFlag(FlagTimeInvalid) && !o.HasFlag(FlagTimeUnconfirmedTZ) && !o.HasFlag(FlagTimeFuture)
+	for _, f := range o.Flags {
+		switch f {
+		case FlagTimeInvalid, FlagTimeUnconfirmedTZ, FlagTimeFuture, FlagGPSWeekRollover, FlagTZSuspect, FlagTimeImplausible:
+			return false
+		}
+	}
+	return true
 }
 
 // PositionKind возвращает вид источника координаты: SourceKind или

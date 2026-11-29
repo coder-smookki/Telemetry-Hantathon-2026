@@ -10,7 +10,10 @@
 // (Policy.RouteCompletionRequired, по умолчанию выключено). Контроль рейса
 // выполняется routecontrol.ControlTrip: трасса, остановки и объезд по
 // одометру (в CSV CTRL-RZV одометра нет). Результат печатается таблицей и
-// сохраняется в JSON.
+// сохраняется в JSON. Для воспроизведения прежнего замера флаг -policy
+// принимает политику из отчёта прежнего запуска, а -received-at задаёт
+// время приёма точек: тогда отчёты двух запусков совпадают побайтно, а
+// policy_sha256 отчёта называет правила, по которым он посчитан.
 package main
 
 import (
@@ -66,13 +69,18 @@ type tripReport struct {
 
 // report - отчёт по файлу телематики. Points - число строк файла,
 // DuplicateRows - пропущенные повторы строк, VehicleIDs - устройства файла,
-// AsOf - момент оценки (пусто - все рейсы завершены).
+// AsOf - момент оценки (пусто - все рейсы завершены), ReceivedAt - время
+// приёма, которое получили точки (-received-at; иначе момент запуска),
+// PolicySHA256 - хеш содержания политики (domain.Policy.ContentSHA256):
+// по нему отчёты разных запусков сравниваются по правилам.
 type report struct {
 	File          string        `json:"file"`
 	FileSHA256    string        `json:"file_sha256"`
 	DeviceTZ      string        `json:"device_tz"`
 	AsOf          *time.Time    `json:"as_of,omitempty"`
+	ReceivedAt    time.Time     `json:"received_at"`
 	Policy        domain.Policy `json:"policy"`
+	PolicySHA256  string        `json:"policy_sha256"`
 	Points        int           `json:"points"`
 	DuplicateRows int           `json:"duplicate_rows"`
 	VehicleIDs    []string      `json:"vehicle_ids"`
@@ -88,29 +96,110 @@ type report struct {
 	Note          string        `json:"note"`
 }
 
+// defaultScheduleTZ - пояс времён расписания по умолчанию (пусто в
+// evalOptions.ScheduleTZ): местное время профиля с UTC+5, для которого
+// написан формат schedule.json.
+const defaultScheduleTZ = "+05:00"
+
+// evalOptions - входные файлы и настройки оценки из флагов. Policy - путь к
+// JSON domain.Policy (например, политика из отчёта прежнего запуска):
+// политика собирается из DefaultPolicy, поверх которой читается файл,
+// затем флаги -threshold, -hold и -route-completion, заданные явно
+// (Set), заменяют значения файла. ReceivedAt - время приёма точек в RFC
+// 3339 (пусто - момент запуска): с ним два запуска на тех же файлах дают
+// одинаковый отчёт. ScheduleTZ - пояс времён расписания (IANA-имя, UTC или
+// смещение вида +05:00; пусто - defaultScheduleTZ; stops-14).
+type evalOptions struct {
+	CSV, Forward, Reverse, Trips, Stops, Schedule string
+	DeviceTZ, ScheduleTZ                          string
+	ThresholdM                                    float64
+	HoldS                                         int
+	AsOf                                          string
+	RouteCompletion                               bool
+	Policy                                        string
+	ReceivedAt                                    string
+	Out                                           string
+	Set                                           map[string]bool
+}
+
 func main() {
-	csvPath := flag.String("csv", "", "CSV телематики профиля CTRL-RZV")
-	fwdPath := flag.String("forward", "", "WKT LINESTRING прямого направления")
-	revPath := flag.String("reverse", "", "WKT LINESTRING обратного направления")
-	tripsPath := flag.String("trips", "", "JSON со списком плановых рейсов")
-	stopsPath := flag.String("stops", "", "CSV координат остановок (direction, point_order, name, latitude, longitude)")
-	schedPath := flag.String("schedule", "", "JSON расписания с плановыми временами остановок по кругорейсам")
-	tz := flag.String("device-tz", "", "часовой пояс DeviceTime: UTC или смещение вида +05:00; пусто - не подтверждён")
-	threshold := flag.Float64("threshold", 100, "порог схода, м")
-	hold := flag.Int("hold", 15, "минимальная длительность схода, с")
-	asOf := flag.String("as-of", "", "момент оценки RFC 3339; пусто - все рейсы завершены")
-	completion := flag.Bool("route-completion", false, "требовать полноту маршрута: завершённый рейс, не дошедший до конечной, не выполняет критерий C")
-	out := flag.String("out", "", "путь к JSON-отчёту")
+	var o evalOptions
+	flag.StringVar(&o.CSV, "csv", "", "CSV телематики профиля CTRL-RZV")
+	flag.StringVar(&o.Forward, "forward", "", "WKT LINESTRING прямого направления")
+	flag.StringVar(&o.Reverse, "reverse", "", "WKT LINESTRING обратного направления")
+	flag.StringVar(&o.Trips, "trips", "", "JSON со списком плановых рейсов")
+	flag.StringVar(&o.Stops, "stops", "", "CSV координат остановок (direction, point_order, name, latitude, longitude)")
+	flag.StringVar(&o.Schedule, "schedule", "", "JSON расписания с плановыми временами остановок по кругорейсам")
+	flag.StringVar(&o.DeviceTZ, "device-tz", "", "часовой пояс DeviceTime: UTC или смещение вида +05:00; пусто - не подтверждён")
+	flag.StringVar(&o.ScheduleTZ, "schedule-tz", defaultScheduleTZ, "пояс времён расписания: IANA-имя, UTC или смещение вида +05:00; время 24:00 и позже - следующие сутки суток обслуживания")
+	flag.Float64Var(&o.ThresholdM, "threshold", 100, "порог схода, м")
+	flag.IntVar(&o.HoldS, "hold", 15, "минимальная длительность схода, с")
+	flag.StringVar(&o.AsOf, "as-of", "", "момент оценки RFC 3339; пусто - все рейсы завершены")
+	flag.BoolVar(&o.RouteCompletion, "route-completion", false, "требовать полноту маршрута: завершённый рейс, не дошедший до конечной, не выполняет критерий C")
+	flag.StringVar(&o.Policy, "policy", "", "JSON политики зачёта domain.Policy (например, поле policy прежнего отчёта); явно заданные -threshold, -hold и -route-completion заменяют значения файла")
+	flag.StringVar(&o.ReceivedAt, "received-at", "", "время приёма точек RFC 3339; пусто - момент запуска (задайте, чтобы отчёты разных запусков совпадали побайтно)")
+	flag.StringVar(&o.Out, "out", "", "путь к JSON-отчёту")
 	flag.Parse()
-	if err := run(*csvPath, *fwdPath, *revPath, *tripsPath, *stopsPath, *schedPath, *tz, *threshold, *hold, *asOf, *completion, *out); err != nil {
+	o.Set = map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { o.Set[f.Name] = true })
+	if err := run(o); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(csvPath, fwdPath, revPath, tripsPath, stopsPath, schedPath, tz string, threshold float64, hold int, asOfText string, completion bool, out string) error {
-	pol := domain.DefaultPolicy("ctrl-rzv-cp1", threshold)
-	pol.TraceHoldS = hold
-	pol.RouteCompletionRequired = completion
+// evalPolicy собирает политику оценки по o: DefaultPolicy с порогом
+// -threshold, удержанием -hold и требованием полноты маршрута; с файлом
+// -policy - DefaultPolicy, поверх которой прочитан файл, и явно заданные
+// флаги. Ошибка - файл не читается или не разбирается.
+func evalPolicy(o evalOptions) (domain.Policy, error) {
+	pol := domain.DefaultPolicy("ctrl-rzv-cp1", o.ThresholdM)
+	if o.Policy != "" {
+		raw, err := os.ReadFile(o.Policy)
+		if err != nil {
+			return domain.Policy{}, err
+		}
+		if err := json.Unmarshal(raw, &pol); err != nil {
+			return domain.Policy{}, fmt.Errorf("policy %s: %w", o.Policy, err)
+		}
+	}
+	if o.Policy == "" || o.Set["threshold"] {
+		pol.TraceThresholdM = o.ThresholdM
+	}
+	if o.Policy == "" || o.Set["hold"] {
+		pol.TraceHoldS = o.HoldS
+	}
+	if o.Policy == "" || o.Set["route-completion"] {
+		pol.RouteCompletionRequired = o.RouteCompletion
+	}
+	return pol, nil
+}
+
+func run(o evalOptions) error {
+	pol, err := evalPolicy(o)
+	if err != nil {
+		return err
+	}
+	polSHA, err := pol.ContentSHA256()
+	if err != nil {
+		return fmt.Errorf("policy digest: %w", err)
+	}
+	receivedAt := time.Now().UTC()
+	if o.ReceivedAt != "" {
+		t, err := time.Parse(time.RFC3339, o.ReceivedAt)
+		if err != nil {
+			return fmt.Errorf("received-at %q: %w", o.ReceivedAt, err)
+		}
+		receivedAt = t.UTC()
+	}
+	csvPath, fwdPath, revPath, tripsPath, stopsPath, schedPath, tz, asOfText, out := o.CSV, o.Forward, o.Reverse, o.Trips, o.Stops, o.Schedule, o.DeviceTZ, o.AsOf, o.Out
+	schedTZ := o.ScheduleTZ
+	if schedTZ == "" {
+		schedTZ = defaultScheduleTZ
+	}
+	schedLoc, err := plan.LoadLocation(schedTZ)
+	if err != nil {
+		return fmt.Errorf("schedule-tz: %w", err)
+	}
 	loc, err := parseTZ(tz)
 	if err != nil {
 		return err
@@ -187,12 +276,13 @@ func run(csvPath, fwdPath, revPath, tripsPath, stopsPath, schedPath, tz string, 
 		return err
 	}
 	defer f.Close()
-	obs, err := telemetry.ParseCtrlCSV(f, telemetry.CSVOptions{TenantID: "demo", SourceID: "ctrl-rzv", Location: loc, ReceivedAt: time.Now().UTC(), Policy: pol})
+	obs, err := telemetry.ParseCtrlCSV(f, telemetry.CSVOptions{TenantID: "demo", SourceID: "ctrl-rzv", Location: loc, ReceivedAt: receivedAt, Policy: pol})
 	if err != nil {
 		return err
 	}
 	sum := sha256.Sum256(data)
-	rep := report{File: csvPath, FileSHA256: hex.EncodeToString(sum[:]), DeviceTZ: tz, AsOf: asOf, Policy: pol, Points: len(obs),
+	rep := report{File: csvPath, FileSHA256: hex.EncodeToString(sum[:]), DeviceTZ: tz, AsOf: asOf, ReceivedAt: receivedAt,
+		Policy: pol, PolicySHA256: polSHA, Points: len(obs),
 		Algorithm: routecontrol.AlgorithmVersion, Quality: telemetry.QualityVersion,
 		Note: "точки назначены рейсам по плановому времени"}
 	obs, rep.DuplicateRows = dedupe(obs)
@@ -239,7 +329,7 @@ func run(csvPath, fwdPath, revPath, tripsPath, stopsPath, schedPath, tz string, 
 		occ := stops[t.Direction]
 		var planned []time.Time
 		if len(occ) > 0 {
-			planned = sched.plannedUTC(t.Direction, roundTrip[t.Direction], len(occ), t.PlannedStart)
+			planned = sched.plannedUTC(t.Direction, roundTrip[t.Direction], len(occ), t.PlannedStart, schedLoc)
 		}
 		ctl := routecontrol.ControlTrip(routecontrol.TripInput{
 			Trace: routecontrol.TraceInput{TripID: t.TripID, Line: line, Obs: obs, Policy: pol, WindowStart: ws, WindowEnd: evalEnd, PlannedStart: t.PlannedStart, Finished: finished},
@@ -377,25 +467,69 @@ type schedule struct {
 	} `json:"directions"`
 }
 
-func (s schedule) plannedUTC(dir domain.Direction, roundTrip, n int, tripStart time.Time) []time.Time {
+// plannedUTC возвращает плановые времена n вхождений направления dir в
+// кругорейсе roundTrip рейса с плановым началом tripStart. Время
+// расписания - смещение от начала суток обслуживания в поясе loc
+// (plan.ParseServiceTime: 24:05 - следующие календарные сутки, stops-14),
+// момент - domain.ServiceDayInstant. Сутки обслуживания - местная дата
+// начала рейса или предыдущая, если с ней первое плановое время ближе к
+// началу рейса (рейс после полуночи с временами 24:00 и позже).
+// Вхождение без времени или с неразбираемым временем получает нулевой
+// момент.
+func (s schedule) plannedUTC(dir domain.Direction, roundTrip, n int, tripStart time.Time, loc *time.Location) []time.Time {
 	d, ok := s.Directions[dir]
 	if !ok {
 		return nil
 	}
-	local := tripStart.In(time.FixedZone("+05:00", 5*3600))
-	out := make([]time.Time, n)
-	for i := 0; i < n && i < len(d.Stops); i++ {
+	offsets := make([]int, n)
+	first := -1
+	for i := 0; i < n; i++ {
+		offsets[i] = -1
+		if i >= len(d.Stops) {
+			continue
+		}
 		hm, ok := d.Stops[i].Planned[fmt.Sprintf("round_trip_%d", roundTrip)]
 		if !ok {
 			continue
 		}
-		t, err := time.ParseInLocation("15:04", hm, local.Location())
+		sec, err := plan.ParseServiceTime(hm)
 		if err != nil {
 			continue
 		}
-		out[i] = time.Date(local.Year(), local.Month(), local.Day(), t.Hour(), t.Minute(), 0, 0, local.Location()).UTC()
+		offsets[i] = sec
+		if first < 0 {
+			first = sec
+		}
+	}
+	out := make([]time.Time, n)
+	if first < 0 {
+		return out
+	}
+	date := serviceDate(tripStart, loc, first)
+	for i, sec := range offsets {
+		if sec < 0 {
+			continue
+		}
+		if t, err := domain.ServiceDayInstant(date, loc, sec); err == nil {
+			out[i] = t
+		}
 	}
 	return out
+}
+
+// serviceDate возвращает сутки обслуживания (YYYY-MM-DD) рейса с плановым
+// началом tripStart: местную дату начала в поясе loc или предыдущую, если
+// с ней момент первого планового времени firstS ближе к началу рейса.
+func serviceDate(tripStart time.Time, loc *time.Location, firstS int) string {
+	local := tripStart.In(loc)
+	day := local.Format(time.DateOnly)
+	prev := local.AddDate(0, 0, -1).Format(time.DateOnly)
+	a, errA := domain.ServiceDayInstant(day, loc, firstS)
+	b, errB := domain.ServiceDayInstant(prev, loc, firstS)
+	if errA == nil && errB == nil && b.Sub(tripStart).Abs() < a.Sub(tripStart).Abs() {
+		return prev
+	}
+	return day
 }
 
 func parseTZ(tz string) (*time.Location, error) {

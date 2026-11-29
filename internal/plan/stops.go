@@ -68,12 +68,29 @@ func ParseStopCSV(r io.Reader) ([]StopRow, error) {
 	return rows, nil
 }
 
+// Привязка остановок к проходам линии в порядке следования: проход линии
+// мимо остановки учитывается, если он не дальше ближайшего прохода плюс
+// passSlackM (и не дальше minPassRadiusM в любом случае); проходы в
+// пределах passClusterM вдоль линии от первого подходящего - одно
+// посещение (петля вокруг квартала у остановки), из них берётся
+// ближайший к остановке.
+const (
+	passSlackM     = 30.0
+	minPassRadiusM = 50.0
+	passClusterM   = 400.0
+	passMergeM     = 50.0
+)
+
 // OrientStops строит вхождения остановок направления dir по линии трассы
 // line. Порядок осей выбирается по совпадению с геометрией: из вариантов
 // «широта, долгота» и «долгота, широта» берётся тот, при котором медианное
 // расстояние остановок до линии меньше. Второе значение равно true, если
 // оси в файле переставлены относительно заголовка. Остановки возвращаются
-// в порядке point_order с номерами Seq от 1.
+// в порядке point_order с номерами Seq от 1. DistAlongM считается по
+// порядку следования (AlongInOrder): первый проход линии мимо остановки
+// после предыдущей остановки, а не ближайший проход по всей линии, поэтому
+// на линии, которая возвращается к уже пройденным остановкам, положение
+// остановки не перескакивает на поздний проход.
 func OrientStops(rows []StopRow, dir domain.Direction, line *geo.Polyline) ([]domain.StopOccurrence, bool, error) {
 	var sel []StopRow
 	for _, r := range rows {
@@ -98,21 +115,72 @@ func OrientStops(rows []StopRow, dir domain.Direction, line *geo.Polyline) ([]do
 		return d[len(d)/2]
 	}
 	swapped := median(true) < median(false)
+	pos := make([]domain.LatLon, len(sel))
+	for i, r := range sel {
+		pos[i] = domain.LatLon{Lat: r.First, Lon: r.Second}
+		if swapped {
+			pos[i] = domain.LatLon{Lat: r.Second, Lon: r.First}
+		}
+	}
+	alongs, _ := AlongInOrder(line, pos)
 	out := make([]domain.StopOccurrence, 0, len(sel))
 	for i, r := range sel {
-		p := domain.LatLon{Lat: r.First, Lon: r.Second}
-		if swapped {
-			p = domain.LatLon{Lat: r.Second, Lon: r.First}
-		}
-		along := line.Locate(p).AlongM
+		along := alongs[i]
 		out = append(out, domain.StopOccurrence{
 			Seq:        i + 1,
 			StopID:     fmt.Sprintf("%s-%02d", dir, r.Order),
 			Name:       r.Name,
-			Pos:        p,
+			Pos:        pos[i],
 			PosSource:  domain.PositionProvided,
 			DistAlongM: &along,
 		})
 	}
 	return out, swapped, nil
+}
+
+// AlongInOrder возвращает положение вдоль линии line каждой остановки pts
+// в порядке следования и номера (индексы pts) остановок, у которых после
+// положения предыдущих остановок нет прохода линии рядом (остановка вне
+// порядка; для неё возвращается ближайший проход по всей линии, а
+// дальнейший поиск продолжается от наибольшего уже найденного положения).
+// Для каждой остановки берутся проходы линии после предыдущей остановки не
+// дальше max(ближайший проход по всей линии + passSlackM, minPassRadiusM);
+// первый из них и проходы в пределах passClusterM от него вдоль линии -
+// одно посещение, положение - ближайший к остановке из этих проходов.
+func AlongInOrder(line *geo.Polyline, pts []domain.LatLon) ([]float64, []int) {
+	out := make([]float64, len(pts))
+	var outOfOrder []int
+	prev := 0.0
+	for i, p := range pts {
+		nearest := line.Locate(p)
+		radius := nearest.DistanceM + passSlackM
+		if radius < minPassRadiusM {
+			radius = minPassRadiusM
+		}
+		cands, _ := line.Candidates(p, prev, line.Length(), radius, passMergeM)
+		if len(cands) == 0 {
+			out[i] = nearest.AlongM
+			if nearest.AlongM < prev {
+				outOfOrder = append(outOfOrder, i)
+			}
+			if nearest.AlongM > prev {
+				prev = nearest.AlongM
+			}
+			continue
+		}
+		best := cands[0]
+		for _, c := range cands[1:] {
+			if c.AlongM-cands[0].AlongM > passClusterM {
+				break
+			}
+			if c.DistanceM < best.DistanceM {
+				best = c
+			}
+		}
+		out[i] = best.AlongM
+		if best.AlongM > prev {
+			prev = best.AlongM
+		}
+	}
+	return out, outOfOrder
 }

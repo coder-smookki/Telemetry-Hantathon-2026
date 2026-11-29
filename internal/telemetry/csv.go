@@ -27,8 +27,13 @@ import (
 // нечисловая точность получает ACCURACY_INVALID, такой же пробег -
 // ODOMETER_INVALID; эти поля входят в канонический вид точки, поэтому у
 // точки с ними другие fingerprint и SHA-256 содержимого, чем у той же точки
-// по правилам q2 (точка без новых полей сохраняет прежние).
-const QualityVersion = "q3"
+// по правилам q2 (точка без новых полей сохраняет прежние). q4 (относительно
+// q3, telemetry-03): точка, время приёма которой позже времени измерения на
+// кратное 1024 неделям GPS с точностью до суток, получает GPS_WEEK_ROLLOVER,
+// прочее время измерения раньше 2010-01-01 - TIME_IMPLAUSIBLE; время такой
+// точки не подтверждено до поправки инженером. Fingerprint и SHA-256
+// содержимого точек не меняются: признаки в них не входят.
+const QualityVersion = "q4"
 
 // ErrMissingColumn возвращается, если в заголовке CSV нет обязательной колонки.
 var ErrMissingColumn = errors.New("telemetry: missing required CSV column")
@@ -122,7 +127,9 @@ func Fingerprint(tenantID, sourceID string, p RawPoint) string {
 // (0, 0) - типичное значение приёмника без решения, а не положение, - и
 // координаты вне диапазона получают COORD_INVALID. Допустимая скорость выше
 // VehicleMaxKmh (но не выше SpeedHardMaxKmh) сохраняется с признаком
-// SPEED_SUSPECT.
+// SPEED_SUSPECT. Время измерения, отстающее от времени приёма на кратное
+// 1024 неделям GPS, получает GPS_WEEK_ROLLOVER, иное время раньше
+// 2010-01-01 - TIME_IMPLAUSIBLE (см. FlagImplausibleTime).
 func Normalize(p RawPoint, tenantID, sourceID string, loc *time.Location, receivedAt time.Time, pol domain.Policy) domain.Observation {
 	o := domain.Observation{
 		TenantID:       tenantID,
@@ -150,6 +157,7 @@ func Normalize(p RawPoint, tenantID, sourceID string, loc *time.Location, receiv
 			o.AddFlag(domain.FlagTimeInvalid)
 		}
 	}
+	FlagImplausibleTime(&o)
 	lat, errLat := strconv.ParseFloat(p.Lat, 64)
 	lon, errLon := strconv.ParseFloat(p.Lon, 64)
 	if errLat != nil || errLon != nil || !finite(lat) || !finite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180 || (lat == 0 && lon == 0) {

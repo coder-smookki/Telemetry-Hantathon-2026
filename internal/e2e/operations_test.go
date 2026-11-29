@@ -14,14 +14,17 @@ import (
 )
 
 // TestLateHistoryAndManualDecision проходит через HTTP API сценарий
-// заказчика «кончились деньги на SIM»: устройство передаёт первую половину
-// рейса и пропадает; после завершения рейс - окончательный незачёт по
-// недостатку данных; диспетчер ставит ручной зачёт; на следующий день
-// инженер загружает историю устройства с исходными временами измерения,
-// ядро создаёт новую ревизию с автоматическим зачётом (ручное решение
-// сохраняется), повторный пересчёт ничего не меняет; отмена ручного решения
-// оставляет автоматический зачёт; журнал аудита фиксирует всех
-// исполнителей; руководитель видит итог в сводке, но не может вмешаться.
+// заказчика «кончились деньги на SIM» по правилам волны 5 (решения
+// заказчика 2 и 3): устройство передаёт первую половину рейса и пропадает;
+// после завершения рейс - окончательный незачёт по недостатку данных;
+// диспетчер ставит ручной зачёт; на следующий день (дата суточного наряда
+// закончилась, горизонт исправлений не прошёл) инженер загружает историю
+// устройства - данные сохраняются как ожидающие (LATE_DATA_PENDING) без
+// новой ревизии; пересчёт рейса человеком применяет их: новая ревизия с
+// автоматическим зачётом, ручное решение сохраняется; повторный пересчёт
+// ничего не меняет; отмена ручного решения оставляет автоматический зачёт;
+// журнал аудита фиксирует всех исполнителей; руководитель видит итог в
+// сводке, но не может вмешаться.
 func TestLateHistoryAndManualDecision(t *testing.T) {
 	ctx := context.Background()
 	p, err := BuiltinPlan(1, 1)
@@ -94,28 +97,39 @@ func TestLateHistoryAndManualDecision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stats, err := Deliver(ctx, c, "sim", history, nil)
+	engineer := st.Client()
+	engineer.IngestKey = StandEngineerKey
+	stats, err := Deliver(ctx, engineer, "sim", history, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if stats.Accepted == 0 || stats.Rejected != 0 {
 		t.Fatalf("history reload: %+v", stats)
 	}
-	reloaded, err := c.Trip(ctx, trip.TripID)
+	held, err := c.Trip(ctx, trip.TripID)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if held.Revision != credited.Revision || held.Result != domain.TriPass || held.Pending.Count == 0 || held.Pending.Reason != domain.ReasonLateDataPending {
+		t.Fatalf("after reload: rev %d (credited %d) %s pending %+v; want the data held for a person's recompute", held.Revision, credited.Revision, held.Result, held.Pending)
+	}
+	applied, err := c.RecomputeTrip(ctx, trip.TripID)
+	if err != nil || !applied.Revised || applied.Trip == nil || applied.AppliedPending == 0 || applied.Stage != domain.RecomputeManual {
+		t.Fatalf("recompute with pending data: %+v %v", applied, err)
+	}
+	reloaded := *applied.Trip
 	if reloaded.Revision <= credited.Revision || reloaded.Result != domain.TriPass || reloaded.Verdict.AutoResult != domain.TriPass ||
-		reloaded.Verdict.Manual == nil || !strings.Contains(reloaded.ChangeReason, "auto FAIL->PASS") || slices.Contains(reloaded.ReasonCodes, domain.ReasonInsufficientEvidence) {
-		t.Fatalf("after reload: rev %d %s auto %s %q %v", reloaded.Revision, reloaded.Result, reloaded.Verdict.AutoResult, reloaded.ChangeReason, reloaded.ReasonCodes)
+		reloaded.Verdict.Manual == nil || !strings.Contains(reloaded.ChangeReason, "auto FAIL->PASS") || slices.Contains(reloaded.ReasonCodes, domain.ReasonInsufficientEvidence) ||
+		reloaded.Pending.Count != 0 {
+		t.Fatalf("after the recompute: rev %d %s auto %s %q %v pending %+v", reloaded.Revision, reloaded.Result, reloaded.Verdict.AutoResult, reloaded.ChangeReason, reloaded.ReasonCodes, reloaded.Pending)
 	}
 	rec, err := c.RecomputeTrip(ctx, trip.TripID)
 	if err != nil || rec.Revised || rec.Trip == nil || rec.Trip.Revision != reloaded.Revision {
-		t.Fatalf("recompute: %+v %v", rec, err)
+		t.Fatalf("repeat recompute: %+v %v", rec, err)
 	}
-	rng, err := c.RecomputeRange(ctx, trip.PlannedStart.Add(-time.Hour), trip.PlannedEnd.Add(time.Hour))
-	if err != nil || !slices.Contains(rng.Trips, trip.TripID) || len(rng.Revised) != 0 {
-		t.Fatalf("range recompute: %+v %v", rng, err)
+	rng, err := c.RecomputeRange(ctx, trip.PlannedStart.Add(-time.Hour), trip.PlannedEnd.Add(time.Hour), "")
+	if err != nil || !slices.Contains(rng.Trips, trip.TripID) || slices.Contains(rng.Revised, trip.TripID) {
+		t.Fatalf("range recompute: %+v %v; the recomputed trip must not change, other trips may apply their pending history", rng, err)
 	}
 	revoked, err := c.RevokeDecision(ctx, trip.TripID)
 	if err != nil || revoked.Result != domain.TriPass || revoked.Verdict.Manual != nil || !strings.HasPrefix(revoked.ChangeReason, "ручное решение отменено") {

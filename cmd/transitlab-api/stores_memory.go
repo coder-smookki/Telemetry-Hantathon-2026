@@ -18,5 +18,5 @@ func openStores(_ context.Context, cfg config, _ *slog.Logger) (storeSet, error)
 	if cfg.Migrate {
 		return storeSet{}, fmt.Errorf("%w: -migrate requires -database-url", errConfig)
 	}
-	return storeSet{Close: func() {}, Kind: "memory"}, nil
+	return memoryStores(), nil
 }

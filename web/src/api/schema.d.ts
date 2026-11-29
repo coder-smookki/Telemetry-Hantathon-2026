@@ -294,6 +294,25 @@ export interface paths {
          *     `auto X->Y` and `manual PASS kept`. Repeating the same decision
          *     (same result, reason and key) returns the current revision without
          *     a new one. Every decision is written to the audit log.
+         *
+         *     Wave 5 (customer decision 3): `expected_revision` is the revision
+         *     the dispatcher looked at,
+         *     and another latest revision answers 409 REVISION_CHANGED with
+         *     `current_revision` and is never retried automatically. `scope`
+         *     lists the violation event ids the decision covers (default: all
+         *     violations of that revision; an id that is not a violation of it is
+         *     400). The decision is never overridden automatically: a violation
+         *     outside the scope or another automatic result found within the
+         *     automatic recompute window keeps `result`, updates `auto_result`
+         *     and raises `needs_decision` (alert NEEDS_NEW_DECISION). `kind:
+         *     TRIP_CANCELLED` with `result: FAIL` cancels the trip: not credited,
+         *     reason TRIP_CANCELLED, shown separately in the summary (bucket
+         *     `cancelled`); there is no automatic cancellation rule. A repeated
+         *     request with the same `Idempotency-Key` of the same key returns the
+         *     first answer; the same key value with another body is 422
+         *     IDEMPOTENCY_KEY_REUSED. The dispatcher is usually a carrier
+         *     employee, so every decision keeps its author, time and reason, and
+         *     the manager sees them.
          */
         post: operations["decideTrip"];
         /**
@@ -320,13 +339,25 @@ export interface paths {
         put?: never;
         /**
          * Recompute one trip from stored history
-         * @description Role `engineer` only. Recomputes the trip from the full stored
-         *     history (observations, beacon visits, active interference zones). A
-         *     revision is created only when the decision changed; a manual
-         *     decision stays in force. A trip that has not run and has no data
-         *     gets no revision. Written to the audit log. Not supported in bus
-         *     ingest mode (409 NOT_SUPPORTED): there the ingest worker owns
-         *     recomputes.
+         * @description Roles `dispatcher` and `engineer`. Recomputes the trip from the
+         *     full stored history (observations, beacon visits, active
+         *     interference zones). A revision is created only when the decision
+         *     changed; a manual decision stays in force. A trip that has not run
+         *     and has no data gets no revision. Written to the audit log. Not
+         *     supported in bus ingest mode (409 NOT_SUPPORTED): there the ingest
+         *     worker owns recomputes. An engine without recompute windows answers
+         *     the dispatcher 409 NOT_SUPPORTED (only the engineer recomputes
+         *     there).
+         *
+         *     Wave 5 (customer decisions 2 and 4): the dispatcher may recompute
+         *     one trip, the engineer keeps ranges (POST /api/v1/recompute). Stage
+         *     by the request time
+         *     (`stage` in the answer): AUTO until the daily work order date ends
+         *     and MANUAL until the correction horizon ends - the dispatcher or
+         *     the engineer; ENGINEER after the horizon - only the engineer, with
+         *     a `reason` (dispatcher: 403 RECOMPUTE_WINDOW_CLOSED; engineer
+         *     without a reason: 400 REASON_REQUIRED). The recompute applies the
+         *     data stored as pending (`applied_pending`) and clears `pending`.
          */
         post: operations["recomputeTrip"];
         delete?: never;
@@ -352,7 +383,13 @@ export interface paths {
          *     engine recomputes the affected trips on ingest, and this call
          *     recomputes the whole range again, for example after a rule or zone
          *     change. `from` must be before `to`; the range is at most 31 days.
-         *     Written to the audit log. Not supported in bus ingest mode.
+         *     Written to the audit log. Not supported in bus ingest mode. Ranges
+         *     stay with the engineer in wave 5 (the dispatcher recomputes only one
+         *     trip). `reason` is optional and checked like the trip recompute
+         *     reason; it is written to the audit log and to the change reason of
+         *     new revisions. Trips past the correction horizon are recomputed only
+         *     with a reason; without one they are skipped and keep their pending
+         *     data (customer decision 2).
          */
         post: operations["recomputeRange"];
         delete?: never;
@@ -377,6 +414,17 @@ export interface paths {
          *     ODOMETER_DETOUR) and manual decisions in force; the same counts per
          *     route number. The
          *     administration representative uses the manager role.
+         *
+         *     Wave 5: every trip falls into one bucket (`bucket` of the trip
+         *     summary; counters `credited_auto` ... `not_started`), so a proven
+         *     «Незачёт» (`failed_proven`: a deviation, a skipped section, an
+         *     odometer detour, missed checkpoints or stops) is shown apart from
+         *     one that waits for data (`failed_data`: insufficient evidence, gaps,
+         *     interference, no movement along the route, pending assignment) and
+         *     from plan or setting errors (`failed_config`). `no_show` counts
+         *     trips without data 5 minutes (policy `no_show_after_s`) after the
+         *     planned start; `pending_data` and `needs_decision` count trips that
+         *     wait for a person. Absent counters are 0.
          */
         get: operations["daySummary"];
         put?: never;
@@ -520,16 +568,23 @@ export interface paths {
          *     1. Without `cursor` the first message is `snapshot`
          *        (StreamSnapshot) with the tenant fleet, the tenant's trip
          *        summaries and the stream cursor.
-         *     2. Then `position.delta` (StreamPositionDelta) and `trip.revised`
-         *        (StreamTripRevised) follow in stream order. Position versions and
+         *     2. Then `position.delta` (StreamPositionDelta), `trip.revised`
+         *        (StreamTripRevised), `trip.pending` (StreamTripPending: data of a
+         *        trip arrived after its automatic recompute window and waits for
+         *        a person; a summary with no `pending` means it was applied) and
+         *        `alert` (StreamAlert: an alert of the key role's audience was
+         *        raised or changed state; the dispatcher gets dispatcher alerts,
+         *        the engineer engineer alerts, the manager none) follow in stream
+         *        order. Position versions and
          *        trip revisions are independent; on one connection a device
          *        version and a trip revision never decrease and are never
          *        repeated. `trip.revised` invalidates the trip card and history:
          *        re-read GET /api/v1/trips/{tripId}.
          *     3. Every message carries `cursor`; store the latest one. On
          *        reconnect pass `?cursor=<latest>`. If the cursor is known the
-         *        server sends the current state of every device and trip changed
-         *        after it, then `resumed` (StreamResumed) with the new cursor. If
+         *        server sends the current state of every device, trip, pending
+         *        trip and alert changed after it, then `resumed` (StreamResumed)
+         *        with the new cursor. If
          *        the cursor is unknown (server restart, too old, malformed) the
          *        first message is a `snapshot` with `resync: true`.
          *     4. A client whose queue overflows receives a new `snapshot` with
@@ -557,6 +612,216 @@ export interface paths {
         get: operations["changeStream"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/patterns/{patternId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Route pattern geometry and stops for the evidence map
+         * @description Roles `dispatcher`, `manager` (alias `viewer`), `engineer`. The
+         *     pattern of the key tenant's plan with its line in travel order
+         *     and its stop occurrences. A pattern that is not in the key
+         *     tenant's plans is PATTERN_NOT_FOUND.
+         */
+        get: operations["getPattern"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trips/{tripId}/track": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Track of a trip for the evidence map
+         * @description Roles `dispatcher`, `manager` (alias `viewer`), `engineer`.
+         *     Observations of the trip's device in its evaluation window in
+         *     canonical order with the marks of the latest revision: `usable`
+         *     points draw the track line, the others are shown grey with the
+         *     `excluded` reason. A trip of another tenant is TRIP_NOT_FOUND.
+         */
+        get: operations["getTripTrack"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/assignments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Vehicle assignments and device bindings of a service date
+         * @description Roles `dispatcher`, `manager` (alias `viewer`), `engineer`. Trip
+         *     and block assignments of the service date (daily work order and
+         *     later changes, superseded ones included) and the device bindings
+         *     in force on that date.
+         */
+        get: operations["listAssignments"];
+        put?: never;
+        /**
+         * Assign a vehicle to a trip or a block (substitution)
+         * @description Roles `dispatcher` and `engineer`. Records a vehicle assignment
+         *     with a required reason; author and time are set by the server.
+         *     With `suggestion_id` the suggestion must exist for the service
+         *     date and name the same trip (or block) and vehicle (400
+         *     otherwise); the source is then SUGGESTION, else the key's role.
+         *     A repeated request with the same `Idempotency-Key` returns the
+         *     first answer. Customer decision 4: a substitute recorded before or during the
+         *     trip is applied by an automatic recompute (`revised`); recorded
+         *     after the trip finished it marks the trip pending with
+         *     ASSIGNMENT_AFTER_TRIP (`pending`) and a person starts the
+         *     recompute, otherwise the trip is not credited. Written to the
+         *     audit log (assignment.set). Not supported in bus ingest mode.
+         */
+        post: operations["assignVehicle"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/assignments/bindings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bind a device to a vehicle for a validity interval
+         * @description Role `engineer` only. Records a device binding (primary or
+         *     secondary) with a required reason; trips whose observations change
+         *     their vehicle are recomputed (`revised`). Written to the audit log
+         *     (binding.set). Not supported in bus ingest mode.
+         */
+        post: operations["bindDevice"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/assignments/suggestions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Track-fit vehicle suggestions of a service date
+         * @description Roles `dispatcher` and `engineer`. Suggestions for trips without
+         *     a single vehicle by the daily work order (ASSIGNMENT_PENDING),
+         *     suspected substitutions and device id collisions; they never
+         *     change a verdict until a person accepts one with POST
+         *     /api/v1/assignments and `suggestion_id`.
+         */
+        get: operations["listAssignmentSuggestions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/re-evaluations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Re-evaluate final verdicts under the current policy and algorithm
+         * @description Role `engineer` only. A restart with another policy or algorithm
+         *     never rewrites final verdicts; this command does, for final trips
+         *     of the given service dates or ids whose latest revision was
+         *     computed under another `policy_sha256` or `algorithm_version`.
+         *     `dry_run` (default true) only reports the changes. A repeated
+         *     request with the same `Idempotency-Key` returns the first answer.
+         *     A run writes a
+         *     new final revision per changed trip with a change reason that
+         *     names the old and new rules; a manual decision stays in force and
+         *     only `auto_result` changes, raising `needs_decision`. Written to
+         *     the audit log (reevaluate.run or reevaluate.dry_run). Not
+         *     supported in bus ingest mode.
+         */
+        post: operations["reEvaluate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/alerts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Alerts and review items for the dispatcher and the engineer
+         * @description Roles `dispatcher` and `engineer`. Alerts of the key's tenant,
+         *     newest first (by `raised_at`, then `id`); the dispatcher sees
+         *     dispatcher alerts (another `audience` is 403), the engineer sees
+         *     engineer alerts unless `audience` says otherwise. New alerts and
+         *     state changes also come over the stream (StreamAlert).
+         */
+        get: operations["listAlerts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/alerts/{alertId}/ack": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Take an alert in work
+         * @description Roles `dispatcher` and `engineer`. Moves the alert to ACK with
+         *     the key name and time so that a second person does not handle it
+         *     again; a repeat returns the same state. Written to the audit log
+         *     (alert.ack). An alert of another tenant is ALERT_NOT_FOUND.
+         */
+        post: operations["ackAlert"];
         delete?: never;
         options?: never;
         head?: never;
@@ -594,6 +859,26 @@ export interface components {
             decided_by: string;
             /** Format: date-time */
             decided_at: string;
+            kind?: components["schemas"]["DecisionKind"];
+            scope?: components["schemas"]["EventScope"];
+            /** @description Revision the decision was taken on. */
+            base_revision?: number;
+            base_auto_result?: components["schemas"]["Tri"];
+            /** @description Idempotency-Key of the request that made the decision. */
+            idempotency_key?: string;
+        };
+        /**
+         * @description TRIP_CREDIT - «ручной зачёт» (result PASS); TRIP_FAIL - «ручной
+         *     незачёт» (result FAIL); TRIP_CANCELLED - the trip is cancelled by
+         *     the dispatcher (result FAIL, reason TRIP_CANCELLED, shown
+         *     separately; no automatic rule). Absent in decisions made before
+         *     wave 5: then the kind follows `result`.
+         * @enum {string}
+         */
+        DecisionKind: "TRIP_CREDIT" | "TRIP_FAIL" | "TRIP_CANCELLED";
+        /** @description Set of control events, event id -> event type (keys sorted in the JSON encoding). */
+        EventScope: {
+            [key: string]: string;
         };
         DecisionRequest: {
             /**
@@ -603,18 +888,41 @@ export interface components {
             result: "PASS" | "FAIL";
             /** @description Required reason */
             reason: string;
+            kind?: components["schemas"]["DecisionKind"];
+            /** @description Violation event ids of the decision revision that the dispatcher considered; absent or empty - all of them. */
+            scope?: string[];
+            /** @description Revision the dispatcher looked at; another latest revision is 409 REVISION_CHANGED. */
+            expected_revision?: number;
         };
+        TripRecomputeRequest: {
+            /** @description Required after the correction horizon (engineer only); optional before it. Written to the audit log and the revision change reason. */
+            reason?: string;
+        };
+        /**
+         * @description AUTO - until the daily work order date ends the engine recomputes
+         *     by itself; MANUAL - until the correction horizon ends new data waits
+         *     as pending and the dispatcher or the engineer recomputes one trip;
+         *     ENGINEER - after the horizon only the engineer recomputes, with a
+         *     reason.
+         * @enum {string}
+         */
+        RecomputeStage: "AUTO" | "MANUAL" | "ENGINEER";
         TripRecomputeResult: {
             trip_id: string;
             /** @description A new revision was created. */
             revised: boolean;
             trip: components["schemas"]["TripView"] | null;
+            stage?: components["schemas"]["RecomputeStage"];
+            /** @description Pending observations and beacon visits the recompute applied. */
+            applied_pending?: number;
         };
         RecomputeRequest: {
             /** Format: date-time */
             from: string;
             /** Format: date-time */
             to: string;
+            /** @description Wave 5; required when the range reaches past the correction horizon. */
+            reason?: string;
         };
         RangeRecomputeResult: {
             /** Format: date-time */
@@ -636,10 +944,34 @@ export interface components {
             scheduled: number;
             provisional: number;
             final: number;
-            /** @description Confirmed deviations from the route - OFF_ROUTE and ODOMETER_DETOUR violations (ROUTE_NOT_COMPLETED is not counted). */
+            /** @description Confirmed deviations from the route - OFF_ROUTE and ODOMETER_DETOUR violations */
             deviations: number;
             /** @description Latest revisions with a manual decision in force. */
             manual_decisions: number;
+            /** @description Bucket credited_auto (absent - 0). */
+            credited_auto?: number;
+            /** @description Bucket credited_manual (absent - 0). */
+            credited_manual?: number;
+            /** @description Bucket failed_proven - «Незачёт» proven by observations (absent - 0). */
+            failed_proven?: number;
+            /** @description Bucket failed_data - «Незачёт» waiting for data */
+            failed_data?: number;
+            /** @description Bucket failed_config - plan or setting error (absent - 0). */
+            failed_config?: number;
+            /** @description Bucket failed_manual (absent - 0). */
+            failed_manual?: number;
+            /** @description Bucket cancelled (absent - 0). */
+            cancelled?: number;
+            /** @description Bucket in_progress (absent - 0). */
+            in_progress?: number;
+            /** @description Bucket no_show - not started no_show_after_s after the planned start (absent - 0). */
+            no_show?: number;
+            /** @description Bucket not_started (absent - 0). */
+            not_started?: number;
+            /** @description Trips with data stored after the automatic recompute window and not applied yet (absent - 0). */
+            pending_data?: number;
+            /** @description Trips whose manual decision needs a new decision (absent - 0). */
+            needs_decision?: number;
         };
         RouteSummary: components["schemas"]["SummaryCounts"] & {
             route_number: string;
@@ -713,8 +1045,7 @@ export interface components {
             /** @description Key name (or role and key fingerprint); never the key value. */
             actor: string;
             role: string;
-            /** @enum {string} */
-            action: "decision.set" | "decision.revoke" | "zone.add" | "zone.remove" | "recompute.trip" | "recompute.range" | "history.reload" | "access.denied";
+            action: components["schemas"]["AuditAction"];
             trip_id?: string;
             zone_id?: string;
             source_id?: string;
@@ -728,6 +1059,14 @@ export interface components {
             revised?: string[];
             detail?: string;
         };
+        /**
+         * @description Audited actions. Wave 5 adds assignment.set (vehicle assignment of a
+         *     trip or block), binding.set (device binding), reevaluate.run and
+         *     reevaluate.dry_run (re-evaluation of final verdicts under a new
+         *     policy or algorithm) and alert.ack (an alert taken in work).
+         * @enum {string}
+         */
+        AuditAction: "decision.set" | "decision.revoke" | "zone.add" | "zone.remove" | "recompute.trip" | "recompute.range" | "history.reload" | "access.denied" | "assignment.set" | "binding.set" | "reevaluate.run" | "reevaluate.dry_run" | "alert.ack";
         AuditPage: {
             items: components["schemas"]["AuditRecord"][];
             /** @description Absent on the last page. */
@@ -739,11 +1078,20 @@ export interface components {
             tenant_id: string;
             source_id?: string;
             name: string;
-            permissions: ("advance" | "audit" | "decide" | "ingest" | "read" | "recompute" | "review" | "self" | "summary" | "zones")[];
+            /**
+             * @description Wave 5 permissions: recompute - one trip (dispatcher and
+             *     engineer, by recompute stage); recompute_range - a time range
+             *     (engineer); assign - vehicle assignments (dispatcher and
+             *     engineer); bind - device bindings (engineer); reevaluate -
+             *     re-evaluation under a new policy (engineer); alerts - read and
+             *     acknowledge alerts (dispatcher and engineer).
+             */
+            permissions: ("advance" | "alerts" | "assign" | "audit" | "bind" | "decide" | "ingest" | "read" | "recompute" | "recompute_range" | "reevaluate" | "review" | "self" | "summary" | "zones")[];
         };
         Error: {
             /** @enum {string} */
-            code: "UNAUTHENTICATED" | "FORBIDDEN" | "SOURCE_FORBIDDEN" | "DEVICE_FORBIDDEN" | "ORIGIN_FORBIDDEN" | "RATE_LIMITED" | "NOT_FOUND" | "TRIP_NOT_FOUND" | "TRIP_NOT_EVALUATED" | "DECISION_NOT_FOUND" | "ZONE_NOT_FOUND" | "VEHICLE_NOT_FOUND" | "METHOD_NOT_ALLOWED" | "INVALID_JSON" | "INVALID_CSV" | "CSV_MISSING_COLUMN" | "EMPTY_BATCH" | "MISSING_SOURCE_ID" | "INVALID_PARAMETER" | "INVALID_CURSOR" | "PAYLOAD_TOO_LARGE" | "TOO_MANY_RECORDS" | "RECORD_TOO_LARGE" | "UNSUPPORTED_MEDIA_TYPE" | "TIMEOUT" | "INGEST_UNAVAILABLE" | "STREAM_UNAVAILABLE" | "NOT_SUPPORTED" | "NOT_READY" | "INTERNAL";
+            code: "UNAUTHENTICATED" | "FORBIDDEN" | "SOURCE_FORBIDDEN" | "DEVICE_FORBIDDEN" | "ORIGIN_FORBIDDEN" | "RATE_LIMITED" | "NOT_FOUND" | "TRIP_NOT_FOUND" | "TRIP_NOT_EVALUATED" | "DECISION_NOT_FOUND" | "ZONE_NOT_FOUND" | "VEHICLE_NOT_FOUND" | "METHOD_NOT_ALLOWED" | "INVALID_JSON" | "INVALID_CSV" | "CSV_MISSING_COLUMN" | "EMPTY_BATCH" | "MISSING_SOURCE_ID" | "INVALID_PARAMETER" | "INVALID_CURSOR" | "PAYLOAD_TOO_LARGE" | "TOO_MANY_RECORDS" | "RECORD_TOO_LARGE" | "UNSUPPORTED_MEDIA_TYPE" | "TIMEOUT" | "INGEST_UNAVAILABLE" | "STREAM_UNAVAILABLE" | "NOT_SUPPORTED" | "NOT_READY" | "INTERNAL" | "REVISION_CHANGED" | "IDEMPOTENCY_KEY_REUSED" | "RECOMPUTE_WINDOW_CLOSED" | "REASON_REQUIRED" | "PATTERN_NOT_FOUND" | "ALERT_NOT_FOUND" | "BLOCK_NOT_FOUND" | "SUGGESTION_NOT_FOUND";
+            /** @description Explanation for a person, in Russian. */
             message: string;
         };
         StatusBody: {
@@ -803,6 +1151,12 @@ export interface components {
             live_advanced: string[];
             /** @description Trips that received a new verdict revision. */
             revised: string[];
+            /** @description Wave 5. Measurements already accepted from another source (absent - 0). */
+            cross_source_duplicates?: number;
+            /** @description Wave 5. Points accepted under a derived id because the source repeated an event id with another time (absent - 0). */
+            id_reused?: number;
+            /** @description Wave 5. Trips whose data arrived after the automatic recompute window; stored */
+            pending?: string[];
         };
         /** @enum {string} */
         Tri: "PASS" | "FAIL" | "UNKNOWN";
@@ -829,6 +1183,8 @@ export interface components {
             version: number;
             /** @description No data for longer than the policy stale_after_s by receive time. */
             stale: boolean;
+            /** @description Wave 5. The latest point is implausible (a jump faster than the vehicle or far from the trip line); the marker stays at the previous position until two consistent points arrive. */
+            suspect?: boolean;
         };
         VehicleList: {
             items: components["schemas"]["LivePosition"][];
@@ -849,6 +1205,80 @@ export interface components {
             result: components["schemas"]["Tri"];
             revision: number;
             reason_codes: string[];
+            /**
+             * Format: date
+             * @description Wave 5. Service date (daily work order date) in the plan time zone.
+             */
+            service_date?: string;
+            /** @description Wave 5. IANA time zone of the plan */
+            timezone?: string;
+            /** @description Wave 5. Block (vehicle duty of the daily work order). */
+            block_id?: string;
+            bucket?: components["schemas"]["SummaryBucket"];
+            pending?: components["schemas"]["PendingData"];
+            /** @description Wave 5. The manual decision in force needs a new decision. */
+            needs_decision?: boolean;
+            recompute_window?: components["schemas"]["RecomputeWindow"];
+        };
+        /**
+         * @description One bucket per trip, by the latest revision, first match in this
+         *     order: cancelled (cancelled by the dispatcher); credited_manual and
+         *     failed_manual (manual decision in force); for a finished trip
+         *     credited_auto, failed_proven (at least one reason proven by
+         *     observations: OFF_ROUTE, SECTION_SKIPPED, ODOMETER_DETOUR,
+         *     ROUTE_NOT_COMPLETED, CHECKPOINT_MISSED, CHECKPOINT_OUT_OF_WINDOW,
+         *     STOP_SHARE_BELOW_MIN, STOP_OUT_OF_WINDOW), failed_config (a plan or
+         *     setting error: NO_CHECKPOINTS_CONFIGURED, NO_SCHEDULE,
+         *     POLICY_INVALID, PLAN_MISSING, ASSIGNMENT_UNRESOLVED), failed_data
+         *     (otherwise: «Незачёт: недостаточно данных», may change after late
+         *     data); for a trip that is not finished in_progress (has a
+         *     revision), no_show (no revision no_show_after_s after the planned
+         *     start), not_started.
+         * @enum {string}
+         */
+        SummaryBucket: "cancelled" | "credited_manual" | "failed_manual" | "credited_auto" | "failed_proven" | "failed_config" | "failed_data" | "in_progress" | "no_show" | "not_started";
+        /**
+         * @description Data stored for the trip after its automatic recompute window and
+         *     not applied yet; a recompute started by a person applies it.
+         */
+        PendingData: {
+            count: number;
+            /**
+             * Format: date-time
+             * @description Receive time of the first pending record.
+             */
+            since: string;
+            /** Format: date-time */
+            newest_event_time: string;
+            /**
+             * @description LATE_DATA_PENDING - the dispatcher or the engineer may recompute; LATE_DATA_AFTER_HORIZON - only the engineer, with a reason; ASSIGNMENT_AFTER_TRIP - a substitute vehicle was recorded after the trip ended.
+             * @enum {string}
+             */
+            reason: "LATE_DATA_PENDING" | "LATE_DATA_AFTER_HORIZON" | "ASSIGNMENT_AFTER_TRIP";
+        };
+        /** @description Recompute stages of the trip (see RecomputeStage). */
+        RecomputeWindow: {
+            /**
+             * Format: date-time
+             * @description End of the daily work order date in the plan time zone
+             */
+            auto_until: string;
+            /**
+             * Format: date-time
+             * @description End of the correction horizon.
+             */
+            horizon_until: string;
+        };
+        /**
+         * @description The manual decision in force needs a new decision: an automatic
+         *     recompute found violations outside its scope (`events`) or another
+         *     automatic result than when it was taken. Cleared only by a new
+         *     decision or a revocation.
+         */
+        NeedsDecision: {
+            /** Format: date-time */
+            since: string;
+            events?: components["schemas"]["EventScope"];
         };
         TripPage: {
             items: components["schemas"]["TripSummary"][];
@@ -863,8 +1293,18 @@ export interface components {
         };
         Event: {
             id: string;
-            /** @enum {string} */
-            type: "OFF_ROUTE" | "MISSED_STOP" | "STOP_EARLY" | "STOP_LATE" | "CHECKPOINT_MISSED" | "CHECKPOINT_EARLY" | "CHECKPOINT_LATE" | "OBSERVATION_GAP" | "LINK_OUTAGE" | "POSITION_SPIKE" | "SPEED_INVALID" | "SPEED_SUSPECT" | "GROSS_POSITION_ERROR" | "COORD_INVALID" | "LONG_DWELL" | "GNSS_INTERFERENCE" | "LOW_ACCURACY" | "ODOMETER_DETOUR" | "ROUTE_NOT_COMPLETED";
+            /**
+             * @description Wave 5: SECTION_SKIPPED (violation: a route section skipped
+             *     during an observation gap, counted as a deviation), PRE_DEPARTURE
+             *     (off-route points before the first movement along the route; no
+             *     effect on criterion C) and the quality events FROZEN_POSITION,
+             *     BUFFER_REPLAY, TELEPORT_RUN, AXIS_SWAPPED, WARMUP, CLOCK_SKEW
+             *     and SPEED_UNITS_SUSPECT (explanations, never fail reasons). A
+             *     server emits them once the route control rules produce them.
+             * @enum {string}
+             */
+            type: "OFF_ROUTE" | "MISSED_STOP" | "STOP_EARLY" | "STOP_LATE" | "CHECKPOINT_MISSED" | "CHECKPOINT_EARLY" | "CHECKPOINT_LATE" | "OBSERVATION_GAP" | "LINK_OUTAGE" | "POSITION_SPIKE" | "SPEED_INVALID" | "SPEED_SUSPECT" | "GROSS_POSITION_ERROR" | "COORD_INVALID" | "LONG_DWELL" | "GNSS_INTERFERENCE" | "LOW_ACCURACY" | "ODOMETER_DETOUR" | "ROUTE_NOT_COMPLETED" | "SECTION_SKIPPED" | "PRE_DEPARTURE" | "FROZEN_POSITION" | "BUFFER_REPLAY" | "TELEPORT_RUN" | "AXIS_SWAPPED" | "WARMUP" | "CLOCK_SKEW" | "SPEED_UNITS_SUSPECT";
+            subtype?: components["schemas"]["EventSubtype"];
             trip_id: string;
             start: components["schemas"]["TimeBound"];
             end: components["schemas"]["TimeBound"];
@@ -879,13 +1319,31 @@ export interface components {
             evidence?: string[];
             note?: string;
         };
+        /**
+         * @description Wave 5 refinement of an event type. OUT_OF_SEQUENCE and
+         *     WRONG_DIRECTION - an OFF_ROUTE close to the line but outside the
+         *     allowed progress window or against the direction; STATIONARY_GAP -
+         *     an OBSERVATION_GAP whose ends are within 50 m on the route (likely
+         *     a stop without transmission); SECTION_UNOBSERVED - an
+         *     OBSERVATION_GAP across which progress grew faster than the policy
+         *     trace_gap_service_kmh (criterion C unknown until late data).
+         * @enum {string}
+         */
+        EventSubtype: "OUT_OF_SEQUENCE" | "WRONG_DIRECTION" | "STATIONARY_GAP" | "SECTION_UNOBSERVED";
         StopVisit: {
             seq: number;
             stop_id: string;
             name: string;
             is_checkpoint: boolean;
-            /** @enum {string} */
-            status: "ON_TIME" | "EARLY" | "LATE" | "VISITED_NO_SCHEDULE" | "MISSED" | "PENDING" | "UNKNOWN";
+            /**
+             * @description One visit time per stop: departure for the first stop, arrival
+             *     for the others (customer decision of 28.11.2026). Wave 5:
+             *     PASSED_UNOBSERVED - the vehicle passed the stop position between
+             *     two points without a point in the radius (`pass_bounds`); open
+             *     like UNKNOWN unless the policy counts it.
+             * @enum {string}
+             */
+            status: "ON_TIME" | "EARLY" | "LATE" | "VISITED_NO_SCHEDULE" | "MISSED" | "PENDING" | "UNKNOWN" | "PASSED_UNOBSERVED";
             /** Format: date-time */
             planned_time?: string;
             /** Format: date-time */
@@ -899,7 +1357,22 @@ export interface components {
              * @enum {string}
              */
             method?: "radius" | "beacon";
+            miss_proof?: components["schemas"]["StopMissProof"];
+            pass_bounds?: components["schemas"]["TimeBound"];
         };
+        /**
+         * @description Wave 5. How a MISSED status is proven: WINDOW_COVERED - the whole
+         *     tolerance window is covered by observations and no point could be
+         *     in the radius; BYPASSED - the track went around the stop off the
+         *     route; NOT_REACHED - the vehicle could not reach the stop radius:
+         *     progress never got to the stop, or the radius was unreachable at
+         *     the policy vehicle_max_kmh within an observation gap. TRACE_KNOWN
+         *     (a stop without a planned time on a trip whose criterion C is known)
+         *     appears only in revisions written before wave 5: such stops are now
+         *     proven over [window start, trip end] like the others.
+         * @enum {string}
+         */
+        StopMissProof: "WINDOW_COVERED" | "TRACE_KNOWN" | "BYPASSED" | "NOT_REACHED";
         Coverage: {
             total_points: number;
             usable_points: number;
@@ -937,6 +1410,18 @@ export interface components {
          *     force, `result` is the decision, `manual` describes it and
          *     `auto_result` keeps the automatic result; a change of either
          *     creates a revision.
+         *
+         *     Wave 5 fields are absent in revisions written before wave 5 and
+         *     while the engine does not fill them: `service_date`; the rules that
+         *     produced the revision (`policy_sha256` with `policy_id`,
+         *     `policy_version` and `algorithm_version`); the evidence chain
+         *     (`input_digest` of the observation set the evaluation read,
+         *     `input_max_offset`, `prev_sha256` = `content_sha256` of the previous
+         *     revision, `content_sha256` = SHA-256 of this revision's JSON with an
+         *     empty `content_sha256`, `committed_at`, `actor`); how the trip
+         *     finished (`finish_trigger`, `finished_at`); the vehicle assignment
+         *     used (`assignment_id`); data pending at commit time (`pending`)
+         *     and `needs_decision`.
          */
         Verdict: {
             trip_id: string;
@@ -977,7 +1462,36 @@ export interface components {
             evaluated_at: string;
             manual?: components["schemas"]["ManualDecision"];
             auto_result?: components["schemas"]["Tri"];
+            /** Format: date */
+            service_date?: string;
+            /** @description SHA-256 of the policy content without its id and version. */
+            policy_sha256?: string;
+            /** @description SHA-256 of the observation set the evaluation read. */
+            input_digest?: string;
+            /** @description Largest ingest offset among those observations; a revision built from older input is refused. */
+            input_max_offset?: number;
+            prev_sha256?: string;
+            content_sha256?: string;
+            /** Format: date-time */
+            committed_at?: string;
+            /** @description Key name for a manual decision or a requested recompute; "engine" for automatic revisions. */
+            actor?: string;
+            finish_trigger?: components["schemas"]["FinishTrigger"];
+            /** Format: date-time */
+            finished_at?: string;
+            /** @description Vehicle assignment that selected the trip's observations. */
+            assignment_id?: string;
+            pending?: components["schemas"]["PendingData"];
+            needs_decision?: components["schemas"]["NeedsDecision"];
         };
+        /**
+         * @description Wave 5. ARRIVAL - proven arrival at the terminal and 120 s without
+         *     further movement along the route; PLANNED_END_FALLBACK - planned end
+         *     plus the finalize grace without a proven arrival; SOURCE_EVENT -
+         *     an end-of-trip event of the source; MANUAL - a person (cancellation).
+         * @enum {string}
+         */
+        FinishTrigger: "ARRIVAL" | "PLANNED_END_FALLBACK" | "SOURCE_EVENT" | "MANUAL";
         TripView: {
             trip_id: string;
             pattern_id: string;
@@ -1007,6 +1521,19 @@ export interface components {
              */
             last_received_at: string | null;
             verdict: components["schemas"]["Verdict"];
+            /**
+             * Format: date
+             * @description Wave 5. Service date in the plan time zone.
+             */
+            service_date?: string;
+            /** @description Wave 5. IANA time zone of the plan; the card shows trip times in it. */
+            timezone?: string;
+            /** @description Wave 5. Block of the daily work order. */
+            block_id?: string;
+            bucket?: components["schemas"]["SummaryBucket"];
+            pending?: components["schemas"]["PendingData"];
+            needs_decision?: components["schemas"]["NeedsDecision"];
+            recompute_window?: components["schemas"]["RecomputeWindow"];
         };
         RevisionList: {
             trip_id: string;
@@ -1036,6 +1563,8 @@ export interface components {
             /** @description Candidate trips of an AMBIGUOUS observation. */
             candidates?: string[];
             reason: string;
+            /** @description Wave 5. Machine code of the reason when there is one: PLAN_MISSING (no published plan for the service date), TZ_SUSPECT, GPS_WEEK_ROLLOVER, TIME_IMPLAUSIBLE, AXIS_SWAPPED and other quality codes. */
+            code?: string;
         };
         ReviewPage: {
             items: components["schemas"]["ReviewItem"][];
@@ -1063,6 +1592,14 @@ export interface components {
             reason_codes: string[];
             /** Format: date-time */
             evaluated_at?: string;
+            /**
+             * @description Wave 5. MAJOR - result, status, criteria, reasons or the set of violations changed (show a banner); MINOR - stop progress or refined bounds only.
+             * @enum {string}
+             */
+            significance?: "MAJOR" | "MINOR";
+            bucket?: components["schemas"]["SummaryBucket"];
+            pending?: components["schemas"]["PendingData"];
+            needs_decision?: boolean;
         };
         StreamSnapshot: {
             /**
@@ -1113,10 +1650,356 @@ export interface components {
             type: "resumed";
             cursor: string;
         };
-        StreamMessage: components["schemas"]["StreamSnapshot"] | components["schemas"]["StreamPositionDelta"] | components["schemas"]["StreamTripRevised"] | components["schemas"]["StreamResumed"];
+        StreamMessage: components["schemas"]["StreamSnapshot"] | components["schemas"]["StreamPositionDelta"] | components["schemas"]["StreamTripRevised"] | components["schemas"]["StreamTripPending"] | components["schemas"]["StreamAlert"] | components["schemas"]["StreamResumed"];
+        /**
+         * @description Wave 5 stream message. Data for a trip arrived after its automatic
+         *     recompute window and waits for a person to recompute; `trip` is the
+         *     trip summary with `pending` (absent `pending` - nothing waits any
+         *     more).
+         */
+        StreamTripPending: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "trip.pending";
+            cursor: string;
+            seq?: number;
+            trip_id: string;
+            trip: components["schemas"]["TripSummary"];
+        };
+        /** @description Wave 5 stream message. An alert of the key role's audience was raised or changed its state. */
+        StreamAlert: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "alert";
+            cursor: string;
+            seq?: number;
+            alert: components["schemas"]["Alert"];
+        };
+        /** @description Error body of a 409 answer; `current_revision` is set with REVISION_CHANGED (wave 5). */
+        RevisionConflict: components["schemas"]["Error"] & {
+            current_revision?: number;
+        };
+        /** @description Stop occurrence of a route pattern in travel order (domain.StopOccurrence). */
+        StopOccurrence: {
+            seq: number;
+            stop_id: string;
+            name: string;
+            pos: components["schemas"]["LatLon"];
+            /** @enum {string} */
+            pos_source: "PROVIDED" | "DERIVED_LINEAR_REF";
+            /** @description Distance from the line start */
+            dist_along_m?: number;
+            /** @description Planned arrival offset from the trip start */
+            planned_offset_s?: number;
+            is_checkpoint: boolean;
+            /** @description Bluetooth beacon of the stop. */
+            beacon_id?: string;
+        };
+        /**
+         * @description Route pattern of the plan (domain.RoutePattern): line geometry in
+         *     travel order and stop occurrences. A temporary scheme (wave 5) has
+         *     `valid_from` and `valid_to` and replaces `replaces_pattern_id` for
+         *     trips that start inside the interval.
+         */
+        RoutePattern: {
+            pattern_id: string;
+            route_number: string;
+            /** @enum {string} */
+            direction: "forward" | "reverse";
+            is_loop: boolean;
+            source_profile: string;
+            plan_version: string;
+            shape: components["schemas"]["LatLon"][];
+            stops: components["schemas"]["StopOccurrence"][];
+            /** @description Explicit end of the trip along the line */
+            end_along_m?: number;
+            /** Format: date-time */
+            valid_from?: string;
+            /** Format: date-time */
+            valid_to?: string;
+            replaces_pattern_id?: string;
+            reason?: string;
+            created_by?: string;
+        };
+        TrackPoint: {
+            event_id: string;
+            source_id: string;
+            /** Format: date-time */
+            event_time: string;
+            /** Format: date-time */
+            received_at: string;
+            pos: components["schemas"]["LatLon"] | null;
+            speed_mps?: number;
+            bearing_deg?: number;
+            accuracy_m?: number;
+            odometer_m?: number;
+            /** @enum {string} */
+            source_kind?: "gnss" | "dead_reckoning" | "wifi";
+            /** @description The point is evidence of position for this trip. */
+            usable: boolean;
+            /** @description Why the point is not evidence: a quality event type or flag, for example POSITION_SPIKE, GROSS_POSITION_ERROR, GNSS_INTERFERENCE, LOW_ACCURACY, FROZEN_POSITION, or AFTER_ARRIVAL for a point after the arrival at the end terminal (not evaluated); absent for a usable point. */
+            excluded?: string;
+            flags?: string[];
+            /** @description Distance to the pattern line */
+            distance_m?: number;
+            /** @description Position along the pattern line */
+            progress_m?: number;
+        };
+        TripTrack: {
+            trip_id: string;
+            tenant_id: string;
+            device_id?: string;
+            /** Format: date-time */
+            window_start: string;
+            /** Format: date-time */
+            window_end: string;
+            /** @description Revision the usable and excluded marks agree with; 0 - no revision. */
+            revision: number;
+            items: components["schemas"]["TrackPoint"][];
+        };
+        /**
+         * @description Points of a secondary device fill only gaps of the primary one longer than the policy observation_gap_s.
+         * @enum {string}
+         */
+        DeviceRole: "primary" | "secondary";
+        /**
+         * @description Device-to-vehicle binding with the validity interval [valid_from,
+         *     valid_to) (domain.DeviceBinding): an observation goes to the vehicle
+         *     its device is bound to at the observation's event time. Records are
+         *     only added; moving a tracker is a new binding that closes the old
+         *     one.
+         */
+        DeviceBinding: {
+            id: string;
+            tenant_id: string;
+            device_id: string;
+            vehicle_id: string;
+            role: components["schemas"]["DeviceRole"];
+            /** Format: date-time */
+            valid_from: string;
+            /**
+             * Format: date-time
+             * @description Absent - open-ended.
+             */
+            valid_to?: string;
+            reason?: string;
+            created_by: string;
+            /** Format: date-time */
+            created_at: string;
+        };
+        /**
+         * @description ORDER - the daily work order of the carrier; DISPATCHER and ENGINEER - a person; SUGGESTION - an accepted track-fit suggestion.
+         * @enum {string}
+         */
+        AssignmentSource: "ORDER" | "DISPATCHER" | "ENGINEER" | "SUGGESTION";
+        /**
+         * @description Vehicle assignment of a trip or a block for a service date
+         *     (domain.VehicleAssignment); exactly one of `trip_id` and `block_id`
+         *     is set. The latest record for the same trip or block replaces the
+         *     earlier one (`supersedes`). Customer decision 4: recorded before
+         *     the trip finished, the trip is recomputed automatically with the new
+         *     vehicle; recorded after, the trip gets `pending` with
+         *     ASSIGNMENT_AFTER_TRIP and a person starts the recompute, otherwise
+         *     the trip is not credited. Several vehicles on one route are assigned
+         *     by the daily work order; without an order the engine only suggests
+         *     a vehicle by track fit.
+         */
+        VehicleAssignment: {
+            id: string;
+            tenant_id: string;
+            /** Format: date */
+            service_date: string;
+            trip_id?: string;
+            block_id?: string;
+            vehicle_id: string;
+            /**
+             * Format: date-time
+             * @description From when the vehicle serves the trip or block; absent - from the start of the service day.
+             */
+            effective_from?: string;
+            source: components["schemas"]["AssignmentSource"];
+            reason: string;
+            created_by: string;
+            /** Format: date-time */
+            created_at: string;
+            supersedes?: string;
+        };
+        /** @description Exactly one of `trip_id` and `block_id`. `suggestion_id` accepts a track-fit suggestion (source SUGGESTION). */
+        AssignmentRequest: {
+            /** Format: date */
+            service_date: string;
+            trip_id?: string;
+            block_id?: string;
+            vehicle_id: string;
+            /** Format: date-time */
+            effective_from?: string;
+            reason: string;
+            suggestion_id?: string;
+        };
+        BindingRequest: {
+            device_id: string;
+            vehicle_id: string;
+            role: components["schemas"]["DeviceRole"];
+            /** Format: date-time */
+            valid_from: string;
+            /** Format: date-time */
+            valid_to?: string;
+            reason: string;
+        };
+        AssignmentList: {
+            /** Format: date */
+            service_date: string;
+            /** @description Assignments of the date */
+            items: components["schemas"]["VehicleAssignment"][];
+            /** @description Bindings in force on the service date. */
+            bindings: components["schemas"]["DeviceBinding"][];
+        };
+        AssignmentChange: {
+            assignment: components["schemas"]["VehicleAssignment"];
+            /** @description Trips recomputed automatically. */
+            revised: string[];
+            /** @description Trips that had finished before the assignment was recorded; a person starts their recompute. */
+            pending: string[];
+        };
+        BindingChange: {
+            binding: components["schemas"]["DeviceBinding"];
+            revised: string[];
+        };
+        /**
+         * @description Track-fit suggestion for a trip: a review item for the dispatcher,
+         *     never an automatic assignment while the policy assign_auto_accept
+         *     is off (default). `score` is the share of the trip's stop
+         *     occurrences visited in route order within the tolerance window,
+         *     provided at least 75 % of usable points between the first and the
+         *     last visit lie within the deviation threshold of the line (0
+         *     otherwise); a substitution needs 90 % and at least half of the
+         *     stops. Shown when `score` is at least the policy
+         *     assign_suggest_min_score (0.8) and `margin` at least
+         *     assign_suggest_min_margin (0.2). The score counts all stops of the
+         *     trip, so a trip in progress reaches it only near its end.
+         */
+        AssignmentSuggestion: {
+            id: string;
+            tenant_id: string;
+            /** Format: date */
+            service_date: string;
+            trip_id: string;
+            block_id?: string;
+            vehicle_id: string;
+            device_id: string;
+            /** @enum {string} */
+            code: "ASSIGNMENT_PENDING" | "SUBSTITUTION_SUSPECTED" | "DEVICE_ID_COLLISION";
+            score: number;
+            margin: number;
+            /** @description Vehicle assigned now (SUBSTITUTION_SUSPECTED). */
+            current_vehicle_id?: string;
+            note?: string;
+            /** Format: date-time */
+            created_at: string;
+        };
+        AssignmentSuggestionList: {
+            /** Format: date */
+            service_date: string;
+            items: components["schemas"]["AssignmentSuggestion"][];
+        };
+        /** @description Service dates [from, to] (at most 31 days) or `trip_ids`. `dry_run` is true unless false is given. */
+        ReEvaluationRequest: {
+            /** Format: date */
+            from?: string;
+            /** Format: date */
+            to?: string;
+            trip_ids?: string[];
+            /** @default true */
+            dry_run: boolean;
+            reason: string;
+        };
+        ReEvaluationChange: {
+            trip_id: string;
+            /** Format: date */
+            service_date: string;
+            from_revision: number;
+            /** @description Absent on a dry run. */
+            to_revision?: number;
+            from_result: components["schemas"]["Tri"];
+            to_result: components["schemas"]["Tri"];
+            from_reasons: string[];
+            to_reasons: string[];
+            from_policy_sha256: string;
+            from_algorithm_version: string;
+            /** @description A manual decision is in force; the result stays manual */
+            manual: boolean;
+        };
+        ReEvaluationResult: {
+            dry_run: boolean;
+            /** Format: date */
+            from?: string;
+            /** Format: date */
+            to?: string;
+            policy_id: string;
+            policy_version: number;
+            policy_sha256: string;
+            algorithm_version: string;
+            /** @description Final trips considered. */
+            trips: number;
+            unchanged: number;
+            changed: components["schemas"]["ReEvaluationChange"][];
+        };
+        /**
+         * @description Alert or review item for a person, one per condition: `id` is the
+         *     dedup key, a repeated condition updates `updated_at` and `count`.
+         *     TRIP_NOT_STARTED - no usable point of the assigned vehicle
+         *     no_show_after_s (300 s) after the planned start; NEEDS_NEW_DECISION -
+         *     the manual decision in force needs a new one; NO_ROUTE_MOVEMENT -
+         *     the track ran beside the route without movement along it;
+         *     LATE_DATA_PENDING and LATE_DATA_AFTER_HORIZON - stored late data
+         *     waits for a recompute; ASSIGNMENT_PENDING, ASSIGNMENT_AFTER_TRIP,
+         *     SUBSTITUTION_SUSPECTED and DEVICE_ID_COLLISION - vehicle assignment
+         *     needs a person; PLAN_MISSING - no plan for the service date;
+         *     CLOCK_SKEW, TZ_SUSPECT, GPS_WEEK_ROLLOVER, AXIS_SWAPPED and
+         *     SPEED_UNITS_SUSPECT - a source or device setting for the engineer.
+         */
+        Alert: {
+            id: string;
+            tenant_id: string;
+            /** @enum {string} */
+            code: "TRIP_NOT_STARTED" | "NEEDS_NEW_DECISION" | "NO_ROUTE_MOVEMENT" | "LATE_DATA_PENDING" | "LATE_DATA_AFTER_HORIZON" | "ASSIGNMENT_PENDING" | "ASSIGNMENT_AFTER_TRIP" | "SUBSTITUTION_SUSPECTED" | "DEVICE_ID_COLLISION" | "PLAN_MISSING" | "CLOCK_SKEW" | "TZ_SUSPECT" | "GPS_WEEK_ROLLOVER" | "AXIS_SWAPPED" | "SPEED_UNITS_SUSPECT";
+            /** @enum {string} */
+            audience: "dispatcher" | "engineer";
+            /** @enum {string} */
+            state: "NEW" | "ACK" | "RESOLVED";
+            /** @enum {string} */
+            priority: "HIGH" | "NORMAL";
+            trip_id?: string;
+            device_id?: string;
+            vehicle_id?: string;
+            /** Format: date */
+            service_date?: string;
+            event_ids?: string[];
+            /** Format: date-time */
+            raised_at: string;
+            /** Format: date-time */
+            updated_at: string;
+            acked_by?: string;
+            /** Format: date-time */
+            acked_at?: string;
+            /** Format: date-time */
+            resolved_at?: string;
+            count?: number;
+            /** @description Explanation for a person */
+            note?: string;
+        };
+        AlertPage: {
+            items: components["schemas"]["Alert"][];
+            /** @description Absent on the last page. */
+            next_cursor?: string;
+        };
     };
     responses: {
-        /** @description Malformed request (codes INVALID_JSON, INVALID_CSV, CSV_MISSING_COLUMN, EMPTY_BATCH, MISSING_SOURCE_ID, INVALID_PARAMETER, INVALID_CURSOR) */
+        /** @description Malformed request (codes INVALID_JSON, INVALID_CSV, CSV_MISSING_COLUMN, EMPTY_BATCH, MISSING_SOURCE_ID, INVALID_PARAMETER, INVALID_CURSOR, REASON_REQUIRED) */
         BadRequest: {
             headers: {
                 [name: string]: unknown;
@@ -1143,7 +2026,7 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
-        /** @description Unknown trip, vehicle, zone or manual decision (TRIP_NOT_FOUND, VEHICLE_NOT_FOUND, ZONE_NOT_FOUND, DECISION_NOT_FOUND) */
+        /** @description Unknown trip, vehicle, zone, manual decision, route pattern, alert, block or suggestion (TRIP_NOT_FOUND, VEHICLE_NOT_FOUND, ZONE_NOT_FOUND, DECISION_NOT_FOUND, PATTERN_NOT_FOUND, ALERT_NOT_FOUND, BLOCK_NOT_FOUND, SUGGESTION_NOT_FOUND) */
         NotFound: {
             headers: {
                 [name: string]: unknown;
@@ -1226,7 +2109,7 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
-        /** @description The operation is not performed by the server in its ingest mode (NOT_SUPPORTED) */
+        /** @description The operation is not performed by the server in its ingest mode, or its engine does not provide this capability (NOT_SUPPORTED) */
         NotSupported: {
             headers: {
                 [name: string]: unknown;
@@ -1244,9 +2127,55 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        /**
+         * @description The trip has no evaluated revision yet (TRIP_NOT_EVALUATED), or the
+         *     latest revision is not `expected_revision` (REVISION_CHANGED, wave
+         *     5, with `current_revision`; the decision is not taken).
+         */
+        DecisionConflict: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["RevisionConflict"];
+            };
+        };
+        /** @description The Idempotency-Key value was already used by this key for a request with another body (IDEMPOTENCY_KEY_REUSED, wave 5) */
+        IdempotencyKeyReused: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /**
+         * @description Role is not allowed (FORBIDDEN), or the trip is past the correction
+         *     horizon and only the engineer may recompute it
+         *     (RECOMPUTE_WINDOW_CLOSED, wave 5)
+         */
+        RecomputeForbidden: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
     };
     parameters: {
         TripId: string;
+        PatternId: components["schemas"]["Identifier"];
+        AlertId: string;
+        /** @description Service date (daily work order date) YYYY-MM-DD in the plan time zone; default - the current service date. */
+        ServiceDate: string;
+        /**
+         * @description Client-generated unique value of one user action (for example a
+         *     UUID), kept per API key for 24 hours. A repeated request with the
+         *     same value returns the first answer without a second change; the
+         *     same value with another body is 422 IDEMPOTENCY_KEY_REUSED.
+         */
+        IdempotencyKey: string;
     };
     requestBodies: never;
     headers: never;
@@ -1582,7 +2511,15 @@ export interface operations {
     decideTrip: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /**
+                 * @description Client-generated unique value of one user action (for example a
+                 *     UUID), kept per API key for 24 hours. A repeated request with the
+                 *     same value returns the first answer without a second change; the
+                 *     same value with another body is 422 IDEMPOTENCY_KEY_REUSED.
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
             path: {
                 tripId: components["parameters"]["TripId"];
             };
@@ -1607,7 +2544,8 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
-            409: components["responses"]["NotEvaluated"];
+            409: components["responses"]["DecisionConflict"];
+            422: components["responses"]["IdempotencyKeyReused"];
             429: components["responses"]["TooManyRequests"];
             500: components["responses"]["Internal"];
             503: components["responses"]["Timeout"];
@@ -1651,7 +2589,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["TripRecomputeRequest"];
+            };
+        };
         responses: {
             /** @description Recompute result */
             200: {
@@ -1664,7 +2606,7 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthenticated"];
-            403: components["responses"]["Forbidden"];
+            403: components["responses"]["RecomputeForbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["NotSupported"];
             429: components["responses"]["TooManyRequests"];
@@ -1823,7 +2765,7 @@ export interface operations {
             query?: {
                 from?: string;
                 to?: string;
-                action?: "decision.set" | "decision.revoke" | "zone.add" | "zone.remove" | "recompute.trip" | "recompute.range" | "history.reload" | "access.denied";
+                action?: components["schemas"]["AuditAction"];
                 trip_id?: string;
                 /** @description asc - oldest first; desc - newest first. */
                 order?: "asc" | "desc";
@@ -1888,7 +2830,8 @@ export interface operations {
         responses: {
             /**
              * @description Switching protocols. Messages: StreamSnapshot,
-             *     StreamPositionDelta, StreamTripRevised, StreamResumed.
+             *     StreamPositionDelta, StreamTripRevised, StreamTripPending,
+             *     StreamAlert, StreamResumed.
              */
             101: {
                 headers: {
@@ -1902,6 +2845,324 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             429: components["responses"]["TooManyRequests"];
             503: components["responses"]["StreamUnavailable"];
+        };
+    };
+    getPattern: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                patternId: components["parameters"]["PatternId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Route pattern */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutePattern"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            /** @description Unknown pattern (PATTERN_NOT_FOUND) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            409: components["responses"]["NotSupported"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Timeout"];
+        };
+    };
+    getTripTrack: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tripId: components["parameters"]["TripId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Trip track */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TripTrack"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["NotSupported"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Timeout"];
+        };
+    };
+    listAssignments: {
+        parameters: {
+            query?: {
+                /** @description Service date (daily work order date) YYYY-MM-DD in the plan time zone; default - the current service date. */
+                service_date?: components["parameters"]["ServiceDate"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Assignments and bindings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssignmentList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["NotSupported"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Timeout"];
+        };
+    };
+    assignVehicle: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description Client-generated unique value of one user action (for example a
+                 *     UUID), kept per API key for 24 hours. A repeated request with the
+                 *     same value returns the first answer without a second change; the
+                 *     same value with another body is 422 IDEMPOTENCY_KEY_REUSED.
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AssignmentRequest"];
+            };
+        };
+        responses: {
+            /** @description Stored assignment and affected trips */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssignmentChange"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            /** @description Unknown trip, block or suggestion of the service date (TRIP_NOT_FOUND, BLOCK_NOT_FOUND, SUGGESTION_NOT_FOUND) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            409: components["responses"]["NotSupported"];
+            422: components["responses"]["IdempotencyKeyReused"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Timeout"];
+        };
+    };
+    bindDevice: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BindingRequest"];
+            };
+        };
+        responses: {
+            /** @description Stored binding and trips with a new revision */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BindingChange"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["NotSupported"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Timeout"];
+        };
+    };
+    listAssignmentSuggestions: {
+        parameters: {
+            query?: {
+                /** @description Service date (daily work order date) YYYY-MM-DD in the plan time zone; default - the current service date. */
+                service_date?: components["parameters"]["ServiceDate"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Suggestions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssignmentSuggestionList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["NotSupported"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Timeout"];
+        };
+    };
+    reEvaluate: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description Client-generated unique value of one user action (for example a
+                 *     UUID), kept per API key for 24 hours. A repeated request with the
+                 *     same value returns the first answer without a second change; the
+                 *     same value with another body is 422 IDEMPOTENCY_KEY_REUSED.
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReEvaluationRequest"];
+            };
+        };
+        responses: {
+            /** @description Re-evaluation report */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReEvaluationResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["NotSupported"];
+            422: components["responses"]["IdempotencyKeyReused"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Timeout"];
+        };
+    };
+    listAlerts: {
+        parameters: {
+            query?: {
+                state?: "NEW" | "ACK" | "RESOLVED";
+                audience?: "dispatcher" | "engineer";
+                code?: string;
+                trip_id?: string;
+                limit?: number;
+                /** @description Opaque cursor from `next_cursor`; valid only with the same filter. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of alerts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlertPage"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["NotSupported"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Timeout"];
+        };
+    };
+    ackAlert: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                alertId: components["parameters"]["AlertId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Alert after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Alert"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            /** @description Unknown alert (ALERT_NOT_FOUND) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            409: components["responses"]["NotSupported"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["Internal"];
+            503: components["responses"]["Timeout"];
         };
     };
 }

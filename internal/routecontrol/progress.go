@@ -76,11 +76,13 @@ func newTrackParams(pol domain.Policy, length float64, planned time.Time, endAlo
 	return p
 }
 
-// trackNode - привязка одной точки в цепочке гипотезы.
+// trackNode - привязка одной точки в цепочке гипотезы: признак точки на
+// трассе и признак начатого к этой точке контроля прогресса.
 type trackNode struct {
-	prev *trackNode
-	loc  geo.Location
-	on   bool
+	prev    *trackNode
+	loc     geo.Location
+	on      bool
+	started bool
 }
 
 // hypothesis - гипотеза о прохождении трассы. До начала контроля прогресса
@@ -105,12 +107,14 @@ type hypothesis struct {
 
 // tracking - результат отслеживания прогресса: привязка каждой точки
 // (расстояние до участка трассы, допустимого по прогрессу, и положение вдоль
-// трассы), признак точки на трассе, индекс точки прибытия (-1 - прибытия не
-// было), признак начала контроля прогресса и наибольший подтверждённый
-// прогресс.
+// трассы), признак точки на трассе, признак начатого к точке контроля
+// прогресса (до него привязка - ко всей линии), индекс точки прибытия (-1 -
+// прибытия не было), признак начала контроля прогресса и наибольший
+// подтверждённый прогресс.
 type tracking struct {
 	locs      []geo.Location
 	on        []bool
+	ctl       []bool
 	arrival   int
 	started   bool
 	progressM float64
@@ -200,7 +204,7 @@ func (h *hypothesis) extend(line *geo.Polyline, pts []domain.Observation, glob [
 		if zone = withoutEndZone(zone, p); len(zone) > 0 {
 			out := make([]*hypothesis, 0, len(zone))
 			for _, c := range zone {
-				n := &hypothesis{started: true, s0: c.AlongM, s: c.AlongM, lastOn: i, lastNear: i, cost: h.cost, arrived: -1, node: &trackNode{prev: h.node, loc: c, on: true}}
+				n := &hypothesis{started: true, s0: c.AlongM, s: c.AlongM, lastOn: i, lastNear: i, cost: h.cost, arrived: -1, node: &trackNode{prev: h.node, loc: c, on: true, started: true}}
 				n.checkArrival(g, i, zoneM, p)
 				out = append(out, n)
 			}
@@ -230,11 +234,41 @@ func (h *hypothesis) extend(line *geo.Polyline, pts []domain.Observation, glob [
 	if a := h.arrivedInGap(pts, g, i, p); a != nil {
 		out = append(out, a)
 	}
+	if afterGap(pts, i, p) {
+		cands = append(cands, h.beyondWindow(line, pt, hi, p)...)
+	}
 	for _, c := range cands {
 		skipped := math.Max(0, c.AlongM-h.s-chord-chordSlackM)
-		n := &hypothesis{started: true, s0: h.s0, s: math.Max(h.s, c.AlongM), lastOn: i, lastNear: i, cost: h.cost + skipped, arrived: -1, node: &trackNode{prev: h.node, loc: c, on: true}}
+		n := &hypothesis{started: true, s0: h.s0, s: math.Max(h.s, c.AlongM), lastOn: i, lastNear: i, cost: h.cost + skipped, arrived: -1, node: &trackNode{prev: h.node, loc: c, on: true, started: true}}
 		n.checkArrival(g, i, hi, p)
 		out = append(out, n)
+	}
+	return out
+}
+
+// afterGap сообщает, что точке i предшествует разрыв наблюдений: шаг от
+// предыдущей точки длиннее ObservationGapS.
+func afterGap(pts []domain.Observation, i int, p trackParams) bool {
+	return i > 0 && p.gapS > 0 && pts[i].EventTime.Sub(pts[i-1].EventTime).Seconds() > p.gapS
+}
+
+// beyondWindow возвращает ветви линии не дальше порога от точки pt впереди
+// окна прогресса (дальше его верхней границы hi): после разрыва наблюдений
+// автобус мог оказаться дальше, чем позволяет VehicleMax x время, только
+// срезав участок трассы. Такая привязка дорога (цена - необъяснённый
+// пропуск длины) и выигрывает, только если следующие точки продолжают её;
+// переход через разрыв затем оценивает DetectTrace (sectionParams.classify):
+// пропуск участка SECTION_SKIPPED или ненаблюдённый участок.
+func (h *hypothesis) beyondWindow(line *geo.Polyline, pt domain.LatLon, hi float64, p trackParams) []geo.Location {
+	if hi >= p.length {
+		return nil
+	}
+	far, _ := line.Candidates(pt, hi, p.length, p.thr+distEpsM, mergeAlongM)
+	var out []geo.Location
+	for _, c := range far {
+		if c.AlongM > hi+mergeAlongM {
+			out = append(out, c)
+		}
 	}
 	return out
 }
@@ -245,19 +279,20 @@ func (h *hypothesis) extend(line *geo.Polyline, pts []domain.Observation, glob [
 // окна - ноль: автобус ещё у начальной конечной. Верхняя граница - прогресс
 // плюс допуск пропуска плюс хорда с запасом chordSlackM, если от последней
 // точки рядом с окном прогресса (lastNear) прошло не больше
-// ObservationGapS, иначе плюс VehicleMax x время от последней точки на
-// трассе: широкое окно открывают только разрыв наблюдений или долгий сход,
-// а не признание точек на трассе выбросами.
+// ObservationGapS, иначе плюс VehicleMax x время от этой же точки: широкое
+// окно открывают только разрыв наблюдений или долгий сход, а не признание
+// точек на трассе выбросами (гипотеза, отбросившая точки у входа в петлю,
+// не получает лишнего времени на её срез, route-03).
 func (h *hypothesis) window(pts []domain.Observation, i int, chord float64, p trackParams) (float64, float64) {
 	lo := h.s - p.backM
 	if h.s <= h.s0+p.skipM {
 		lo = 0
 	}
-	if p.gapS > 0 && pts[i].EventTime.Sub(pts[h.lastNear].EventTime).Seconds() <= p.gapS {
+	since := pts[i].EventTime.Sub(pts[h.lastNear].EventTime).Seconds()
+	if p.gapS > 0 && since <= p.gapS {
 		return lo, h.s + p.skipM + chord + chordSlackM
 	}
-	dt := math.Max(0, pts[i].EventTime.Sub(pts[h.lastOn].EventTime).Seconds())
-	return lo, h.s + p.skipM + p.vmaxMps*dt
+	return lo, h.s + p.skipM + p.vmaxMps*math.Max(0, since)
 }
 
 // departureZone возвращает длину зоны отправления от начала линии для
@@ -300,7 +335,7 @@ func (h *hypothesis) arrivedInGap(pts []domain.Observation, g geo.Location, i in
 // off возвращает продолжение начатой гипотезы точкой, не использованной для
 // прогресса; near - новое значение lastNear.
 func (h *hypothesis) off(loc geo.Location, attributed float64, near int) *hypothesis {
-	return &hypothesis{started: true, s0: h.s0, s: h.s, lastOn: h.lastOn, lastNear: near, cost: h.cost + offCostPerS*attributed, arrived: -1, node: &trackNode{prev: h.node, loc: loc, on: false}}
+	return &hypothesis{started: true, s0: h.s0, s: h.s, lastOn: h.lastOn, lastNear: near, cost: h.cost + offCostPerS*attributed, arrived: -1, node: &trackNode{prev: h.node, loc: loc, on: false, started: true}}
 }
 
 // checkArrival отмечает прибытие на конечную точку рейса; hi - верхняя
@@ -393,9 +428,10 @@ func (h *hypothesis) result() tracking {
 	}
 	t.locs = make([]geo.Location, count)
 	t.on = make([]bool, count)
+	t.ctl = make([]bool, count)
 	k := count - 1
 	for x := h.node; x != nil; x = x.prev {
-		t.locs[k], t.on[k] = x.loc, x.on
+		t.locs[k], t.on[k], t.ctl[k] = x.loc, x.on, x.started
 		k--
 	}
 	return t

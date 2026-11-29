@@ -21,8 +21,9 @@ func fullEvent(id string, typ domain.EventType) domain.Event {
 	}
 }
 
-// fullVerdict возвращает вердикт, у которого заданы все указатели и списки,
-// включая доказательные события.
+// fullVerdict возвращает вердикт, у которого заданы все указатели, списки и
+// карты, включая доказательные события и поля волны 5 (охват ручного
+// решения, состояние «нужно повторное решение», ожидающие данные).
 func fullVerdict() domain.Verdict {
 	planned, actual := t0, t0.Add(30*time.Second)
 	delta, dist, prev := 30, 12.5, 1
@@ -40,8 +41,19 @@ func fullVerdict() domain.Verdict {
 		Gaps:          []domain.Event{fullEvent("T1/gap/1", domain.EventObservationGap)},
 		Dwells:        []domain.Event{fullEvent("T1/dwell/1", domain.EventLongDwell)},
 		QualityEvents: []domain.Event{fullEvent("T1/spike/1", domain.EventPositionSpike)},
-		Manual:        &domain.ManualDecision{TripID: "T1", TenantID: "t", Result: domain.TriPass, Reason: "r", DecidedBy: "disp", DecidedAt: t0},
+		Manual: &domain.ManualDecision{TripID: "T1", TenantID: "t", Result: domain.TriPass, Reason: "r", DecidedBy: "disp", DecidedAt: t0,
+			Kind: domain.DecisionCredit, Scope: domain.EventScope{"T1/off/1": domain.EventOffRoute}, BaseRevision: 1,
+			BaseAutoResult: domain.TriFail, IdempotencyKey: "key-1"},
 		AutoResult:    domain.TriFail,
+		ServiceDate:   "2026-11-24",
+		PolicySHA256:  "p",
+		InputDigest:   "i",
+		CommittedAt:   t0,
+		Actor:         "disp",
+		FinishTrigger: domain.FinishPlannedEnd,
+		FinishedAt:    t0,
+		Pending:       domain.PendingData{Count: 1, Since: t0, NewestEventTime: t0, Reason: domain.ReasonLateDataPending},
+		NeedsDecision: domain.NeedsDecision{Since: t0, Events: domain.EventScope{"T1/off/2": domain.EventOffRoute}},
 	}
 }
 
@@ -70,6 +82,10 @@ func requireFilled(t *testing.T, path string, v reflect.Value) {
 		for i := 0; i < v.Len(); i++ {
 			requireFilled(t, path+"[]", v.Index(i))
 		}
+	case reflect.Map:
+		if v.Len() == 0 {
+			t.Errorf("%s is an empty map in the fixture", path)
+		}
 	case reflect.Struct:
 		for i := 0; i < v.NumField(); i++ {
 			requireFilled(t, path+"."+v.Type().Field(i).Name, v.Field(i))
@@ -78,7 +94,7 @@ func requireFilled(t *testing.T, path string, v reflect.Value) {
 }
 
 // requireNoAlias проверяет, что a и b равны по содержимому и не разделяют
-// ни одного указателя или массива списка.
+// ни одного указателя, массива списка или карты.
 func requireNoAlias(t *testing.T, path string, a, b reflect.Value) {
 	t.Helper()
 	if a.Type() == timeType {
@@ -107,6 +123,10 @@ func requireNoAlias(t *testing.T, path string, a, b reflect.Value) {
 		for i := 0; i < a.Len(); i++ {
 			requireNoAlias(t, path+"[]", a.Index(i), b.Index(i))
 		}
+	case reflect.Map:
+		if a.Len() > 0 && a.Pointer() == b.Pointer() {
+			t.Errorf("%s: map shared with the original", path)
+		}
 	case reflect.Struct:
 		for i := 0; i < a.NumField(); i++ {
 			requireNoAlias(t, path+"."+a.Type().Field(i).Name, a.Field(i), b.Field(i))
@@ -114,10 +134,11 @@ func requireNoAlias(t *testing.T, path string, a, b reflect.Value) {
 	}
 }
 
-// TestCloneVerdictDeep проверяет, что CloneVerdict копирует каждый указатель
-// и список вердикта, включая Gaps, Dwells и QualityEvents, и сохраняет
-// содержимое; фикстура заполняет все поля, поэтому новое поле вердикта без
-// копирования обнаруживается этим тестом.
+// TestCloneVerdictDeep проверяет, что CloneVerdict копирует каждый
+// указатель, список и карту вердикта, включая Gaps, Dwells, QualityEvents,
+// охват ручного решения и события NeedsDecision (правило 1.1 контракта
+// волны 5), и сохраняет содержимое; фикстура заполняет все поля, поэтому
+// новое поле вердикта без копирования обнаруживается этим тестом.
 func TestCloneVerdictDeep(t *testing.T) {
 	v := fullVerdict()
 	requireFilled(t, "Verdict", reflect.ValueOf(v))
@@ -126,6 +147,11 @@ func TestCloneVerdictDeep(t *testing.T) {
 		t.Fatal("clone differs from the original")
 	}
 	requireNoAlias(t, "Verdict", reflect.ValueOf(v), reflect.ValueOf(c))
+	c.Manual.Scope["T1/off/9"] = domain.EventOffRoute
+	c.NeedsDecision.Events["T1/off/9"] = domain.EventOffRoute
+	if len(v.Manual.Scope) != 1 || len(v.NeedsDecision.Events) != 1 {
+		t.Fatalf("maps shared through the clone: scope %v events %v", v.Manual.Scope, v.NeedsDecision.Events)
+	}
 	empty := CloneVerdict(domain.Verdict{Gaps: []domain.Event{}})
 	if empty.Gaps == nil || len(empty.Gaps) != 0 || empty.Dwells != nil || empty.QualityEvents != nil {
 		t.Fatalf("nil and empty lists must keep their form: %+v", empty)

@@ -13,9 +13,10 @@ import (
 // необработанную сырую телематику (темы tel.v1.>, файловое хранилище,
 // WorkQueuePolicy: подтверждённое или завершённое потребителем полосы
 // сообщение удаляется из потока, сырые байты уже сохранены в
-// raw_telemetry; RawMaxAge и RawMaxBytes ограничивают только очередь
-// необработанных сообщений, DiscardNew: при заполнении новые публикации
-// отклоняются, а не вытесняют необработанные сообщения); DeadStream -
+// raw_telemetry; RawMaxAge (0 - без срока) и RawMaxBytes ограничивают
+// только очередь необработанных сообщений, DiscardNew: при заполнении
+// новые публикации отклоняются, а не вытесняют необработанные сообщения;
+// DeadMaxAge и EventMaxAge 0 - без срока); DeadStream -
 // мёртвые письма (dlq.v1.>); EventStream - уведомления outbox (evt.v1.>,
 // DiscardOld: источник истины - outbox в базе). DuplicateWindow - окно
 // устранения повторов по Nats-Msg-Id. ConsumerPrefix - префикс имён
@@ -39,8 +40,14 @@ type Topology struct {
 }
 
 // DefaultTopology возвращает стартовые настройки стенда (не измеренные):
-// один узел (R=1), сырьё 7 суток и до 8 ГиБ, мёртвые письма 30 суток,
-// события 24 часа, окно повторов 2 минуты, AckWait 30 с, MaxAckPending 8192.
+// один узел (R=1), сырьё до 8 ГиБ без срока хранения, мёртвые письма 365
+// суток, события 24 часа, окно повторов 2 минуты, AckWait 30 с,
+// MaxAckPending 8192. Необработанное сырьё не удаляется по возрасту
+// (stream-20: остановленный на 8 суток рабочий процесс не теряет ни одного
+// сообщения): обработанные сообщения уходят из потока по WorkQueuePolicy,
+// а объём ограничивает MaxBytes с DiscardNew. Мёртвые письма - сырьё
+// сообщений, которые не дошли до базы, поэтому хранятся не меньше срока
+// хранения треков (настройка хранилища, по умолчанию год; 0 - без срока).
 func DefaultTopology() Topology {
 	return Topology{
 		RawStream:       "TRANSIT_RAW",
@@ -48,9 +55,9 @@ func DefaultTopology() Topology {
 		EventStream:     "TRANSIT_EVENTS",
 		ConsumerPrefix:  "transit-ingest",
 		Replicas:        1,
-		RawMaxAge:       7 * 24 * time.Hour,
+		RawMaxAge:       0,
 		RawMaxBytes:     8 << 30,
-		DeadMaxAge:      30 * 24 * time.Hour,
+		DeadMaxAge:      365 * 24 * time.Hour,
 		EventMaxAge:     24 * time.Hour,
 		DuplicateWindow: 2 * time.Minute,
 		AckWait:         30 * time.Second,

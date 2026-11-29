@@ -159,45 +159,94 @@ func EventID(n ports.Notification) string {
 	return n.Kind + ":" + n.TenantID + ":" + n.TripID + ":" + strconv.FormatInt(n.Version, 10)
 }
 
+// ErrRejected оборачивает ошибку публикации уведомления, вызванную самим
+// сообщением: payload не разбирается или в нём нет рейса (ErrMessage),
+// тема недопустима (ErrSubject) или брокер отклонил сообщение навсегда
+// (больше предела сообщения, отказ проверки потока). Повтор такого
+// сообщения не поможет, поэтому ретранслятор outbox переводит его в
+// мёртвые письма, а остальные сообщения публикует дальше.
+var ErrRejected = errors.New("bus: message rejected permanently")
+
 // PublishNotifications публикует уведомления outbox payloads (JSON
 // ports.Notification) в поток событий: тема EventSubject по арендатору и
-// виду, Nats-Msg-Id = EventID. Возвращает ошибку, если хотя бы одно
-// уведомление не подтверждено брокером; тогда ретранслятор не отмечает
-// строки outbox и повторит их (повтор отбрасывается брокером в окне
-// DuplicateWindow и получателями по EventID). ErrMessage - payload не
-// разбирается или в нём нет рейса.
+// виду, Nats-Msg-Id = EventID. Возвращает первую ошибку
+// PublishNotificationsEach (nil - брокер подтвердил все уведомления); тогда
+// ретранслятор не отмечает строки outbox и повторит их (повтор
+// отбрасывается брокером в окне DuplicateWindow и получателями по
+// EventID).
 func PublishNotifications(ctx context.Context, js jetstream.JetStream, payloads [][]byte) error {
-	futures := make([]jetstream.PubAckFuture, 0, len(payloads))
+	for _, err := range PublishNotificationsEach(ctx, js, payloads) {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// PublishNotificationsEach публикует уведомления payloads асинхронно и
+// возвращает результат каждого по порядку: nil - брокер подтвердил;
+// ошибка, оборачивающая ErrRejected, - сообщение отклонено навсегда
+// (payload не разбирается или без рейса, недопустимая тема, предел
+// сообщения); иначе временная ошибка (нет подтверждения до отмены ctx,
+// брокер недоступен), после которой сообщение публикуется снова. Ожидание
+// подтверждений ограничено ctx: вызывающий задаёт срок.
+func PublishNotificationsEach(ctx context.Context, js jetstream.JetStream, payloads [][]byte) []error {
+	errs := make([]error, len(payloads))
+	futures := make([]jetstream.PubAckFuture, len(payloads))
 	for i, raw := range payloads {
 		var n ports.Notification
 		if err := json.Unmarshal(raw, &n); err != nil {
-			return fmt.Errorf("%w: notification %d: %v", ErrMessage, i, err)
+			errs[i] = fmt.Errorf("%w: %w: notification %d: %v", ErrRejected, ErrMessage, i, err)
+			continue
 		}
 		if n.TripID == "" {
-			return fmt.Errorf("%w: notification %d has no trip", ErrMessage, i)
+			errs[i] = fmt.Errorf("%w: %w: notification %d has no trip", ErrRejected, ErrMessage, i)
+			continue
 		}
 		subject, err := EventSubject(n.TenantID, n.Kind)
 		if err != nil {
-			return fmt.Errorf("notification %d: %w", i, err)
+			errs[i] = fmt.Errorf("%w: notification %d: %w", ErrRejected, i, err)
+			continue
 		}
 		m := nats.NewMsg(subject)
 		m.Data = raw
 		f, err := js.PublishMsgAsync(m, jetstream.WithMsgID(EventID(n)))
 		if err != nil {
-			return fmt.Errorf("bus: publish notification: %w", err)
+			errs[i] = publishError(err)
+			continue
 		}
-		futures = append(futures, f)
+		futures[i] = f
 	}
-	for _, f := range futures {
+	for i, f := range futures {
+		if f == nil {
+			continue
+		}
+		select {
+		case <-f.Ok():
+			continue
+		case err := <-f.Err():
+			errs[i] = publishError(err)
+			continue
+		default:
+		}
 		select {
 		case <-f.Ok():
 		case err := <-f.Err():
-			return fmt.Errorf("bus: notification ack: %w", err)
+			errs[i] = publishError(err)
 		case <-ctx.Done():
-			return ctx.Err()
+			errs[i] = fmt.Errorf("bus: notification ack: %w", ctx.Err())
 		}
 	}
-	return nil
+	return errs
+}
+
+// publishError оборачивает ошибку публикации уведомления: отказ брокера,
+// который не исчезнет при повторе, - в ErrRejected.
+func publishError(err error) error {
+	if permanentPublish(err) {
+		return fmt.Errorf("%w: publish notification: %w", ErrRejected, err)
+	}
+	return fmt.Errorf("bus: publish notification: %w", err)
 }
 
 // Feed - подписка экземпляра API на уведомления trip.revised из потока

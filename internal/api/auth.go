@@ -25,38 +25,55 @@ const QueryAPIKey = "api_key"
 // permission - действие, на которое проверяется роль ключа.
 type permission string
 
-// Действия API: чтение рейсов, ТС, потерь связи и потока изменений; сводка
-// рейсов за дату; приём телематики и посещений маяков (для инженера - в
-// том числе загрузка поздней истории); завершение рейсов по плановому
-// времени; ручное решение по рейсу; зоны помех; пересчёт по сохранённой
-// истории; разбор наблюдений, не назначенных рейсам; журнал аудита;
-// сведения о собственном ключе.
+// Действия API: чтение рейсов, ТС, потерь связи, карты доказательств,
+// наряда и потока изменений; сводка рейсов за дату; приём телематики и
+// посещений маяков (для инженера - в том числе загрузка поздней истории);
+// завершение рейсов по плановому времени; ручное решение по рейсу; зоны
+// помех; пересчёт одного рейса по сохранённой истории (permRecompute) и
+// пересчёт интервала (permRecomputeRange); назначение ТС рейсу или выходу
+// и предложения по совпадению трека (permAssign); привязка устройства к ТС
+// (permBind); переоценка окончательных вердиктов по новой политике
+// (permReevaluate); оповещения и их подтверждение (permAlerts); разбор
+// наблюдений, не назначенных рейсам; журнал аудита; сведения о
+// собственном ключе.
 const (
-	permRead      permission = "read"
-	permSummary   permission = "summary"
-	permIngest    permission = "ingest"
-	permAdvance   permission = "advance"
-	permDecide    permission = "decide"
-	permZones     permission = "zones"
-	permRecompute permission = "recompute"
-	permReview    permission = "review"
-	permAudit     permission = "audit"
-	permSelf      permission = "self"
+	permRead           permission = "read"
+	permSummary        permission = "summary"
+	permIngest         permission = "ingest"
+	permAdvance        permission = "advance"
+	permDecide         permission = "decide"
+	permZones          permission = "zones"
+	permRecompute      permission = "recompute"
+	permRecomputeRange permission = "recompute_range"
+	permAssign         permission = "assign"
+	permBind           permission = "bind"
+	permReevaluate     permission = "reevaluate"
+	permAlerts         permission = "alerts"
+	permReview         permission = "review"
+	permAudit          permission = "audit"
+	permSelf           permission = "self"
 )
 
 // rolePermissions - матрица разрешений ролей (решения заказчика,
 // 28.11.2026): диспетчер (он же контролёр) читает, принимает ручное
-// решение, ведёт зоны помех и завершает рейсы; руководитель (и
-// представитель администрации) только смотрит сводку и рейсы; инженер
-// данных читает, загружает позднюю историю, пересчитывает и разбирает
-// очередь; источник телематики только передаёт данные своего источника.
-// Роль viewer - прежнее имя роли руководителя. Отсутствующая пара роль -
-// действие означает запрет.
+// решение, ведёт зоны помех, завершает рейсы, пересчитывает один рейс
+// (решения заказчика 2 и 4: поздние данные и подмена ТС после рейса),
+// назначает ТС и разбирает свои оповещения; руководитель (и представитель
+// администрации) только смотрит сводку и рейсы; инженер данных читает,
+// загружает позднюю историю, пересчитывает рейс и интервал, назначает ТС,
+// привязывает устройства, переоценивает окончательные вердикты по новой
+// политике, разбирает очередь и свои оповещения; источник телематики только
+// передаёт данные своего источника. Этапы пересчёта (после горизонта
+// исправлений - только инженер с причиной) проверяет ядро. Роль viewer -
+// прежнее имя роли руководителя. Отсутствующая пара роль - действие
+// означает запрет.
 var rolePermissions = map[Role]map[permission]bool{
-	RoleManager:    {permRead: true, permSummary: true, permSelf: true},
-	RoleDispatcher: {permRead: true, permSummary: true, permAdvance: true, permDecide: true, permZones: true, permAudit: true, permSelf: true},
-	RoleEngineer:   {permRead: true, permIngest: true, permRecompute: true, permReview: true, permAudit: true, permSelf: true},
-	RoleIngest:     {permIngest: true, permSelf: true},
+	RoleManager: {permRead: true, permSummary: true, permSelf: true},
+	RoleDispatcher: {permRead: true, permSummary: true, permAdvance: true, permDecide: true, permZones: true, permAudit: true, permSelf: true,
+		permRecompute: true, permAssign: true, permAlerts: true},
+	RoleEngineer: {permRead: true, permIngest: true, permRecompute: true, permReview: true, permAudit: true, permSelf: true,
+		permRecomputeRange: true, permAssign: true, permBind: true, permReevaluate: true, permAlerts: true},
+	RoleIngest: {permIngest: true, permSelf: true},
 }
 
 // canonical возвращает основное имя роли: viewer - руководитель (manager).
@@ -220,7 +237,7 @@ func (s *server) require(p permission) func(http.Handler) http.Handler {
 				if ok {
 					s.denied(r, k, "role "+string(k.Role.canonical())+" lacks permission "+string(p))
 				}
-				writeError(w, http.StatusForbidden, CodeForbidden, fmt.Sprintf("role %q is not allowed to %s", k.Role, p))
+				writeError(w, http.StatusForbidden, CodeForbidden, fmt.Sprintf("роли %q не разрешено действие %s", k.Role, p))
 				return
 			}
 			next.ServeHTTP(w, r)

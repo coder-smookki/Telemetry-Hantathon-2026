@@ -35,9 +35,12 @@ type report struct {
 	Stops      *qa.StopReport `json:"stops"`
 }
 
-// inputs - пути входных и выходных файлов команды.
+// inputs - пути входных и выходных файлов команды и режим подтверждения
+// схода базового контроля и ядра (confirm; пусто - режим политики по
+// умолчанию OBSERVED_SPAN).
 type inputs struct {
 	truth, truthStops, observed, detected, plan, detectedOut, out string
+	confirm                                                       domain.TraceConfirmMode
 }
 
 func main() {
@@ -56,7 +59,14 @@ func main() {
 	reportIoU := flag.String("report-iou", "0.3,0.5", "пороги IoU сводки через запятую")
 	trips := flag.Int("trips", 0, "число рейсов для нормировки ложных срабатываний; 0 - по истине")
 	minDuration := flag.Float64("min-duration", 0, "минимальная длительность истинного схода, с: более короткий пропуск не считается FN")
+	confirm := flag.String("confirm-mode", "", "режим подтверждения схода: OBSERVED_SPAN (по умолчанию) или ESTIMATED_DURATION (по оценке длительности)")
 	flag.Parse()
+	switch m := domain.TraceConfirmMode(*confirm); m {
+	case "", domain.ConfirmObservedSpan, domain.ConfirmEstimatedDuration:
+		in.confirm = m
+	default:
+		log.Fatalf("flag -confirm-mode: %q is not OBSERVED_SPAN or ESTIMATED_DURATION", *confirm)
+	}
 	taus, err := parseIoU(*reportIoU)
 	if err != nil {
 		log.Fatal(err)
@@ -145,6 +155,9 @@ func run(in inputs, threshold float64, hold int, useEngine bool, cfg qa.Config) 
 		}
 		pol := domain.DefaultPolicy("sim-qa", threshold)
 		pol.TraceHoldS = hold
+		if in.confirm != "" {
+			pol.TraceConfirmMode = in.confirm
+		}
 		stopCfg = qa.StopConfig{EarlyToleranceS: pol.EarlyToleranceS, LateToleranceS: pol.LateToleranceS}
 		var doc any
 		if useEngine {

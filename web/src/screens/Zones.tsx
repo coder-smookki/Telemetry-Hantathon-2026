@@ -3,7 +3,8 @@
  * причиной. Центр задаётся щелчком по карте или вводом координат, радиус -
  * числом; список зон с удалением после подтверждения. Сервер исключает
  * точки ГЛОНАСС/GPS внутри зоны и её интервала из доказательств схода, а
- * затронутые рейсы передаёт на решение диспетчера.
+ * затронутые рейсы передаёт на решение диспетчера. Итоги действий -
+ * всплывающие уведомления, подсказки к полям - у полей формы.
  */
 import { useMemo, useState, type SyntheticEvent } from 'react';
 import { actionErrorMessage, validLatLon } from '../api/client';
@@ -12,7 +13,8 @@ import { useLive, useSession } from '../app/context';
 import { useAsync } from '../app/useAsync';
 import { Icon } from '../components/Icon';
 import { MapCanvas, type MapMarker, type PolygonLayer } from '../components/MapCanvas';
-import { ActionStatus, Card, Dialog, Empty, ErrorState, Loading, PageHeader, Tag } from '../components/ui';
+import { useToast } from '../components/Toasts';
+import { Card, Dialog, Empty, ErrorState, Loading, PageHeader, Tag } from '../components/ui';
 import { formatDateTime, formatDistance } from '../domain/format';
 import { toLngLat } from '../domain/geometry';
 import { ZONE_REASONS, circlePolygon, emptyZoneForm, suggestionForm, validateZone, zoneInput, zoneKindLabel, zoneState, zoneStateLabel, type ZoneErrors, type ZoneForm } from '../domain/zones';
@@ -22,14 +24,13 @@ import { sortedFleet } from '../live/store';
 export function ZonesScreen() {
   const { client, signOut } = useSession();
   const { state, now } = useLive();
+  const notify = useToast();
   const zones = useAsync('zones', (signal) => client.zones(signal));
   const [form, setForm] = useState<ZoneForm>(() => emptyZoneForm(Date.now()));
   const [errors, setErrors] = useState<ZoneErrors>({});
   const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<{ tone: 'pass' | 'fail'; text: string } | null>(null);
   const [toDelete, setToDelete] = useState<InterferenceZone | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
   const list = useMemo(() => [...(zones.data?.items ?? [])].sort((a, b) => b.from.localeCompare(a.from)), [zones.data]);
   const suggestions = zones.data?.suggestions ?? [];
   const draftLat = Number(form.lat.replace(',', '.'));
@@ -59,13 +60,12 @@ export function ZonesScreen() {
   };
   const adopt = (x: ZoneSuggestion) => {
     set(suggestionForm(x));
-    setStatus({ tone: 'pass', text: 'Предложение перенесено в форму: проверьте круг на карте и интервал, затем создайте зону.' });
+    notify.info('Предложение перенесено в форму', { text: 'Проверьте круг на карте и интервал, затем создайте зону.' });
   };
   const submit = (ev: SyntheticEvent) => {
     ev.preventDefault();
     const found = validateZone(form);
     setErrors(found);
-    setStatus(null);
     if (Object.keys(found).length > 0) {
       return;
     }
@@ -73,13 +73,13 @@ export function ZonesScreen() {
     client.createZone(zoneInput(form)).then(
       () => {
         setBusy(false);
-        setStatus({ tone: 'pass', text: 'Зона помех создана. Затронутые рейсы будут пересчитаны сервером.' });
+        notify.success('Зона помех создана', { text: 'Затронутые рейсы будут пересчитаны сервером.' });
         setForm(emptyZoneForm(Date.now()));
         zones.reload();
       },
       (err: unknown) => {
         setBusy(false);
-        setStatus({ tone: 'fail', text: actionErrorMessage(err) });
+        notify.error('Зона помех не создана', { text: actionErrorMessage(err) });
       },
     );
   };
@@ -87,18 +87,18 @@ export function ZonesScreen() {
     if (!toDelete) {
       return;
     }
+    const reason = toDelete.reason;
     setDeleting(true);
-    setDeleteError(null);
     client.deleteZone(toDelete.id).then(
       () => {
         setDeleting(false);
         setToDelete(null);
-        setStatus({ tone: 'pass', text: 'Зона помех удалена.' });
+        notify.success('Зона помех удалена', { text: `«${reason}»: сервер пересчитает затронутые рейсы.` });
         zones.reload();
       },
       (err: unknown) => {
         setDeleting(false);
-        setDeleteError(actionErrorMessage(err));
+        notify.error('Зона помех не удалена', { text: actionErrorMessage(err) });
       },
     );
   };
@@ -247,7 +247,6 @@ export function ZonesScreen() {
               <Icon name="zone" size={18} />
               {busy ? 'Сохраняем...' : 'Создать зону'}
             </button>
-            <ActionStatus status={status} />
           </form>
         </Card>
       </div>
@@ -289,7 +288,7 @@ export function ZonesScreen() {
         {zones.data && list.length === 0 ? <Empty title="Зон нет" text="Создайте зону, если в районе глушат или подменяют ГЛОНАСС/GPS." icon="check" /> : null}
         {list.length > 0 ? (
           <div className="table-wrap">
-            <table className="table">
+            <table className="table table--stack">
               <caption className="sr-only">Зоны помех</caption>
               <thead>
                 <tr>
@@ -312,16 +311,16 @@ export function ZonesScreen() {
                         {z.reason}
                         <span className="cell-sub">{zoneKindLabel(z.kind)}</span>
                       </th>
-                      <td>
+                      <td data-label="Состояние">
                         <Tag tone={st === 'active' ? 'fail' : st === 'upcoming' ? 'warn' : 'neutral'}>{zoneStateLabel(st)}</Tag>
                       </td>
-                      <td>
+                      <td data-label="Интервал">
                         {formatDateTime(z.from)} - {formatDateTime(z.to)}
                       </td>
-                      <td>
+                      <td data-label="Центр и радиус">
                         {z.center.lat.toFixed(4)}, {z.center.lon.toFixed(4)}, {formatDistance(z.radius_m)}
                       </td>
-                      <td>
+                      <td data-label="Создал">
                         {z.created_by === 'auto' ? 'система' : z.created_by || 'нет данных'}
                         <span className="cell-sub">{formatDateTime(z.created_at)}</span>
                       </td>
@@ -330,7 +329,6 @@ export function ZonesScreen() {
                           type="button"
                           className="btn btn--outline btn--sm"
                           onClick={() => {
-                            setDeleteError(null);
                             setToDelete(z);
                           }}
                         >
@@ -354,12 +352,6 @@ export function ZonesScreen() {
       >
         <div className="dialog__body">
           <p>Зона «{toDelete?.reason}» перестанет действовать; сервер пересчитает затронутые рейсы. Удаление попадёт в журнал действий.</p>
-          {deleteError ? (
-            <p className="field__error" role="alert">
-              <Icon name="alert" size={16} />
-              {deleteError}
-            </p>
-          ) : null}
           <div className="dialog__actions">
             <button
               type="button"

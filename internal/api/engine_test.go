@@ -110,7 +110,8 @@ func readStream(t *testing.T, c *websocket.Conn, stop func(streamMsg, []byte) bo
 }
 
 // TestEngineTenantIsolationEndToEnd проверяет связку API и настоящего ядра:
-// два арендатора передают точки одного device_id; ключ арендатора без плана
+// два арендатора передают точки одного device_id ключами живого потока
+// своих источников; ключ арендатора без плана
 // не видит рейс плана ни в REST, ни в потоке, получает только свои
 // position.delta и свои записи разбора; карточка рейса несёт арендатора,
 // ТС и доказательные списки; переход в Stale по шагу ядра доходит до
@@ -145,10 +146,10 @@ func TestEngineTenantIsolationEndToEnd(t *testing.T) {
 	}
 	h := srv.routes()
 	start := testNow.Add(time.Hour)
-	if rec := do(t, h, http.MethodPost, "/api/v1/telemetry?source_id=src-a", keyEngineer, MediaJSON, pointsJSON(start, 5, "a")); rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"revised":["T1"]`) {
+	if rec := do(t, h, http.MethodPost, "/api/v1/telemetry?source_id=src-a", keyIngestA, MediaJSON, pointsJSON(start, 5, "a")); rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"revised":["T1"]`) {
 		t.Fatalf("t1 ingest %d %s", rec.Code, rec.Body)
 	}
-	if rec := do(t, h, http.MethodPost, "/api/v1/telemetry?source_id=src-b", keyEngineerB, MediaJSON, pointsJSON(start, 5, "b")); rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"accepted":5`) || !strings.Contains(rec.Body.String(), `"revised":[]`) {
+	if rec := do(t, h, http.MethodPost, "/api/v1/telemetry?source_id=src-b", keyIngestB, MediaJSON, pointsJSON(start, 5, "b")); rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"accepted":5`) || !strings.Contains(rec.Body.String(), `"revised":[]`) {
 		t.Fatalf("t2 ingest %d %s", rec.Code, rec.Body)
 	}
 	got1 := readStream(t, c1, func(m streamMsg, _ []byte) bool { return m.Type == KindTripRevised })

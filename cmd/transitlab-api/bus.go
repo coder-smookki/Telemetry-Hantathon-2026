@@ -59,12 +59,12 @@ func (b busEngine) Advance(context.Context, time.Time) ([]string, error) {
 	return nil, errBusAdvance
 }
 
-// errBusRecompute возвращается пересчётом по запросу и изменением зон помех
-// в режиме брокера: пересчёт ведёт рабочий процесс приёма, ядро чтения этого
-// процесса не знает завершённых рейсов и зафиксировало бы конкурирующие
-// ревизии. Ручное решение в этом режиме выполняется: его ревизия строится
-// из последней ревизии через compare-and-swap, и пересчёт рабочего процесса
-// сохраняет решение.
+// errBusRecompute возвращается пересчётом по запросу, переоценкой,
+// назначением ТС и изменением зон помех в режиме брокера: пересчёт ведёт
+// рабочий процесс приёма, ядро чтения этого процесса не знает завершённых
+// рейсов и зафиксировало бы конкурирующие ревизии. Ручное решение в этом
+// режиме выполняется: его ревизия строится из последней ревизии через
+// compare-and-swap, и пересчёт рабочего процесса сохраняет решение.
 var errBusRecompute = fmt.Errorf("%w: recomputes and interference zones are handled by transitlab-ingest in bus mode", ports.ErrNotSupported)
 
 // RecomputeTrip не выполняется в режиме брокера и возвращает errBusRecompute.
@@ -85,6 +85,99 @@ func (b busEngine) AddZone(context.Context, domain.InterferenceZone, ports.Actor
 // RemoveZone не выполняется в режиме брокера и возвращает errBusRecompute.
 func (b busEngine) RemoveZone(context.Context, string, string, ports.Actor) (domain.InterferenceZone, []string, error) {
 	return domain.InterferenceZone{}, nil, errBusRecompute
+}
+
+// errBusWorkerState возвращается возможностями волны 5, состояние которых в
+// режиме брокера живёт в ядре рабочего процесса приёма (оповещения и
+// оценки часов устройств формируются при приёме): ядро чтения этого
+// процесса их не видит, и пустой ответ выдал бы себя за «проблем нет».
+var errBusWorkerState = fmt.Errorf("%w: alerts and device clock estimates are kept by transitlab-ingest in bus mode", ports.ErrNotSupported)
+
+// errBusCapability возвращается возможностью волны 5, которую ядро чтения
+// не реализует.
+var errBusCapability = fmt.Errorf("%w: the engine does not provide this capability", ports.ErrNotSupported)
+
+var (
+	_ ports.MapReader         = busEngine{}
+	_ ports.Assigner          = busEngine{}
+	_ ports.TripRecomputer    = busEngine{}
+	_ ports.ReEvaluator       = busEngine{}
+	_ ports.AlertSource       = busEngine{}
+	_ ports.ClockOffsetReader = busEngine{}
+)
+
+// Pattern передаёт чтение варианта маршрута ядру чтения (план общий).
+func (b busEngine) Pattern(ctx context.Context, tenantID, patternID string) (domain.RoutePattern, bool, error) {
+	if r, ok := b.Engine.(ports.MapReader); ok {
+		return r.Pattern(ctx, tenantID, patternID)
+	}
+	return domain.RoutePattern{}, false, errBusCapability
+}
+
+// Track передаёт чтение трека рейса ядру чтения: история наблюдений общая
+// (PostgreSQL рабочего процесса приёма).
+func (b busEngine) Track(ctx context.Context, tenantID, tripID string) (ports.TripTrack, bool, error) {
+	if r, ok := b.Engine.(ports.MapReader); ok {
+		return r.Track(ctx, tenantID, tripID)
+	}
+	return ports.TripTrack{}, false, errBusCapability
+}
+
+// Assignments передаёт чтение наряда ядру чтения: наряд хранится в общей
+// базе.
+func (b busEngine) Assignments(ctx context.Context, tenantID, serviceDate string) (ports.AssignmentList, error) {
+	if a, ok := b.Engine.(ports.Assigner); ok {
+		return a.Assignments(ctx, tenantID, serviceDate)
+	}
+	return ports.AssignmentList{}, errBusCapability
+}
+
+// AssignmentSuggestions передаёт расчёт предложений ТС ядру чтения:
+// предложения считаются по общей истории и на вердикты не влияют.
+func (b busEngine) AssignmentSuggestions(ctx context.Context, tenantID, serviceDate string) ([]domain.AssignmentSuggestion, error) {
+	if a, ok := b.Engine.(ports.Assigner); ok {
+		return a.AssignmentSuggestions(ctx, tenantID, serviceDate)
+	}
+	return nil, errBusCapability
+}
+
+// Assign не выполняется в режиме брокера и возвращает errBusRecompute:
+// назначение пересчитывает рейсы, а пересчёт ведёт рабочий процесс приёма
+// (наряд загружает transitlab-ingest -order).
+func (b busEngine) Assign(context.Context, domain.VehicleAssignment, ports.Actor) (ports.AssignmentChange, error) {
+	return ports.AssignmentChange{}, errBusRecompute
+}
+
+// Bind не выполняется в режиме брокера и возвращает errBusRecompute.
+func (b busEngine) Bind(context.Context, domain.DeviceBinding, ports.Actor) (ports.BindingChange, error) {
+	return ports.BindingChange{}, errBusRecompute
+}
+
+// RecomputeTripAs не выполняется в режиме брокера и возвращает
+// errBusRecompute (ports.TripRecomputer: ErrNotSupported в режиме шины).
+func (b busEngine) RecomputeTripAs(context.Context, ports.TripRecomputeRequest, ports.Actor) (ports.TripRecomputeOutcome, error) {
+	return ports.TripRecomputeOutcome{}, errBusRecompute
+}
+
+// ReEvaluate не выполняется в режиме брокера и возвращает errBusRecompute.
+func (b busEngine) ReEvaluate(context.Context, ports.ReEvaluationRequest, ports.Actor) (ports.ReEvaluationResult, error) {
+	return ports.ReEvaluationResult{}, errBusRecompute
+}
+
+// Alerts не выполняется в режиме брокера и возвращает errBusWorkerState.
+func (b busEngine) Alerts(context.Context, string, ports.AlertQuery) ([]ports.Alert, error) {
+	return nil, errBusWorkerState
+}
+
+// AckAlert не выполняется в режиме брокера и возвращает errBusWorkerState.
+func (b busEngine) AckAlert(context.Context, string, string, ports.Actor) (ports.Alert, error) {
+	return ports.Alert{}, errBusWorkerState
+}
+
+// ClockOffset не выполняется в режиме брокера и возвращает
+// errBusWorkerState.
+func (b busEngine) ClockOffset(context.Context, string, string) (domain.ClockOffsetEstimate, bool, error) {
+	return domain.ClockOffsetEstimate{}, false, errBusWorkerState
 }
 
 // busLink - соединение с NATS режима брокера: публикатор потока сырья и
@@ -111,6 +204,9 @@ func checkIngestMode(cfg config) error {
 		}
 		if cfg.DatabaseURL == "" {
 			return fmt.Errorf("%w: -ingest-mode bus requires -database-url (trips and revisions are read from the ingest worker's database)", errConfig)
+		}
+		if cfg.OrderPath != "" {
+			return fmt.Errorf("%w: -order is loaded by transitlab-ingest in bus mode (the worker recomputes trips)", errConfig)
 		}
 		return nil
 	}

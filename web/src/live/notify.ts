@@ -138,13 +138,3 @@ export function mergeNotices(list: AppNotice[], fresh: AppNotice[]): AppNotice[]
 export function unreadCount(list: AppNotice[], readAt: number): number {
   return list.filter((n) => n.at > readAt).length;
 }
-
-/** Сколько миллисекунд всплывающее уведомление вида kind остаётся на экране. */
-export function toastLifetimeMs(kind: NoticeKind): number {
-  return kind === 'decision' ? 20_000 : 10_000;
-}
-
-/** Всплывающие уведомления на момент now: свежие и не закрытые, не больше limit, сначала новые. */
-export function visibleToasts(list: AppNotice[], dismissed: ReadonlySet<string>, now: number, limit = 4): AppNotice[] {
-  return list.filter((n) => !dismissed.has(n.id) && now - n.at < toastLifetimeMs(n.kind)).slice(0, limit);
-}

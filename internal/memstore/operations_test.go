@@ -141,9 +141,9 @@ func TestBeaconStore(t *testing.T) {
 
 // TestBeaconInsertCost проверяет, что вставка посещений маяков одного
 // устройства не пересортировывает список: 40 000 посещений в порядке
-// времени и 10 000 вперемешку вставляются за доли секунды (с детектором
-// гонок предел в десять раз больше), порядок и выборка интервала
-// сохраняются.
+// времени и 10 000 вперемешку вставляются за доли секунды процессорного
+// времени (с детектором гонок предел в десять раз больше), порядок и
+// выборка интервала сохраняются.
 func TestBeaconInsertCost(t *testing.T) {
 	ctx := context.Background()
 	limit := time.Second
@@ -156,7 +156,7 @@ func TestBeaconInsertCost(t *testing.T) {
 		if shuffled {
 			n = 10_000
 		}
-		started := time.Now()
+		started := processCPU()
 		for i := 0; i < n; i++ {
 			k := i
 			if shuffled {
@@ -167,7 +167,7 @@ func TestBeaconInsertCost(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if took := time.Since(started); took > limit {
+		if took := processCPU() - started; took > limit {
 			t.Fatalf("shuffled=%v: %d inserts took %s, limit %s", shuffled, n, took, limit)
 		}
 		got, _ := s.Visits(ctx, "t1", "D1", t0.Add(100*time.Millisecond), t0.Add(199*time.Millisecond))

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"transitlab/internal/assign"
 	"transitlab/internal/domain"
 	"transitlab/internal/geo"
 	"transitlab/internal/memstore"
@@ -331,6 +332,14 @@ func hasReason(v domain.Verdict, code string) bool {
 		}
 	}
 	return false
+}
+
+// tripObservations возвращает наблюдения рейса tripID после кинематического
+// фильтра так, как их читает пересчёт человеком (вся сохранённая история);
+// окно win не используется и оставлено для прежней сигнатуры в тестах.
+func (e *Engine) tripObservations(ctx context.Context, tripID string, _ assign.Window) ([]domain.Observation, error) {
+	in, err := e.inputs(ctx, tripID, domain.Verdict{}, false, true)
+	return in.obs, err
 }
 
 // referenceDecisions возвращает каноническое итоговое решение по рейсам при

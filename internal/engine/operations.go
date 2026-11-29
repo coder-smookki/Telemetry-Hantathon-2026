@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -46,69 +45,196 @@ const suggestionTTL = 30 * time.Second
 
 // Decide реализует ports.Engine. Ревизия ручного решения строится из
 // последней ревизии рейса, а не из нового расчёта: автоматическое
-// содержание не меняется, итог заменяется решением диспетчера. Запись
-// идёт через compare-and-swap цепочки ревизий, поэтому решение,
-// принятое в одном процессе, не теряется при пересчёте в другом:
-// пересчёт читает последнюю ревизию и сохраняет её ручное решение.
+// содержание не меняется, итог заменяется решением диспетчера.
+//
+// Правила волны 5 (решение заказчика 3, бэклог 2): вид решения (пусто - по
+// итогу; TRIP_CANCELLED требует итога FAIL, TRIP_CREDIT - PASS, TRIP_FAIL -
+// FAIL); d.BaseRevision > 0 - ревизия, которую видел диспетчер: если
+// последняя ревизия другая, решение не принимается (ErrRevisionChanged, без
+// автоматического повтора), а без неё базой становится последняя ревизия;
+// охват d.Scope - нарушения базовой ревизии, которые рассмотрел диспетчер
+// (идентификаторы событий; пусто - все нарушения; событие не из нарушений
+// базовой ревизии - ErrInvalid); в решение записываются базовая ревизия и
+// её автоматический итог. Новое решение снимает состояние «нужно повторное
+// решение». Повтор того же решения (тот же исполнитель, вид, итог, причина
+// и охват на ту же базу) новой ревизии не создаёт и возвращает ревизию
+// решения; повтор с тем же d.IdempotencyKey и тем же содержанием
+// возвращает первую ревизию, с другим содержанием - ErrIdempotencyConflict.
+// Запись идёт через compare-and-swap цепочки ревизий, поэтому решение,
+// принятое в одном процессе, не теряется при пересчёте в другом: пересчёт
+// читает последнюю ревизию и сохраняет её ручное решение.
 func (e *Engine) Decide(ctx context.Context, d domain.ManualDecision, actor ports.Actor) (domain.Verdict, error) {
 	if err := e.ownTrip(d.TenantID, d.TripID); err != nil {
 		return domain.Verdict{}, err
 	}
 	if err := policy.ValidateManual(d); err != nil {
-		return domain.Verdict{}, fmt.Errorf("%w: %v", ports.ErrInvalid, err)
+		return domain.Verdict{}, fmt.Errorf("%w: итог ручного решения - PASS или FAIL с непустой причиной", ports.ErrInvalid)
+	}
+	if err := validKind(d); err != nil {
+		return domain.Verdict{}, err
 	}
 	reason, ok := cleanReason(d.Reason)
 	if !ok {
-		return domain.Verdict{}, fmt.Errorf("%w: reason must be 1-%d printable characters (line breaks and tabs allowed)", ports.ErrInvalid, maxReasonRunes)
+		return domain.Verdict{}, fmt.Errorf("%w: причина - от 1 до %d печатных символов (переводы строк и табуляция допустимы)", ports.ErrInvalid, maxReasonRunes)
 	}
 	if actor.ID == "" {
-		return domain.Verdict{}, fmt.Errorf("%w: empty actor", ports.ErrInvalid)
+		return domain.Verdict{}, fmt.Errorf("%w: не указан исполнитель", ports.ErrInvalid)
 	}
 	d.Reason, d.DecidedBy, d.DecidedAt = reason, actor.ID, e.clock().UTC()
 	lk := e.tripLock(d.TripID)
 	lk.Lock()
 	defer lk.Unlock()
-	for attempt := 0; ; attempt++ {
-		latest, had, err := e.revs.Latest(ctx, e.tenant, d.TripID)
-		if err != nil {
-			return domain.Verdict{}, err
+	latest, had, err := e.revs.Latest(ctx, e.tenant, d.TripID)
+	if err != nil {
+		return domain.Verdict{}, err
+	}
+	if !had {
+		return domain.Verdict{}, fmt.Errorf("%w: trip %s", ports.ErrNotEvaluated, d.TripID)
+	}
+	if d.IdempotencyKey != "" {
+		if v, found, err := e.idempotentDecision(ctx, d); found || err != nil {
+			return v, err
 		}
-		if !had {
-			return domain.Verdict{}, fmt.Errorf("%w: trip %s", ports.ErrNotEvaluated, d.TripID)
+	}
+	rec := ports.AuditRecord{
+		TenantID: e.tenant, Actor: actor.ID, Role: actor.Role, Action: ports.AuditDecisionSet,
+		TripID: d.TripID, Result: string(d.Result), Reason: reason,
+	}
+	if repeatsDecision(latest, d) {
+		rec.Revision = latest.Revision
+		return e.stamp(latest), e.repairDecisionAudit(ctx, rec)
+	}
+	if d.BaseRevision > 0 && d.BaseRevision != latest.Revision {
+		return domain.Verdict{}, fmt.Errorf("%w: trip %s: latest revision %d, decision taken on %d", ports.ErrRevisionChanged, d.TripID, latest.Revision, d.BaseRevision)
+	}
+	base := automatic(latest)
+	scope, err := decisionScope(base, d.Scope)
+	if err != nil {
+		return domain.Verdict{}, err
+	}
+	d.Scope, d.BaseRevision, d.BaseAutoResult = scope, latest.Revision, base.Result
+	w := withManual(base, d)
+	w.EvaluatedAt = d.DecidedAt
+	w.Actor = actor.ID
+	w.ChangeReason = manualTrigger(d) + ": " + reason
+	saved, err := e.revs.Commit(ctx, w, latest.Revision)
+	if retryable(err) {
+		return domain.Verdict{}, fmt.Errorf("%w: trip %s changed while the decision was recorded: %v", ports.ErrRevisionChanged, d.TripID, err)
+	}
+	if err != nil {
+		return domain.Verdict{}, err
+	}
+	notes := append([]ports.Notification{revisedNote(saved, ports.SignificanceMajor)}, e.resolveDecisionAlert(d.TripID, d.DecidedAt)...)
+	e.publish(notes)
+	rec.Revision = saved.Revision
+	rec.Detail = decisionDetail(d)
+	_, err = e.recordChange(ctx, rec)
+	return e.stamp(saved), err
+}
+
+// validKind проверяет вид ручного решения d: пустой (по итогу),
+// TRIP_CREDIT с итогом PASS, TRIP_FAIL или TRIP_CANCELLED с итогом FAIL.
+func validKind(d domain.ManualDecision) error {
+	switch d.Kind {
+	case "":
+		return nil
+	case domain.DecisionCredit:
+		if d.Result == domain.TriPass {
+			return nil
 		}
-		rec := ports.AuditRecord{
-			TenantID: e.tenant, Actor: actor.ID, Role: actor.Role, Action: ports.AuditDecisionSet,
-			TripID: d.TripID, Result: string(d.Result), Reason: reason,
+	case domain.DecisionFail, domain.DecisionCancel:
+		if d.Result == domain.TriFail {
+			return nil
 		}
-		if manualKey(latest.Manual) == manualKey(&d) {
-			rec.Revision = latest.Revision
-			return e.stamp(latest), e.repairDecisionAudit(ctx, rec)
+	default:
+		return fmt.Errorf("%w: вид решения - %s, %s или %s", ports.ErrInvalid, domain.DecisionCredit, domain.DecisionFail, domain.DecisionCancel)
+	}
+	return fmt.Errorf("%w: вид решения %s не совпадает с итогом %s", ports.ErrInvalid, d.Kind, d.Result)
+}
+
+// decisionScope возвращает охват решения по нарушениям вердикта base:
+// пустой запрос - все нарушения, иначе запрошенные события с их типами;
+// событие не из нарушений base - ErrInvalid.
+func decisionScope(base domain.Verdict, req domain.EventScope) (domain.EventScope, error) {
+	all := domain.EventScope{}
+	for _, ev := range base.Violations {
+		all[ev.ID] = ev.Type
+	}
+	if len(req) == 0 {
+		if len(all) == 0 {
+			return nil, nil
 		}
-		w := withManual(automatic(latest), d)
-		w.EvaluatedAt = d.DecidedAt
-		w.ChangeReason = manualTrigger(d.Result) + ": " + reason
-		saved, err := e.revs.Commit(ctx, w, latest.Revision)
-		if errors.Is(err, ports.ErrRevisionConflict) && attempt+1 < commitAttempts {
+		return all, nil
+	}
+	out := domain.EventScope{}
+	for _, id := range scopeIDs(req) {
+		typ, ok := all[id]
+		if !ok {
+			return nil, fmt.Errorf("%w: событие %s не входит в нарушения ревизии %d", ports.ErrInvalid, id, base.Revision)
+		}
+		out[id] = typ
+	}
+	return out, nil
+}
+
+// repeatsDecision сообщает, что решение d повторяет действующее решение
+// последней ревизии latest: тот же исполнитель, вид, итог, причина и охват
+// (охват запроса пуст или совпадает), база не задана или равна базе
+// действующего решения, и повторное решение не требуется.
+func repeatsDecision(latest domain.Verdict, d domain.ManualDecision) bool {
+	m := latest.Manual
+	if m == nil || !latest.NeedsDecision.Since.IsZero() {
+		return false
+	}
+	if d.BaseRevision != 0 && d.BaseRevision != m.BaseRevision {
+		return false
+	}
+	if len(d.Scope) > 0 && !slices.Equal(scopeIDs(d.Scope), scopeIDs(m.Scope)) {
+		return false
+	}
+	return m.EffectiveKind() == d.EffectiveKind() && m.Result == d.Result && m.Reason == d.Reason && m.DecidedBy == d.DecidedBy
+}
+
+// idempotentDecision ищет в цепочке ревизий рейса решение с ключом
+// d.IdempotencyKey того же исполнителя: то же содержание (вид, итог,
+// причина, охват, база) - первая ревизия этого решения (found); другое -
+// ErrIdempotencyConflict; не найдено - found = false.
+func (e *Engine) idempotentDecision(ctx context.Context, d domain.ManualDecision) (domain.Verdict, bool, error) {
+	hist, err := e.revs.History(ctx, e.tenant, d.TripID)
+	if err != nil {
+		return domain.Verdict{}, false, err
+	}
+	for _, v := range hist {
+		m := v.Manual
+		if m == nil || m.IdempotencyKey != d.IdempotencyKey || m.DecidedBy != d.DecidedBy {
 			continue
 		}
-		if err != nil {
-			return domain.Verdict{}, err
+		same := m.EffectiveKind() == d.EffectiveKind() && m.Result == d.Result && m.Reason == d.Reason &&
+			(d.BaseRevision == 0 || d.BaseRevision == m.BaseRevision) &&
+			(len(d.Scope) == 0 || slices.Equal(scopeIDs(d.Scope), scopeIDs(m.Scope)))
+		if !same {
+			return domain.Verdict{}, true, fmt.Errorf("%w: key %s", ports.ErrIdempotencyConflict, d.IdempotencyKey)
 		}
-		e.publish([]ports.Notification{revisedNote(saved)})
-		rec.Revision = saved.Revision
-		_, err = e.recordChange(ctx, rec)
-		return e.stamp(saved), err
+		return e.stamp(v), true, nil
 	}
+	return domain.Verdict{}, false, nil
+}
+
+// decisionDetail - пояснение записи аудита ручного решения: вид, база и
+// охват.
+func decisionDetail(d domain.ManualDecision) string {
+	return fmt.Sprintf("kind=%s base_revision=%d scope=%s", d.EffectiveKind(), d.BaseRevision, strings.Join(scopeIDs(d.Scope), ","))
 }
 
 // RevokeDecision реализует ports.Engine: новая ревизия строится из
-// последней снятием ручного решения, итог возвращается к автоматическому.
+// последней снятием ручного решения, итог возвращается к автоматическому,
+// состояние «нужно повторное решение» снимается.
 func (e *Engine) RevokeDecision(ctx context.Context, tenantID, tripID string, actor ports.Actor) (domain.Verdict, error) {
 	if err := e.ownTrip(tenantID, tripID); err != nil {
 		return domain.Verdict{}, err
 	}
 	if actor.ID == "" {
-		return domain.Verdict{}, fmt.Errorf("%w: empty actor", ports.ErrInvalid)
+		return domain.Verdict{}, fmt.Errorf("%w: не указан исполнитель", ports.ErrInvalid)
 	}
 	lk := e.tripLock(tripID)
 	lk.Lock()
@@ -137,15 +263,16 @@ func (e *Engine) RevokeDecision(ctx context.Context, tenantID, tripID string, ac
 		prev := *latest.Manual
 		w := automatic(latest)
 		w.EvaluatedAt = e.clock().UTC()
+		w.Actor = actor.ID
 		w.ChangeReason = triggerManualRevoke + ": " + strings.Join(changeList(latest, w), "; ")
 		saved, err := e.revs.Commit(ctx, w, latest.Revision)
-		if errors.Is(err, ports.ErrRevisionConflict) && attempt+1 < commitAttempts {
+		if retryable(err) && attempt+1 < commitAttempts {
 			continue
 		}
 		if err != nil {
 			return domain.Verdict{}, err
 		}
-		e.publish([]ports.Notification{revisedNote(saved)})
+		e.publish(append([]ports.Notification{revisedNote(saved, ports.SignificanceMajor)}, e.resolveDecisionAlert(tripID, w.EvaluatedAt)...))
 		_, err = e.recordChange(ctx, ports.AuditRecord{
 			TenantID: e.tenant, Actor: actor.ID, Role: actor.Role, Action: ports.AuditDecisionRevoke,
 			TripID: tripID, Result: string(prev.Result), Reason: prev.Reason, Revision: saved.Revision,
@@ -154,68 +281,26 @@ func (e *Engine) RevokeDecision(ctx context.Context, tenantID, tripID string, ac
 	}
 }
 
-// RecomputeTrip реализует ports.Engine: рейс отмечается для пересчёта по
-// запросу и пересчитывается по полной сохранённой истории; ревизия
-// создаётся, только если изменилось каноническое содержание решения.
-// Рейс без ревизий и без наблюдений, ещё не завершённый, остаётся без
-// ревизии: пересчёт не начинает рейс, который не выполнялся.
+// RecomputeTrip реализует ports.Engine: пересчёт рейса по запросу человека
+// по полной сохранённой истории с правилами окон пересчёта
+// (RecomputeTripAs без причины); ревизия создаётся, только если изменилось
+// каноническое содержание решения или применены ожидающие данные. Рейс без
+// ревизий и без наблюдений, ещё не завершённый, остаётся без ревизии:
+// пересчёт не начинает рейс, который не выполнялся.
 func (e *Engine) RecomputeTrip(ctx context.Context, tenantID, tripID string, actor ports.Actor) (domain.Verdict, bool, error) {
-	if err := e.ownTrip(tenantID, tripID); err != nil {
+	out, err := e.RecomputeTripAs(ctx, ports.TripRecomputeRequest{TenantID: tenantID, TripID: tripID}, actor)
+	if err != nil {
 		return domain.Verdict{}, false, err
 	}
-	revised, rerr := e.recomputeMarked(ctx, []string{tripID}, dirtyMark{requested: true})
-	changed := slices.Contains(revised, tripID)
-	rec := ports.AuditRecord{TenantID: e.tenant, Actor: actor.ID, Role: actor.Role, Action: ports.AuditRecomputeTrip, TripID: tripID, Revised: []string{}}
-	var v domain.Verdict
-	if rerr == nil {
-		var err error
-		if v, _, err = e.Trip(ctx, tripID); err != nil {
-			rerr = err
-		}
-	}
-	if changed {
-		rec.Revised, rec.Revision = []string{tripID}, v.Revision
-	}
-	rec.Detail = failureDetail(rerr)
-	if _, err := e.recordChange(ctx, rec); err != nil && rerr == nil {
-		rerr = err
-	}
-	if rerr != nil {
-		return domain.Verdict{}, false, rerr
-	}
-	return v, changed, nil
+	return out.Verdict, out.Revised, nil
 }
 
 // RecomputeRange реализует ports.Engine: пересчитываются рейсы плана, окна
-// назначения которых пересекают [from, to]. Интервал должен быть
+// назначения которых пересекают [from, to] (RecomputeRangeAs без причины:
+// рейсы после горизонта исправлений пропускаются). Интервал должен быть
 // непустым и не длиннее maxRecomputeSpan.
 func (e *Engine) RecomputeRange(ctx context.Context, tenantID string, from, to time.Time, actor ports.Actor) (ports.RecomputeResult, error) {
-	res := ports.RecomputeResult{Trips: []string{}, Revised: []string{}}
-	if from.IsZero() || to.IsZero() || !from.Before(to) || to.Sub(from) > maxRecomputeSpan {
-		return res, fmt.Errorf("%w: need from < to and a span of at most %s", ports.ErrInvalid, maxRecomputeSpan)
-	}
-	if tenantID == e.tenant {
-		res.Trips = e.tripsOverlapping(from, to)
-	}
-	revised, rerr := e.recomputeMarked(ctx, res.Trips, dirtyMark{requested: true})
-	for _, id := range revised {
-		if slices.Contains(res.Trips, id) {
-			res.Revised = append(res.Revised, id)
-		}
-	}
-	f, t := from.UTC(), to.UTC()
-	detail := fmt.Sprintf("trips=%d revised=%d", len(res.Trips), len(res.Revised))
-	if rerr != nil {
-		detail += "; " + failureDetail(rerr)
-	}
-	_, err := e.recordChange(ctx, ports.AuditRecord{
-		TenantID: tenantID, Actor: actor.ID, Role: actor.Role, Action: ports.AuditRecomputeRange,
-		From: &f, To: &t, Revised: slices.Clone(res.Revised), Detail: detail,
-	})
-	if rerr != nil {
-		return res, rerr
-	}
-	return res, err
+	return e.RecomputeRangeAs(ctx, tenantID, from, to, "", actor)
 }
 
 // recomputeMarked отмечает рейсы ids причиной m, пересчитывает все
@@ -242,20 +327,6 @@ func (e *Engine) recomputeMarked(ctx context.Context, ids []string, m dirtyMark)
 	return slices.Compact(revised), err
 }
 
-// tripsOverlapping возвращает рейсы плана, окна назначения которых
-// пересекают [from, to], по возрастанию идентификатора.
-func (e *Engine) tripsOverlapping(from, to time.Time) []string {
-	out := []string{}
-	for _, id := range e.order {
-		w, ok := e.assigner.Window(id)
-		if ok && !w.End.Before(from) && !w.Start.After(to) {
-			out = append(out, id)
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
 // ownTrip проверяет, что рейс tripID есть в плане арендатора tenantID;
 // иначе возвращает ErrNotFound (рейсы других арендаторов не раскрываются).
 func (e *Engine) ownTrip(tenantID, tripID string) error {
@@ -265,19 +336,22 @@ func (e *Engine) ownTrip(tenantID, tripID string) error {
 	return nil
 }
 
-// Summary реализует ports.Engine: рейсы даты обслуживания (ServiceDate
-// рейса или дата планового начала в часовом поясе плана) считаются по
-// последним ревизиям; сходы - подтверждённые нарушения OFF_ROUTE и объезды
-// по одометру ODOMETER_DETOUR (недоезд до конечной ROUTE_NOT_COMPLETED -
-// не сход и не считается), ручные решения - ревизии с действующим решением
-// диспетчера. Арендатор без плана получает пустую сводку.
+// Summary реализует ports.Engine: рейсы даты обслуживания (дата
+// обслуживания рейса в поясе плана) считаются по последним ревизиям;
+// сходы - подтверждённые нарушения OFF_ROUTE, объезды по одометру
+// ODOMETER_DETOUR и пропуски участка SECTION_SKIPPED (недоезд до конечной
+// ROUTE_NOT_COMPLETED - не сход и не считается), ручные решения - ревизии с
+// действующим решением диспетчера. Каждый рейс попадает ровно в одну
+// корзину сводки (ports.SummaryBucket, product-06 и product-07); отдельно
+// считаются рейсы с ожидающими данными и рейсы, где нужно повторное
+// решение. Арендатор без плана получает пустую сводку.
 func (e *Engine) Summary(ctx context.Context, tenantID, date string) (ports.DaySummary, error) {
 	now := e.clock().UTC()
 	if date == "" {
-		date = now.In(e.loc).Format(time.DateOnly)
+		date = domain.ServiceDateOf(now, e.loc, e.plan.ServiceDayStartS)
 	}
 	if _, err := time.Parse(time.DateOnly, date); err != nil {
-		return ports.DaySummary{}, fmt.Errorf("%w: date must be YYYY-MM-DD", ports.ErrInvalid)
+		return ports.DaySummary{}, fmt.Errorf("%w: дата сводки должна быть в формате ГГГГ-ММ-ДД", ports.ErrInvalid)
 	}
 	out := ports.DaySummary{TenantID: tenantID, Date: date, Routes: []ports.RouteSummary{}, GeneratedAt: now}
 	if tenantID != e.tenant {
@@ -286,11 +360,7 @@ func (e *Engine) Summary(ctx context.Context, tenantID, date string) (ports.DayS
 	routes := map[string]*ports.RouteSummary{}
 	for _, id := range e.order {
 		t := e.trips[id]
-		day := t.ServiceDate
-		if day == "" {
-			day = t.PlannedStart.In(e.loc).Format(time.DateOnly)
-		}
-		if day != date {
+		if e.dates[id] != date {
 			continue
 		}
 		v, had, err := e.revs.Latest(ctx, e.tenant, id)
@@ -306,8 +376,9 @@ func (e *Engine) Summary(ctx context.Context, tenantID, date string) (ports.DayS
 			r = &ports.RouteSummary{RouteNumber: route}
 			routes[route] = r
 		}
-		countTrip(&out.SummaryCounts, v, had)
-		countTrip(&r.SummaryCounts, v, had)
+		ts := tripStatus{v: v, had: had, bucket: e.bucket(t, v, had, now), pending: e.livePending(id, now).Count > 0}
+		countTrip(&out.SummaryCounts, ts)
+		countTrip(&r.SummaryCounts, ts)
 	}
 	for _, r := range routes {
 		out.Routes = append(out.Routes, *r)
@@ -316,15 +387,62 @@ func (e *Engine) Summary(ctx context.Context, tenantID, date string) (ports.DayS
 	return out, nil
 }
 
-// countTrip добавляет к счётчикам c рейс с последней ревизией v (had =
-// false - ревизий нет, рейс запланирован).
-func countTrip(c *ports.SummaryCounts, v domain.Verdict, had bool) {
+// tripStatus - состояние рейса для счётчиков сводки: последняя ревизия (had
+// = false - ревизий нет), корзина и признак ожидающих данных.
+type tripStatus struct {
+	v       domain.Verdict
+	had     bool
+	bucket  ports.SummaryBucket
+	pending bool
+}
+
+// bucket возвращает корзину сводки рейса t с последней ревизией v (had =
+// false - ревизий нет) на момент now: без ревизии - не начат вовремя или
+// не начат по плановому началу, с ревизией - ports.BucketOf.
+func (e *Engine) bucket(t domain.TripInstance, v domain.Verdict, had bool, now time.Time) ports.SummaryBucket {
+	switch {
+	case !had && !now.Before(t.PlannedStart.Add(e.noShow)):
+		return ports.BucketNoShow
+	case !had:
+		return ports.BucketNotStarted
+	}
+	return ports.BucketOf(v)
+}
+
+// countTrip добавляет к счётчикам c рейс в состоянии s.
+func countTrip(c *ports.SummaryCounts, s tripStatus) {
 	c.Trips++
-	if !had {
+	switch s.bucket {
+	case ports.BucketCancelled:
+		c.Cancelled++
+	case ports.BucketCreditedManual:
+		c.CreditedManual++
+	case ports.BucketFailedManual:
+		c.FailedManual++
+	case ports.BucketCreditedAuto:
+		c.CreditedAuto++
+	case ports.BucketFailedProven:
+		c.FailedProven++
+	case ports.BucketFailedConfig:
+		c.FailedConfig++
+	case ports.BucketFailedData:
+		c.FailedData++
+	case ports.BucketInProgress:
+		c.InProgress++
+	case ports.BucketNoShow:
+		c.NoShow++
+	case ports.BucketNotStarted:
+		c.NotStarted++
+	}
+	if s.pending {
+		c.PendingData++
+	}
+	if !s.had {
 		c.Scheduled++
 		c.Unknown++
 		return
 	}
+	v := s.v
 	switch v.Result {
 	case domain.TriPass:
 		c.Passed++
@@ -339,12 +457,15 @@ func countTrip(c *ports.SummaryCounts, v domain.Verdict, had bool) {
 		c.Provisional++
 	}
 	for _, ev := range v.Violations {
-		if ev.Confirmed && (ev.Type == domain.EventOffRoute || ev.Type == domain.EventOdometerDetour) {
+		if ev.Confirmed && (ev.Type == domain.EventOffRoute || ev.Type == domain.EventOdometerDetour || ev.Type == domain.EventSectionSkipped) {
 			c.Deviations++
 		}
 	}
 	if v.Manual != nil {
 		c.ManualDecisions++
+	}
+	if !v.NeedsDecision.Since.IsZero() {
+		c.NeedsDecision++
 	}
 }
 
@@ -357,12 +478,14 @@ func (e *Engine) Zones(ctx context.Context, tenantID string) ([]domain.Interfere
 // случайных шестнадцатеричных знаков; автор - исполнитель, время создания -
 // часы ядра; пустой вид зоны - помехи. После сохранения пересчитываются
 // рейсы плана, окна которых пересекают интервал зоны: точки внутри зоны в
-// её интервал не считаются доказательством положения. Повтор того же
-// запроса тем же исполнителем (действующая зона с теми же видом, центром,
-// радиусом, интервалом и причиной) не создаёт вторую зону: возвращается
-// сохранённая, а пропавшая запись аудита о ней дописывается. Ошибка
-// пересчёта не отменяет сохранённую зону: она попадает в запись аудита, а
-// рейсы остаются отмеченными для пересчёта (его повторит следующий проход
+// её интервал не считаются доказательством положения. Это действие
+// человека: рейсы после горизонта исправлений пересчитываются, только если
+// зону задал инженер (с причиной зоны). Повтор того же запроса тем же
+// исполнителем (действующая зона с теми же видом, центром, радиусом,
+// интервалом и причиной) не создаёт вторую зону: возвращается сохранённая,
+// а пропавшая запись аудита о ней дописывается. Ошибка пересчёта не
+// отменяет сохранённую зону: она попадает в запись аудита, а рейсы
+// остаются отмеченными для пересчёта (его повторит следующий проход
 // Advance). Ошибка ErrInvalid - неверная зона или у арендатора уже
 // maxActiveZones неистёкших зон (истёкшие хранятся для разбора и в предел
 // не входят).
@@ -371,7 +494,7 @@ func (e *Engine) AddZone(ctx context.Context, z domain.InterferenceZone, actor p
 		return domain.InterferenceZone{}, nil, err
 	}
 	if z.TenantID == "" || actor.ID == "" {
-		return domain.InterferenceZone{}, nil, fmt.Errorf("%w: zone needs a tenant and an actor", ports.ErrInvalid)
+		return domain.InterferenceZone{}, nil, fmt.Errorf("%w: зоне нужны арендатор и исполнитель", ports.ErrInvalid)
 	}
 	z.CreatedBy = actor.ID
 	stored, err := e.zones.Zones(ctx, z.TenantID)
@@ -389,7 +512,7 @@ func (e *Engine) AddZone(ctx context.Context, z domain.InterferenceZone, actor p
 		}
 	}
 	if open >= maxActiveZones {
-		return domain.InterferenceZone{}, nil, fmt.Errorf("%w: tenant already has %d active interference zones; remove one first", ports.ErrInvalid, maxActiveZones)
+		return domain.InterferenceZone{}, nil, fmt.Errorf("%w: у арендатора уже %d действующих зон помех; сначала снимите одну", ports.ErrInvalid, maxActiveZones)
 	}
 	id, err := newZoneID()
 	if err != nil {
@@ -400,7 +523,7 @@ func (e *Engine) AddZone(ctx context.Context, z domain.InterferenceZone, actor p
 		return domain.InterferenceZone{}, nil, err
 	}
 	e.forgetZones()
-	revised, rerr := e.recomputeZone(ctx, z)
+	revised, rerr := e.recomputeZone(ctx, z, actor)
 	_, err = e.recordChange(ctx, zoneAudit(ports.AuditZoneAdd, z, actor, revised, rerr))
 	return z, revised, err
 }
@@ -410,7 +533,7 @@ func (e *Engine) AddZone(ctx context.Context, z domain.InterferenceZone, actor p
 // аудита и не отменяет снятие.
 func (e *Engine) RemoveZone(ctx context.Context, tenantID, zoneID string, actor ports.Actor) (domain.InterferenceZone, []string, error) {
 	if actor.ID == "" {
-		return domain.InterferenceZone{}, nil, fmt.Errorf("%w: empty actor", ports.ErrInvalid)
+		return domain.InterferenceZone{}, nil, fmt.Errorf("%w: не указан исполнитель", ports.ErrInvalid)
 	}
 	z, ok, err := e.zones.RemoveZone(ctx, tenantID, zoneID, actor.ID, e.clock().UTC())
 	if err != nil {
@@ -420,7 +543,7 @@ func (e *Engine) RemoveZone(ctx context.Context, tenantID, zoneID string, actor 
 		return domain.InterferenceZone{}, nil, fmt.Errorf("%w: zone %s", ports.ErrNotFound, zoneID)
 	}
 	e.forgetZones()
-	revised, rerr := e.recomputeZone(ctx, z)
+	revised, rerr := e.recomputeZone(ctx, z, actor)
 	_, err = e.recordChange(ctx, zoneAudit(ports.AuditZoneRemove, z, actor, revised, rerr))
 	return z, revised, err
 }
@@ -518,13 +641,22 @@ func failureDetail(err error) string {
 }
 
 // recomputeZone пересчитывает рейсы плана, окна которых пересекают
-// интервал зоны z, если зона принадлежит арендатору плана.
-func (e *Engine) recomputeZone(ctx context.Context, z domain.InterferenceZone) ([]string, error) {
+// интервал зоны z, если зона принадлежит арендатору плана: это действие
+// человека actor по тем же данным, что автоматический пересчёт (ожидающие
+// данные остаются ожидающими), рейсы после горизонта исправлений
+// пересчитываются только для инженера (причина - причина зоны).
+func (e *Engine) recomputeZone(ctx context.Context, z domain.InterferenceZone, actor ports.Actor) ([]string, error) {
 	if z.TenantID != e.tenant {
 		return []string{}, nil
 	}
-	ids := e.tripsOverlapping(z.From, z.To)
-	revised, err := e.recomputeMarked(ctx, ids, dirtyMark{zone: true})
+	now := e.clock().UTC()
+	var ids []string
+	for _, id := range e.tripsOverlapping(z.From, z.To) {
+		if personMay(e.stageAt(id, now), actor, z.Reason) == nil {
+			ids = append(ids, id)
+		}
+	}
+	revised, err := e.recomputeMarked(ctx, ids, dirtyMark{zone: true, person: actor.ID})
 	out := []string{}
 	for _, id := range revised {
 		if slices.Contains(ids, id) {
@@ -585,15 +717,15 @@ func validZone(z *domain.InterferenceZone) error {
 	c := z.Center
 	switch {
 	case math.IsNaN(c.Lat) || math.IsNaN(c.Lon) || c.Lat < -90 || c.Lat > 90 || c.Lon < -180 || c.Lon > 180 || (c.Lat == 0 && c.Lon == 0):
-		return fmt.Errorf("%w: zone center must be a valid WGS84 point", ports.ErrInvalid)
+		return fmt.Errorf("%w: центр зоны должен быть допустимой точкой WGS84", ports.ErrInvalid)
 	case math.IsNaN(z.RadiusM) || z.RadiusM < minZoneRadiusM || z.RadiusM > maxZoneRadiusM:
-		return fmt.Errorf("%w: zone radius must be %.0f-%.0f m", ports.ErrInvalid, minZoneRadiusM, maxZoneRadiusM)
+		return fmt.Errorf("%w: радиус зоны должен быть от %.0f до %.0f м", ports.ErrInvalid, minZoneRadiusM, maxZoneRadiusM)
 	case z.From.IsZero() || z.To.IsZero() || !z.From.Before(z.To) || z.To.Sub(z.From) > maxZoneSpan:
-		return fmt.Errorf("%w: zone needs from < to and a span of at most %s", ports.ErrInvalid, maxZoneSpan)
+		return fmt.Errorf("%w: зоне нужен интервал from < to длиной не больше 31 суток", ports.ErrInvalid)
 	case !ok:
-		return fmt.Errorf("%w: zone reason must be 1-%d printable characters (line breaks and tabs allowed)", ports.ErrInvalid, maxReasonRunes)
+		return fmt.Errorf("%w: причина зоны - от 1 до %d печатных символов (переводы строк и табуляция допустимы)", ports.ErrInvalid, maxReasonRunes)
 	case !domain.ValidZoneKind(z.Kind):
-		return fmt.Errorf("%w: zone kind must be %s or %s", ports.ErrInvalid, domain.ZoneKindInterference, domain.ZoneKindGroupSpoof)
+		return fmt.Errorf("%w: вид зоны - %s или %s", ports.ErrInvalid, domain.ZoneKindInterference, domain.ZoneKindGroupSpoof)
 	}
 	if z.Kind == "" {
 		z.Kind = domain.ZoneKindInterference
@@ -635,9 +767,10 @@ func (e *Engine) appendAudit(ctx context.Context, rec ports.AuditRecord) (ports.
 	return saved, nil
 }
 
-// revisedNote возвращает уведомление trip.revised о сохранённой ревизии v.
-func revisedNote(v domain.Verdict) ports.Notification {
-	return ports.Notification{Kind: NotifyTripRevised, TenantID: v.TenantID, TripID: v.TripID, Version: int64(v.Revision), Payload: v}
+// revisedNote возвращает уведомление trip.revised о сохранённой ревизии v
+// со значимостью significance.
+func revisedNote(v domain.Verdict, significance string) ports.Notification {
+	return ports.Notification{Kind: NotifyTripRevised, TenantID: v.TenantID, TripID: v.TripID, Version: int64(v.Revision), Payload: v, Significance: significance}
 }
 
 // planLocation возвращает часовой пояс расписания плана tz: смещение вида
@@ -732,12 +865,11 @@ func (e *Engine) detectGroupSpoof(ctx context.Context, now time.Time) ([]routeco
 			return nil, err
 		}
 		t := e.trips[id]
-		win, _ := e.assigner.Window(id)
-		obs, err := e.tripObservations(ctx, id, win)
+		in, err := e.inputs(ctx, id, domain.Verdict{}, false, true)
 		if err != nil {
 			return nil, err
 		}
-		for _, o := range obs {
+		for _, o := range in.obs {
 			if !o.EventTime.Before(from) && !o.EventTime.After(now) {
 				points = append(points, routecontrol.SpoofPoint{Obs: o, TripID: id, Line: e.lines[t.PatternID], PlannedStart: t.PlannedStart, PlannedEnd: t.PlannedEnd})
 			}

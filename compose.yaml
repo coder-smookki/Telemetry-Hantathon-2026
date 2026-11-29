@@ -5,7 +5,11 @@ name: transitlab
 # хосте, API слушает 127.0.0.1. Профиль test запускает NATS с
 # аутентификацией (deploy/nats/nats.conf); пароли берутся из окружения или
 # из .env (не в git и не в образах Docker): TRANSITLAB_NATS_ADMIN_PASSWORD,
-# TRANSITLAB_NATS_API_PASSWORD и TRANSITLAB_NATS_INGEST_PASSWORD.
+# TRANSITLAB_NATS_API_PASSWORD и TRANSITLAB_NATS_INGEST_PASSWORD. Профиль
+# bus запускает надёжный конвейер: NATS, рабочий процесс transitlab-ingest и
+# API в режиме брокера на 127.0.0.1:8081, а feed-bus прогоняет через него
+# тот же сценарий симулятора (рейсы завершает рабочий процесс, клиент ждёт
+# их завершения).
 
 x-database-url: &database-url postgres://transitlab:transitlab@db:5432/transitlab?sslmode=disable
 
@@ -66,7 +70,7 @@ services:
 
   plan:
     <<: *app
-    command: ["transitlab-e2e", "builtin-plan", "-vehicles", "4", "-round-trips", "2", "-out", "/work/plan.json"]
+    command: ["transitlab-e2e", "builtin-plan", "-vehicles", "4", "-round-trips", "2", "-keep", "-out", "/work/plan.json"]
     volumes:
       - work:/work
 
@@ -128,7 +132,7 @@ services:
 
   nats:
     <<: *hardening
-    profiles: ["test"]
+    profiles: ["test", "bus"]
     image: nats:2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e
     entrypoint: ["/bin/sh", "/etc/nats/run.sh"]
     command: ["-n", "transitlab-test"]
@@ -151,6 +155,96 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+
+  ingest:
+    <<: *app
+    profiles: ["bus"]
+    command:
+      - transitlab-ingest
+      - -plan
+      - /work/plan.json
+      - -advance-every
+      - 5s
+      - -stats-out
+      - /tmp/ingest-stats.json
+      - -stats-every
+      - 2s
+    environment:
+      DATABASE_URL: *database-url
+      NATS_URL: nats://nats:4222
+      NATS_USER: transitlab-ingest
+      NATS_PASSWORD: ${TRANSITLAB_NATS_INGEST_PASSWORD:-}
+    volumes:
+      - work:/work:ro
+    healthcheck:
+      test: ["CMD", "test", "-s", "/tmp/ingest-stats.json"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      plan:
+        condition: service_completed_successfully
+      nats:
+        condition: service_healthy
+
+  api-bus:
+    <<: *app
+    profiles: ["bus"]
+    command:
+      - transitlab-api
+      - -listen
+      - 0.0.0.0:8080
+      - -plan
+      - /work/plan.json
+      - -keys
+      - /etc/transitlab/keys.json
+      - -ingest-mode
+      - bus
+    environment:
+      DATABASE_URL: *database-url
+      NATS_URL: nats://nats:4222
+      NATS_USER: transitlab-api
+      NATS_PASSWORD: ${TRANSITLAB_NATS_API_PASSWORD:-}
+    volumes:
+      - work:/work:ro
+      - ./docker/demo-keys.json:/etc/transitlab/keys.json:ro
+    ports:
+      - "127.0.0.1:8081:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+    depends_on:
+      ingest:
+        condition: service_healthy
+
+  feed-bus:
+    <<: *app
+    profiles: ["bus"]
+    command:
+      - transitlab-e2e
+      - sim
+      - -url
+      - http://api-bus:8080
+      - -key
+      - local-dispatcher-demo-key
+      - -ingest-key
+      - local-ingest-demo-key
+      - -plan
+      - /work/plan.json
+      - -scenario
+      - two-deviations
+      - -fail-on-diff
+      - -out
+      - /work/feed-bus.json
+    volumes:
+      - work:/work
+    depends_on:
+      api-bus:
+        condition: service_healthy
 
   integration:
     <<: *hardening

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +16,30 @@ const proxy: Record<string, ProxyOptions> = {
   '/api': { target: apiTarget, changeOrigin: false, ws: true },
   '/healthz': { target: apiTarget, changeOrigin: false },
   '/readyz': { target: apiTarget, changeOrigin: false },
+};
+
+/**
+ * Коммит сборки для раздела «О приложении»: переменная окружения
+ * TRANSITLAB_BUILD_COMMIT или короткий хеш HEAD из git; без git (сборка
+ * из копии исходников) - пустая строка.
+ */
+function buildCommit(): string {
+  const fromEnv = process.env.TRANSITLAB_BUILD_COMMIT;
+  if (fromEnv) {
+    return fromEnv;
+  }
+  try {
+    return execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: fileURLToPath(new URL('.', import.meta.url)), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    return '';
+  }
+}
+
+/** Сведения о сборке для клиента: версия пакета, коммит и время сборки. */
+const buildInfo = {
+  version: (JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as { version: string }).version,
+  commit: buildCommit(),
+  builtAt: new Date().toISOString(),
 };
 
 /**
@@ -46,6 +71,7 @@ function serviceWorker(): Plugin {
 export default defineConfig({
   base: './',
   plugins: [react(), serviceWorker()],
+  define: { __TRANSITLAB_BUILD__: JSON.stringify(buildInfo) },
   build: {
     target: 'es2022',
     sourcemap: true,

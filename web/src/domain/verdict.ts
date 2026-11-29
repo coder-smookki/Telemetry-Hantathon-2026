@@ -165,6 +165,7 @@ const STOP_STATUSES: Record<StopStatus, StateView> = {
   MISSED: { label: 'Пропущена', tone: 'fail', glyph: 'cross' },
   PENDING: { label: 'Ожидается', tone: 'neutral', glyph: 'clock' },
   UNKNOWN: { label: 'Нет данных', tone: 'unknown', glyph: 'question' },
+  PASSED_UNOBSERVED: { label: 'Проехал между точками', tone: 'unknown', glyph: 'question' },
 };
 
 /** Подпись статуса вхождения остановки. */

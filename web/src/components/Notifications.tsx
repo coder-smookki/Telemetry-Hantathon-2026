@@ -1,80 +1,64 @@
 /**
- * Уведомления диспетчера: колокольчик с числом новых в верхней полосе,
- * панель последних уведомлений со ссылками на рейсы и всплывающие
- * уведомления в углу экрана. По желанию пользователя, когда вкладка
- * свёрнута, уведомление дублируется системным уведомлением браузера.
+ * Уведомления диспетчера о событиях потока: колокольчик с числом новых в
+ * верхней полосе, панель последних уведомлений со ссылками на рейсы и
+ * мост к всплывающим уведомлениям приложения. Какие события попадают в
+ * колокольчик и всплывают, решает уровень уведомлений профиля;
+ * всплывание и звук критических событий - настройки устройства.
  */
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useLive } from '../app/context';
-import { formatRoute } from '../app/router';
+import { formatRoute, tripRoute } from '../app/router';
+import { levelAllows } from '../app/settings';
+import { playAlert } from '../app/sound';
+import { noticeToast } from '../app/toasts';
+import { useSettings } from '../app/useSettings';
 import { formatTime } from '../domain/format';
-import { unreadCount, visibleToasts, type AppNotice, type NoticeKind } from '../live/notify';
+import { unreadCount, type AppNotice, type NoticeKind } from '../live/notify';
 import { Icon, type IconName } from './Icon';
+import { useToastQueue } from './Toasts';
 
 /** Значок вида уведомления. */
 const KIND_ICON: Record<NoticeKind, IconName> = { deviation: 'alert', 'link-lost': 'offline', decision: 'question' };
 
-/** Имя записи с согласием на системные уведомления. */
-const SYSTEM_NOTICES_KEY = 'transitlab.systemNotices';
-
-/** Пользователь включил системные уведомления на этом устройстве. */
-function systemNoticesEnabled(): boolean {
-  try {
-    return window.localStorage.getItem(SYSTEM_NOTICES_KEY) === 'on';
-  } catch {
-    return false;
-  }
-}
-
-/** Сохраняет согласие на системные уведомления. */
-function setSystemNotices(on: boolean): void {
-  try {
-    if (on) {
-      window.localStorage.setItem(SYSTEM_NOTICES_KEY, 'on');
-    } else {
-      window.localStorage.removeItem(SYSTEM_NOTICES_KEY);
-    }
-  } catch {
-    return;
-  }
-}
-
-/** Браузер поддерживает системные уведомления. */
-function systemNoticesSupported(): boolean {
-  return typeof window !== 'undefined' && 'Notification' in window;
+/** Уведомления потока, которые проходят уровень уведомлений профиля (новые первыми). */
+export function useVisibleNotices(): AppNotice[] {
+  const { state } = useLive();
+  const { settings } = useSettings();
+  return useMemo(() => state.notices.filter((n) => levelAllows(settings.noticeLevel, n.kind)), [state.notices, settings.noticeLevel]);
 }
 
 /** Строка уведомления в панели. */
 function NoticeItem({ n }: { n: AppNotice }) {
   const body = (
     <>
-      <span className={`notice__icon notice__icon--${n.kind}`} aria-hidden="true">
+      <span className={`notice-item__icon notice-item__icon--${n.kind}`} aria-hidden="true">
         <Icon name={KIND_ICON[n.kind]} size={18} />
       </span>
-      <span className="notice__body">
-        <span className="notice__title">{n.title}</span>
-        <span className="notice__text">{n.text}</span>
-        <span className="notice__time">{formatTime(new Date(n.at).toISOString())}</span>
+      <span className="notice-item__body">
+        <span className="notice-item__title">{n.title}</span>
+        <span className="notice-item__text">{n.text}</span>
+        <span className="notice-item__time">{formatTime(new Date(n.at).toISOString())}</span>
       </span>
     </>
   );
   return n.tripId ? (
-    <a className="notice" href={formatRoute({ name: 'trip', tripId: n.tripId })}>
+    <a className="notice-item" href={formatRoute(tripRoute(n.tripId))}>
       {body}
     </a>
   ) : (
-    <div className="notice">{body}</div>
+    <div className="notice-item">{body}</div>
   );
 }
 
 /** Колокольчик с числом новых уведомлений и панелью списка. */
 export function NotificationBell() {
   const { state, markNoticesRead } = useLive();
+  const { settings } = useSettings();
+  const notices = useVisibleNotices();
   const [open, setOpen] = useState(false);
-  const [system, setSystem] = useState(systemNoticesEnabled);
   const panelId = useId();
   const root = useRef<HTMLDivElement | null>(null);
-  const unread = unreadCount(state.notices, state.noticesReadAt);
+  const unread = unreadCount(notices, state.noticesReadAt);
   useEffect(() => {
     if (!open) {
       return;
@@ -96,26 +80,11 @@ export function NotificationBell() {
       document.removeEventListener('mousedown', onClick);
     };
   }, [open]);
-  const toggleSystem = (on: boolean) => {
-    if (!on) {
-      setSystem(false);
-      setSystemNotices(false);
-      return;
-    }
-    if (!systemNoticesSupported()) {
-      return;
-    }
-    void Notification.requestPermission().then((perm) => {
-      const granted = perm === 'granted';
-      setSystem(granted);
-      setSystemNotices(granted);
-    });
-  };
   return (
     <div className="notify" ref={root}>
       <button
         type="button"
-        className="icon-btn notify__btn"
+        className="pill-btn notify__btn"
         aria-expanded={open}
         aria-controls={panelId}
         aria-label={unread > 0 ? `Уведомления: новых ${String(unread)}` : 'Уведомления'}
@@ -126,7 +95,7 @@ export function NotificationBell() {
           }
         }}
       >
-        <Icon name="bell" />
+        <Icon name="bell" size={24} />
         {unread > 0 ? (
           <span className="notify__badge" aria-hidden="true">
             {unread > 99 ? '99+' : unread}
@@ -135,85 +104,62 @@ export function NotificationBell() {
       </button>
       {open ? (
         <div className="notify__panel" id={panelId} role="region" aria-label="Уведомления">
-          <p className="notify__head">Уведомления</p>
-          {state.notices.length === 0 ? (
+          <p className="notify__head row row--between">
+            Уведомления
+            <a className="link-btn" href={formatRoute({ name: 'notifications' })}>
+              Все уведомления
+            </a>
+          </p>
+          {settings.noticeLevel === 'off' ? (
+            <p className="muted">
+              Уведомления о событиях выключены в профиле. <a href={formatRoute({ name: 'profile' })}>Изменить</a>
+            </p>
+          ) : notices.length === 0 ? (
             <p className="muted">Новых сходов, потерь связи и рейсов на решение нет. Уведомления приходят из потока данных в реальном времени.</p>
           ) : (
             <ul className="notify__list">
-              {state.notices.slice(0, 30).map((n) => (
+              {notices.slice(0, 30).map((n) => (
                 <li key={n.id}>
                   <NoticeItem n={n} />
                 </li>
               ))}
             </ul>
           )}
-          {systemNoticesSupported() ? (
-            <label className="checkbox notify__system">
-              <input
-                type="checkbox"
-                checked={system}
-                onChange={(e) => {
-                  toggleSystem(e.target.checked);
-                }}
-              />
-              <span>Системные уведомления, когда вкладка свёрнута</span>
-            </label>
-          ) : null}
         </div>
       ) : null}
     </div>
   );
 }
 
-/** Всплывающие уведомления в углу экрана; новые объявляются экранным диктором. */
-export function ToastStack() {
-  const { state, now } = useLive();
-  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => new Set());
-  const lastSystem = useRef<string | null>(null);
-  const toasts = visibleToasts(state.notices, dismissed, now);
-  const newest = state.notices[0];
+/**
+ * Мост событий потока к всплывающим уведомлениям приложения: новое
+ * событие, которое проходит уровень профиля, всплывает (если всплывающие
+ * уведомления включены), критическое подаёт звуковой сигнал (если включён
+ * звук). События, полученные до появления моста, не всплывают.
+ */
+export function NoticeToasts() {
+  const { state } = useLive();
+  const { settings } = useSettings();
+  const queue = useToastQueue();
+  const seen = useRef<Set<string> | null>(null);
   useEffect(() => {
-    if (!newest || newest.id === lastSystem.current) {
+    const known = seen.current;
+    seen.current = new Set(state.notices.map((n) => n.id));
+    if (known === null) {
       return;
     }
-    lastSystem.current = newest.id;
-    if (!systemNoticesSupported() || !systemNoticesEnabled() || Notification.permission !== 'granted' || document.visibilityState !== 'hidden') {
+    const allowed = state.notices.filter((n) => !known.has(n.id) && levelAllows(settings.noticeLevel, n.kind));
+    if (allowed.length === 0) {
       return;
     }
-    try {
-      new Notification(newest.title, { body: newest.text, tag: newest.id });
-    } catch {
-      return;
+    if (settings.popups) {
+      for (const n of [...allowed].reverse()) {
+        queue.show(noticeToast(n), settings.popupDuration);
+      }
     }
-  }, [newest]);
-  return (
-    <div className="toasts" role="region" aria-label="Новые уведомления" aria-live="polite" aria-relevant="additions">
-      {toasts.map((t) => (
-        <div key={t.id} className={`toast toast--${t.kind}`}>
-          <span className={`notice__icon notice__icon--${t.kind}`} aria-hidden="true">
-            <Icon name={KIND_ICON[t.kind]} size={18} />
-          </span>
-          <div className="toast__body">
-            <p className="toast__title">{t.title}</p>
-            <p className="toast__text">{t.text}</p>
-            {t.tripId ? (
-              <a className="toast__link" href={formatRoute({ name: 'trip', tripId: t.tripId })}>
-                Открыть рейс
-              </a>
-            ) : null}
-          </div>
-          <button
-            type="button"
-            className="icon-btn toast__close"
-            aria-label={`Закрыть уведомление: ${t.title}`}
-            onClick={() => {
-              setDismissed((d) => new Set([...d, t.id]));
-            }}
-          >
-            <Icon name="cross" size={18} />
-          </button>
-        </div>
-      ))}
-    </div>
-  );
+    if (settings.sound && allowed.some((n) => n.kind !== 'decision')) {
+      playAlert();
+    }
+  }, [state.notices, settings.noticeLevel, settings.popups, settings.popupDuration, settings.sound, queue]);
+  return null;
 }

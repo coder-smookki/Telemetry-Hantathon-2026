@@ -179,7 +179,7 @@ func TestKinematicContextAcrossBoundary(t *testing.T) {
 	h.ingest(sortedCopy(msgs, pts), afterAll())
 	h.advance(afterAll())
 	ctx := context.Background()
-	win, _ := h.eng.assigner.Window("T2")
+	win, _ := h.eng.table().Window("T2")
 	got, err := h.eng.tripObservations(ctx, "T2", win)
 	if err != nil {
 		t.Fatal(err)
@@ -337,7 +337,7 @@ func TestQualityEventsInVerdict(t *testing.T) {
 	if v := h.latest("T1"); v.Revision != prev.Revision || speedEvents(v) != 1 {
 		t.Fatalf("quality-only change created revision %d (prev %d)", v.Revision, prev.Revision)
 	}
-	win, _ := h.eng.assigner.Window("T1")
+	win, _ := h.eng.table().Window("T1")
 	obs, err := h.eng.tripObservations(context.Background(), "T1", win)
 	if err != nil {
 		t.Fatal(err)

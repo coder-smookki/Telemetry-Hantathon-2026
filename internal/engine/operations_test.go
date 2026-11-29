@@ -48,9 +48,11 @@ func auditActions(t *testing.T, e *Engine) []string {
 
 // TestManualDecisionSticky проверяет ручной зачёт: новая ревизия с итогом
 // диспетчера, автоматическим итогом и кодом MANUAL_CREDIT; повтор того же
-// решения ревизию не создаёт; поздние данные меняют автоматический итог, но
-// не итог диспетчера, и причина ревизии это отмечает; отмена возвращает
-// автоматический итог; каждое действие записано в аудит.
+// решения ревизию не создаёт; поздние данные в пределах даты суточного
+// наряда меняют автоматический итог, но не итог диспетчера (решение
+// заказчика 3), причина ревизии это отмечает и поднимается «нужно повторное
+// решение»; отмена возвращает автоматический итог; каждое действие записано
+// в аудит.
 func TestManualDecisionSticky(t *testing.T) {
 	ctx := context.Background()
 	h := newHarness(t)
@@ -85,15 +87,18 @@ func TestManualDecisionSticky(t *testing.T) {
 	if revised, _ := h.eng.Recompute(ctx, "T1"); len(revised) != 0 {
 		t.Fatalf("recompute without new data created a revision: %v", revised)
 	}
-	nextDay := t1Start.Add(24 * time.Hour)
+	sameDay := afterAll().Add(time.Hour)
 	all := tripMessages(pts, "T1", true)
-	h.ingest(all[len(live):], nextDay)
+	h.ingest(all[len(live):], sameDay)
 	if len(late) != len(all)-len(live) {
 		t.Fatalf("split mismatch: %d late of %d", len(late), len(all))
 	}
 	after := h.latest("T1")
 	if after.Revision != v.Revision+1 || after.Result != domain.TriPass || after.AutoResult != domain.TriPass || after.Manual == nil {
 		t.Fatalf("after late data: rev %d result %s auto %s manual %v", after.Revision, after.Result, after.AutoResult, after.Manual)
+	}
+	if after.NeedsDecision.Since.IsZero() || !strings.Contains(after.ChangeReason, "нужно повторное решение") {
+		t.Fatalf("auto result changed under a manual decision without needs_decision: %+v %q", after.NeedsDecision, after.ChangeReason)
 	}
 	if !strings.HasPrefix(after.ChangeReason, "new data: ") || !strings.Contains(after.ChangeReason, "auto FAIL->PASS") || !strings.HasSuffix(after.ChangeReason, "manual PASS kept") {
 		t.Fatalf("change reason = %q", after.ChangeReason)

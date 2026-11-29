@@ -51,6 +51,31 @@ const (
 	CodeInternal          = "INTERNAL"
 )
 
+// Коды ошибок волны 5: решение принято по устаревшей ревизии (409, тело
+// RevisionConflict с current_revision), ключ Idempotency-Key повторён с
+// другим телом (422), окно пересчёта закрыто для роли (403), действие
+// требует причины (400), неизвестные вариант маршрута, оповещение, выход и
+// предложение ТС (404).
+const (
+	CodeRevisionChanged      = "REVISION_CHANGED"
+	CodeIdempotencyReused    = "IDEMPOTENCY_KEY_REUSED"
+	CodeRecomputeWindowClose = "RECOMPUTE_WINDOW_CLOSED"
+	CodeReasonRequired       = "REASON_REQUIRED"
+	CodePatternNotFound      = "PATTERN_NOT_FOUND"
+	CodeAlertNotFound        = "ALERT_NOT_FOUND"
+	CodeBlockNotFound        = "BLOCK_NOT_FOUND"
+	CodeSuggestionNotFound   = "SUGGESTION_NOT_FOUND"
+)
+
+// RevisionConflictBody - тело ответа 409 на ручное решение: код, описание и
+// номер последней ревизии рейса (только с REVISION_CHANGED), чтобы клиент
+// перечитал карточку и показал диспетчеру изменившийся рейс.
+type RevisionConflictBody struct {
+	Code            string `json:"code"`
+	Message         string `json:"message"`
+	CurrentRevision int    `json:"current_revision,omitempty"`
+}
+
 // requestError - ошибка разбора запроса с HTTP-статусом и кодом ответа.
 type requestError struct {
 	status  int
@@ -73,7 +98,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	body, err := json.Marshal(v)
 	if err != nil {
 		status = http.StatusInternalServerError
-		body, _ = json.Marshal(ErrorBody{Code: CodeInternal, Message: "response encoding failed"})
+		body, _ = json.Marshal(ErrorBody{Code: CodeInternal, Message: "не удалось сформировать ответ"})
 	}
 	h := w.Header()
 	h.Set("Content-Type", "application/json; charset=utf-8")
@@ -100,33 +125,49 @@ func writeRequestError(w http.ResponseWriter, e *requestError) {
 // подробностей клиенту.
 func (s *server) engineError(w http.ResponseWriter, op string, err error) {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		writeError(w, http.StatusServiceUnavailable, CodeTimeout, "request timed out")
+		writeError(w, http.StatusServiceUnavailable, CodeTimeout, "срок обработки запроса истёк")
 		return
 	}
 	if errors.Is(err, ports.ErrNotSupported) {
 		s.log.Info("api: operation not supported in this mode", "op", op)
-		writeError(w, http.StatusConflict, CodeNotSupported, "operation "+op+" is not supported in this ingest mode")
+		writeNotSupported(w, op)
 		return
 	}
 	s.log.Error("api: engine call failed", "op", op, "error", err)
-	writeError(w, http.StatusInternalServerError, CodeInternal, "internal error")
+	writeError(w, http.StatusInternalServerError, CodeInternal, "внутренняя ошибка сервера")
+}
+
+// writeNotSupported отвечает 409 NOT_SUPPORTED: операция op не выполняется
+// сервером в его режиме приёма или ядро этой сборки её не поддерживает.
+func writeNotSupported(w http.ResponseWriter, op string) {
+	writeError(w, http.StatusConflict, CodeNotSupported, "операция «"+op+"» не выполняется сервером в этом режиме")
 }
 
 // opError отвечает на ошибку операции роли op (ручное решение, пересчёт,
-// зоны, сводка, аудит): ports.ErrNotFound - 404 с кодом notFound,
-// ports.ErrNoDecision - 404 DECISION_NOT_FOUND, ports.ErrInvalid - 400
-// INVALID_PARAMETER с описанием нарушения, ports.ErrNotEvaluated - 409
-// TRIP_NOT_EVALUATED; прочие ошибки - как engineError.
+// зоны, сводка, аудит, назначение ТС, переоценка, оповещения):
+// ports.ErrNotFound - 404 с кодом notFound, ports.ErrNoDecision - 404
+// DECISION_NOT_FOUND, ports.ErrInvalid - 400 INVALID_PARAMETER с описанием
+// нарушения, ports.ErrNotEvaluated - 409 TRIP_NOT_EVALUATED,
+// ports.ErrReasonRequired - 400 REASON_REQUIRED,
+// ports.ErrRecomputeWindowClosed - 403 RECOMPUTE_WINDOW_CLOSED,
+// ports.ErrIdempotencyConflict - 422 IDEMPOTENCY_KEY_REUSED; прочие ошибки
+// - как engineError.
 func (s *server) opError(w http.ResponseWriter, op string, err error, notFound string) {
 	switch {
 	case errors.Is(err, ports.ErrNotFound):
-		writeError(w, http.StatusNotFound, notFound, "not found")
+		writeError(w, http.StatusNotFound, notFound, "объект не найден")
 	case errors.Is(err, ports.ErrNoDecision):
-		writeError(w, http.StatusNotFound, CodeDecisionNotFound, "trip has no manual decision")
+		writeError(w, http.StatusNotFound, CodeDecisionNotFound, "у рейса нет действующего ручного решения")
 	case errors.Is(err, ports.ErrInvalid):
 		writeError(w, http.StatusBadRequest, CodeInvalidParameter, strings.TrimPrefix(err.Error(), ports.ErrInvalid.Error()+": "))
 	case errors.Is(err, ports.ErrNotEvaluated):
-		writeError(w, http.StatusConflict, CodeTripNotEvaluated, "trip has no evaluated revision yet")
+		writeError(w, http.StatusConflict, CodeTripNotEvaluated, "у рейса ещё нет рассчитанной ревизии")
+	case errors.Is(err, ports.ErrReasonRequired):
+		writeError(w, http.StatusBadRequest, CodeReasonRequired, "укажите причину действия")
+	case errors.Is(err, ports.ErrRecomputeWindowClosed):
+		writeError(w, http.StatusForbidden, CodeRecomputeWindowClose, "горизонт исправлений рейса закончился: пересчитать рейс может только инженер данных с причиной")
+	case errors.Is(err, ports.ErrIdempotencyConflict):
+		writeError(w, http.StatusUnprocessableEntity, CodeIdempotencyReused, "ключ Idempotency-Key уже использован для запроса с другим содержанием")
 	default:
 		s.engineError(w, op, err)
 	}
