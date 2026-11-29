@@ -12,6 +12,7 @@ import (
 	"transitlab/internal/api"
 	"transitlab/internal/domain"
 	"transitlab/internal/engine"
+	"transitlab/internal/plan"
 )
 
 // errConfig возвращается (в обёртке с подробностями) при недопустимых
@@ -38,28 +39,54 @@ const defaultAdvanceEvery = 5 * time.Second
 // которых браузеру разрешены запросы к API и WebSocket (пусто - только
 // собственный адрес). RateLimit и RateBurst - частота запросов одного
 // ключа в секунду и наибольший всплеск (0 у RateLimit - без ограничения).
+// Limits - пределы приёма и потоков WebSocket (0 - значение по умолчанию
+// API). PolicyVersion - версия политики в реестре политик (0 - 1),
+// CorrectionHorizonDays - горизонт исправлений региона в сутках (0 - 7).
+// ServiceDates - даты обслуживания, на которые рейсы плана материализуются
+// по календарю и расписанию плана (пусто - рейсы плана как есть),
+// OrderPath - файл суточного наряда (назначения ТС и привязки устройств),
+// который загружается в ядро при запуске.
 type config struct {
-	Listen           string
-	PlanPath         string
-	KeysPath         string
-	TenantID         string
-	PolicyID         string
-	ThresholdM       float64
-	HoldS            int
-	FinalizeGraceS   int
-	KinematicMarginS float64
-	SourceTZ         listFlag
-	DevicePatterns   listFlag
-	AdvanceEvery     time.Duration
-	ShutdownTimeout  time.Duration
-	DatabaseURL      string
-	Migrate          bool
-	WebDir           string
-	IngestMode       string
-	NatsURL          string
-	AllowedOrigins   listFlag
-	RateLimit        float64
-	RateBurst        int
+	Listen                string
+	PlanPath              string
+	KeysPath              string
+	TenantID              string
+	PolicyID              string
+	PolicyVersion         int
+	ThresholdM            float64
+	HoldS                 int
+	FinalizeGraceS        int
+	CorrectionHorizonDays int
+	KinematicMarginS      float64
+	SourceTZ              listFlag
+	DevicePatterns        listFlag
+	ServiceDates          listFlag
+	OrderPath             string
+	AdvanceEvery          time.Duration
+	ShutdownTimeout       time.Duration
+	DatabaseURL           string
+	Migrate               bool
+	WebDir                string
+	IngestMode            string
+	NatsURL               string
+	AllowedOrigins        listFlag
+	RateLimit             float64
+	RateBurst             int
+	Limits                limits
+}
+
+// limits - пределы API из флагов: тело запроса телематики в байтах, число
+// записей в пачке, пачки в обработке на ключ и на сервис, открытые потоки
+// WebSocket на ключ, на арендатора и на сервис (0 - значение по умолчанию
+// internal/api).
+type limits struct {
+	MaxBodyBytes    int64
+	MaxRecords      int
+	MaxIngestPerKey int
+	MaxIngest       int
+	WSMaxPerKey     int
+	WSMaxPerTenant  int
+	WSMax           int
 }
 
 // listFlag - повторяемый строковый флаг.
@@ -74,9 +101,14 @@ func (l *listFlag) Set(v string) error {
 	return nil
 }
 
-// readPlan читает опубликованный план из path. Ошибка errConfig - путь не
-// задан или в плане нет вариантов маршрута.
-func readPlan(path string) (domain.Plan, error) {
+// readPlan читает опубликованный план из path и, если заданы даты
+// обслуживания dates, материализует его рейсы на эти даты по календарю и
+// расписанию плана (plan.Materialize; рейсы самого плана с этими датами
+// сохраняются): рейсы всех дат объединяются по плановому началу. Ошибка
+// errConfig - путь не задан, в плане нет вариантов маршрута, дата не в
+// формате YYYY-MM-DD, рейсы не материализуются или ни на одну дату нет
+// рейсов.
+func readPlan(path string, dates []string) (domain.Plan, error) {
 	if path == "" {
 		return domain.Plan{}, fmt.Errorf("%w: flag -plan is required", errConfig)
 	}
@@ -91,7 +123,57 @@ func readPlan(path string) (domain.Plan, error) {
 	if len(p.Patterns) == 0 {
 		return domain.Plan{}, fmt.Errorf("%w: %s: plan has no route patterns", errConfig, path)
 	}
-	return p, nil
+	if len(dates) == 0 {
+		return p, nil
+	}
+	return materializeDates(p, dates)
+}
+
+// materializeDates возвращает план p с рейсами дат обслуживания dates
+// (plan.Materialize для каждой даты, без повторов дат), упорядоченными по
+// плановому началу и идентификатору. Ошибка errConfig - неверная дата,
+// рейсы не материализуются, повтор идентификатора рейса между датами или
+// ни одного рейса.
+func materializeDates(p domain.Plan, dates []string) (domain.Plan, error) {
+	out := p
+	out.Trips = nil
+	seen := map[string]bool{}
+	ids := map[string]bool{}
+	for _, d := range dates {
+		d = strings.TrimSpace(d)
+		if seen[d] {
+			continue
+		}
+		seen[d] = true
+		day, _, err := plan.Materialize(p, d)
+		if err != nil {
+			return domain.Plan{}, fmt.Errorf("%w: -service-date %s: %v", errConfig, d, err)
+		}
+		for _, t := range day.Trips {
+			if ids[t.TripID] {
+				return domain.Plan{}, fmt.Errorf("%w: -service-date %s: trip %s is planned on several dates", errConfig, d, t.TripID)
+			}
+			ids[t.TripID] = true
+			if t.ServiceDate == "" {
+				t.ServiceDate = d
+			}
+			out.Trips = append(out.Trips, t)
+		}
+	}
+	if len(out.Trips) == 0 {
+		return domain.Plan{}, fmt.Errorf("%w: no trips on the service dates %v", errConfig, dates)
+	}
+	sort.SliceStable(out.Trips, func(i, j int) bool {
+		a, b := out.Trips[i], out.Trips[j]
+		if !a.PlannedStart.Equal(b.PlannedStart) {
+			return a.PlannedStart.Before(b.PlannedStart)
+		}
+		return a.TripID < b.TripID
+	})
+	if len(seen) == 1 {
+		out.ServiceDate = strings.TrimSpace(dates[0])
+	}
+	return out, nil
 }
 
 // readKeys читает ключи доступа из JSON-файла path (объект «значение ключа
@@ -137,11 +219,14 @@ func keysFileWarning(path string, keys map[string]api.Key) string {
 }
 
 // apiOptions возвращает настройки API по флагам cfg: ключи keys, шаблоны
-// разрешённых адресов браузера и частоту запросов ключа (0 у -rate-limit -
-// без ограничения). Ошибка errConfig - шаблон адреса недопустим или
-// всплеск отрицателен.
+// разрешённых адресов браузера, частоту запросов ключа (0 у -rate-limit -
+// без ограничения) и пределы приёма и потоков WebSocket. Ошибка errConfig
+// - шаблон адреса недопустим, всплеск или предел отрицателен.
 func apiOptions(cfg config, keys map[string]api.Key) (api.Options, error) {
-	o := api.Options{Keys: keys, AllowedOrigins: []string(cfg.AllowedOrigins), RateLimit: cfg.RateLimit, RateBurst: cfg.RateBurst}
+	l := cfg.Limits
+	o := api.Options{Keys: keys, AllowedOrigins: []string(cfg.AllowedOrigins), RateLimit: cfg.RateLimit, RateBurst: cfg.RateBurst,
+		MaxBodyBytes: l.MaxBodyBytes, MaxRecords: l.MaxRecords, MaxIngestPerKey: l.MaxIngestPerKey, MaxIngest: l.MaxIngest,
+		WSMaxPerKey: l.WSMaxPerKey, WSMaxPerTenant: l.WSMaxPerTenant, WSMax: l.WSMax}
 	if cfg.RateLimit <= 0 {
 		o.RateLimit = -1
 	}
@@ -202,18 +287,34 @@ func parseDevicePatterns(values []string, p domain.Plan) (map[string][]string, e
 	return out, nil
 }
 
-// buildPolicy возвращает политику по умолчанию с идентификатором id,
-// порогом схода thresholdM (м), удержанием holdS (с) и допуском FINISHED
-// graceS (с; отрицательное значение оставляет значение по умолчанию).
-// Ошибка errConfig - порог не положителен или удержание отрицательно.
-func buildPolicy(id string, thresholdM float64, holdS, graceS int) (domain.Policy, error) {
-	if thresholdM <= 0 || holdS < 0 {
-		return domain.Policy{}, fmt.Errorf("%w: -threshold must be positive and -hold non-negative", errConfig)
+// buildPolicy возвращает политику по умолчанию с идентификатором
+// -policy-id и версией -policy-version (0 - 1), порогом схода -threshold
+// (м), удержанием -hold (с), допуском FINISHED -finalize-grace (с;
+// отрицательное значение оставляет значение по умолчанию) и горизонтом
+// исправлений -correction-horizon-days (0 - 7 суток). Ошибка errConfig -
+// порог не положителен, удержание или версия отрицательны, горизонт вне
+// 1-31 суток.
+func buildPolicy(cfg config) (domain.Policy, error) {
+	horizon := cfg.CorrectionHorizonDays
+	if horizon == 0 {
+		horizon = domain.DefaultCorrectionHorizonDays
 	}
-	pol := domain.DefaultPolicy(id, thresholdM)
-	pol.TraceHoldS = holdS
-	if graceS >= 0 {
-		pol.FinalizeGraceS = graceS
+	switch {
+	case cfg.ThresholdM <= 0 || cfg.HoldS < 0:
+		return domain.Policy{}, fmt.Errorf("%w: -threshold must be positive and -hold non-negative", errConfig)
+	case cfg.PolicyVersion < 0:
+		return domain.Policy{}, fmt.Errorf("%w: -policy-version must be at least 1", errConfig)
+	case horizon < domain.MinCorrectionHorizonDays || horizon > domain.MaxCorrectionHorizonDays:
+		return domain.Policy{}, fmt.Errorf("%w: -correction-horizon-days must be %d-%d", errConfig, domain.MinCorrectionHorizonDays, domain.MaxCorrectionHorizonDays)
+	}
+	pol := domain.DefaultPolicy(cfg.PolicyID, cfg.ThresholdM)
+	if cfg.PolicyVersion > 0 {
+		pol.Version = cfg.PolicyVersion
+	}
+	pol.TraceHoldS = cfg.HoldS
+	pol.CorrectionHorizonDays = horizon
+	if cfg.FinalizeGraceS >= 0 {
+		pol.FinalizeGraceS = cfg.FinalizeGraceS
 	}
 	return pol, nil
 }

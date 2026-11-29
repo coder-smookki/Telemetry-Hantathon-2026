@@ -160,8 +160,10 @@ func TestDepotStayIsNotGroupSpoof(t *testing.T) {
 
 // TestGroupSpoofDetectionCost проверяет время обнаружения при подмене у
 // всего парка: 60 ТС каждые 10 с два часа в одной точке (43 200 точек) -
-// одно предложение со всеми устройствами за доли секунды (с детектором гонок
-// предел в десять раз больше); отменённый контекст прерывает поиск.
+// одно предложение со всеми устройствами за доли секунды процессорного
+// времени (с детектором гонок, который замедляет этот код в 15 раз, предел
+// в двадцать раз больше; квадратичный рост дал бы минуты); отменённый
+// контекст прерывает поиск.
 func TestGroupSpoofDetectionCost(t *testing.T) {
 	pol := domain.DefaultPolicy("t", 100)
 	var pts []SpoofPoint
@@ -179,11 +181,12 @@ func TestGroupSpoofDetectionCost(t *testing.T) {
 	}
 	limit := time.Second
 	if raceDetector {
-		limit *= 10
+		limit *= 20
 	}
-	started := time.Now()
+	started := processCPU()
 	got := detect(t, pts, pol, t0.Add(2*time.Hour))
-	took := time.Since(started)
+	took := processCPU() - started
+	t.Logf("detection CPU time %s", took)
 	if len(got) != 1 || len(got[0].Devices) != 60 || !got[0].Truncated || len(got[0].Evidence) != maxSpoofCandidates {
 		t.Fatalf("suggestions %d, first devices %d truncated %v evidence %d", len(got), len(got[0].Devices), got[0].Truncated, len(got[0].Evidence))
 	}

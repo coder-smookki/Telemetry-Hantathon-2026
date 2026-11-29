@@ -33,6 +33,14 @@ type TripPage struct {
 // нарушениями и доказательными событиями (разрывы наблюдений, критические
 // стоянки, события качества ГЛОНАСС/GPS). Неизвестные моменты времени передаются
 // как null, а не как нулевая дата.
+//
+// Поля волны 5 (отсутствуют, пока ядро их не заполняет): ServiceDate -
+// дата обслуживания, Timezone - пояс плана (IANA) для показа времени рейса
+// в местном времени маршрута, BlockID - выход наряда, Bucket - корзина
+// сводки, Pending - данные после окна автоматического пересчёта, ждущие
+// человека (живое состояние сводки рейса, иначе состояние ревизии),
+// NeedsDecision - нужно повторное решение при действующем ручном решении,
+// Window - окна пересчёта рейса.
 type TripView struct {
 	TripID         string               `json:"trip_id"`
 	PatternID      string               `json:"pattern_id"`
@@ -51,6 +59,14 @@ type TripView struct {
 	LastEventTime  *time.Time           `json:"last_event_time"`
 	LastReceivedAt *time.Time           `json:"last_received_at"`
 	Verdict        domain.Verdict       `json:"verdict"`
+
+	ServiceDate   string                 `json:"service_date,omitempty"`
+	Timezone      string                 `json:"timezone,omitempty"`
+	BlockID       string                 `json:"block_id,omitempty"`
+	Bucket        ports.SummaryBucket    `json:"bucket,omitempty"`
+	Pending       domain.PendingData     `json:"pending,omitzero"`
+	NeedsDecision domain.NeedsDecision   `json:"needs_decision,omitzero"`
+	Window        domain.RecomputeWindow `json:"recompute_window,omitzero"`
 }
 
 // RevisionList - все ревизии вердикта рейса по возрастанию номера.
@@ -218,9 +234,9 @@ func parseEnumSet(q url.Values, name string, allowed []string) (map[string]bool,
 				ok = slices.Contains(allowed, v)
 			}
 			if !ok {
-				msg := fmt.Sprintf("%s: unsupported value %q", name, v)
+				msg := fmt.Sprintf("%s: недопустимое значение %q", name, v)
 				if allowed != nil {
-					msg += "; allowed: " + strings.Join(allowed, ", ")
+					msg += "; допустимы: " + strings.Join(allowed, ", ")
 				}
 				return nil, badRequest(CodeInvalidParameter, msg)
 			}
@@ -241,7 +257,7 @@ func parseLimit(raw string, def, maxLimit int) (int, *requestError) {
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil || n < 1 {
-		return 0, badRequest(CodeInvalidParameter, "limit must be a positive integer")
+		return 0, badRequest(CodeInvalidParameter, "limit: целое число больше 0")
 	}
 	return min(n, maxLimit), nil
 }
@@ -260,11 +276,11 @@ func decodeTripCursor(raw string) (*tripCursor, *requestError) {
 	}
 	b, err := base64.RawURLEncoding.DecodeString(raw)
 	if err != nil {
-		return nil, badRequest(CodeInvalidCursor, "cursor is malformed")
+		return nil, badRequest(CodeInvalidCursor, "курсор повреждён")
 	}
 	var c tripCursor
 	if err := json.Unmarshal(b, &c); err != nil || c.TripID == "" {
-		return nil, badRequest(CodeInvalidCursor, "cursor is malformed")
+		return nil, badRequest(CodeInvalidCursor, "курсор повреждён")
 	}
 	return &c, nil
 }
@@ -278,15 +294,16 @@ func unescapedParam(r *http.Request, name string) (string, bool) {
 	return v, err == nil
 }
 
-// handleTrip отдаёт карточку рейса по последней ревизии вердикта; рейс без
-// ревизий или рейс другого арендатора - 404 TRIP_NOT_FOUND (существование
-// чужого рейса не раскрывается), некорректное экранирование
-// идентификатора - 400 INVALID_PARAMETER.
+// handleTrip отдаёт карточку рейса по последней ревизии вердикта с живым
+// состоянием сводки рейса (дата обслуживания, пояс плана, выход, корзина,
+// ожидающие данные, окна пересчёта); рейс без ревизий или рейс другого
+// арендатора - 404 TRIP_NOT_FOUND (существование чужого рейса не
+// раскрывается), некорректное экранирование идентификатора - 400
+// INVALID_PARAMETER.
 func (s *server) handleTrip(w http.ResponseWriter, r *http.Request) {
 	k, _ := keyFrom(r.Context())
-	id, valid := unescapedParam(r, "tripID")
+	id, valid := tripParam(w, r)
 	if !valid {
-		writeError(w, http.StatusBadRequest, CodeInvalidParameter, "trip id is not valid percent-encoding")
 		return
 	}
 	v, ok, err := s.engine.Trip(r.Context(), id)
@@ -295,10 +312,41 @@ func (s *server) handleTrip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok || v.TenantID == "" || v.TenantID != k.TenantID {
-		writeError(w, http.StatusNotFound, CodeTripNotFound, "trip not found")
+		writeError(w, http.StatusNotFound, CodeTripNotFound, "рейс не найден")
 		return
 	}
-	writeJSON(w, http.StatusOK, newTripView(v))
+	view := newTripView(v)
+	trips, err := s.engine.Trips(r.Context())
+	if err != nil {
+		s.engineError(w, "trips", err)
+		return
+	}
+	for _, t := range tenantTrips(trips, k.TenantID) {
+		if t.TripID == id {
+			view = view.withSummary(t)
+			break
+		}
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+// withSummary дополняет карточку живым состоянием сводки рейса t: пояс
+// плана, выход и окна пересчёта берутся из сводки; дата обслуживания и
+// корзина - из сводки, а без них остаются по ревизии; ожидающие данные -
+// из сводки, а если там их нет, остаются из ревизии (состояние на момент
+// записи).
+func (tv TripView) withSummary(t ports.TripSummary) TripView {
+	tv.ServiceDate = cmp.Or(t.ServiceDate, tv.ServiceDate)
+	tv.Timezone = cmp.Or(t.Timezone, tv.Timezone)
+	tv.BlockID = cmp.Or(t.BlockID, tv.BlockID)
+	tv.Bucket = cmp.Or(t.Bucket, tv.Bucket)
+	if !t.Window.AutoUntil.IsZero() || !t.Window.HorizonUntil.IsZero() {
+		tv.Window = t.Window
+	}
+	if t.Pending.Count > 0 {
+		tv.Pending = t.Pending
+	}
+	return tv
 }
 
 // handleRevisions отдаёт все ревизии вердикта рейса по возрастанию номера;
@@ -307,9 +355,8 @@ func (s *server) handleTrip(w http.ResponseWriter, r *http.Request) {
 // INVALID_PARAMETER.
 func (s *server) handleRevisions(w http.ResponseWriter, r *http.Request) {
 	k, _ := keyFrom(r.Context())
-	id, valid := unescapedParam(r, "tripID")
+	id, valid := tripParam(w, r)
 	if !valid {
-		writeError(w, http.StatusBadRequest, CodeInvalidParameter, "trip id is not valid percent-encoding")
 		return
 	}
 	items, err := s.engine.Revisions(r.Context(), id)
@@ -321,14 +368,17 @@ func (s *server) handleRevisions(w http.ResponseWriter, r *http.Request) {
 		return v.TenantID == "" || v.TenantID != k.TenantID
 	})
 	if len(items) == 0 {
-		writeError(w, http.StatusNotFound, CodeTripNotFound, "trip not found")
+		writeError(w, http.StatusNotFound, CodeTripNotFound, "рейс не найден")
 		return
 	}
 	slices.SortStableFunc(items, func(a, b domain.Verdict) int { return cmp.Compare(a.Revision, b.Revision) })
 	writeJSON(w, http.StatusOK, RevisionList{TripID: id, Items: items})
 }
 
-// newTripView строит карточку рейса по ревизии вердикта v.
+// newTripView строит карточку рейса по ревизии вердикта v: поля волны 5,
+// которые есть в ревизии (дата обслуживания, ожидающие данные на момент
+// записи, повторное решение), переносятся из неё, корзина считается по
+// ревизии (bucketOf).
 func newTripView(v domain.Verdict) TripView {
 	reasons := v.ReasonCodes
 	if reasons == nil {
@@ -352,6 +402,10 @@ func newTripView(v domain.Verdict) TripView {
 		LastEventTime:  optTime(v.Coverage.LastEventTime),
 		LastReceivedAt: optTime(v.Coverage.LastReceivedAt),
 		Verdict:        v,
+		ServiceDate:    v.ServiceDate,
+		Bucket:         ports.BucketOf(v),
+		Pending:        v.Pending,
+		NeedsDecision:  v.NeedsDecision,
 	}
 }
 

@@ -16,12 +16,16 @@ import (
 )
 
 // Заголовки сообщений сырой телематики: арендатор, источник, формат и
-// время приёма сервером (RFC 3339 с наносекундами, UTC).
+// время приёма сервером (RFC 3339 с наносекундами, UTC). HeaderChannel -
+// канал приёма ports.RawMessage.Channel (волна 5, telemetry-05): ставится
+// только для непустого канала, поэтому сообщения живого потока не
+// меняются; без заголовка доставка - живой поток.
 const (
 	HeaderTenant     = "Transit-Tenant"
 	HeaderSource     = "Transit-Source"
 	HeaderFormat     = "Transit-Format"
 	HeaderReceivedAt = "Transit-Received-At"
+	HeaderChannel    = "Transit-Channel"
 )
 
 // Заголовки мёртвых писем: причина, исходная тема, позиция в потоке сырья,
@@ -209,6 +213,9 @@ func (p *Publisher) message(m ports.RawMessage, receivedAt time.Time) (*nats.Msg
 	if !validFormat(m.Format) {
 		return nil, fmt.Errorf("%w: format %q", ErrMessage, m.Format)
 	}
+	if !validChannel(m.Channel) {
+		return nil, fmt.Errorf("%w: channel %q", ErrMessage, m.Channel)
+	}
 	lane := p.classify(m, receivedAt)
 	subject, err := TelemetrySubject(lane, m.TenantID, m.SourceID)
 	if err != nil {
@@ -220,6 +227,9 @@ func (p *Publisher) message(m ports.RawMessage, receivedAt time.Time) (*nats.Msg
 	nm.Header.Set(HeaderSource, m.SourceID)
 	nm.Header.Set(HeaderFormat, m.Format)
 	nm.Header.Set(HeaderReceivedAt, receivedAt.UTC().Format(time.RFC3339Nano))
+	if m.Channel != "" {
+		nm.Header.Set(HeaderChannel, m.Channel)
+	}
 	return nm, nil
 }
 
@@ -252,11 +262,21 @@ func DecodeDelivery(subject string, h nats.Header, data []byte) (Delivery, error
 	if err != nil {
 		return Delivery{}, fmt.Errorf("%w: received_at: %v", ErrMessage, err)
 	}
+	channel := h.Get(HeaderChannel)
+	if !validChannel(channel) {
+		return Delivery{}, fmt.Errorf("%w: channel %q", ErrMessage, channel)
+	}
 	return Delivery{
-		Message:    ports.RawMessage{TenantID: tenant, SourceID: source, Format: format, Payload: data},
+		Message:    ports.RawMessage{TenantID: tenant, SourceID: source, Format: format, Payload: data, Channel: channel},
 		ReceivedAt: received.UTC(),
 		Lane:       lane,
 	}, nil
+}
+
+// validChannel сообщает, допустим ли канал приёма: пусто (живой поток),
+// ports.ChannelLive или ports.ChannelHistory.
+func validChannel(c string) bool {
+	return c == "" || c == ports.ChannelLive || c == ports.ChannelHistory
 }
 
 // validFormat сообщает, допустимо ли имя формата: 1-32 символа из строчных

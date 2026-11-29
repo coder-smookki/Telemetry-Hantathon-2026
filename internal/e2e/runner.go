@@ -15,18 +15,22 @@ import (
 )
 
 // SimRun - сквозной прогон симулятора: имя, сценарий, план (нулевой -
-// встроенный план сценария), источник телематики и предельный размер
-// пачки в точках (0 - без ограничения).
+// встроенный план сценария), источник телематики, предельный размер
+// пачки в точках (0 - без ограничения) и ожидание завершения рейсов
+// рабочим процессом в режиме брокера.
 type SimRun struct {
 	Name     string
 	Scenario sim.Scenario
 	Plan     domain.Plan
 	SourceID string
 	MaxBatch int
+	Settle   Settle
 }
 
 // SimResult - итог сквозного прогона: счётчики симулятора, итог доставки,
-// рейсы с новой ревизией при переводе в FINISHED, сводка рейсов, ожидаемые
+// рейсы с новой ревизией при переводе в FINISHED (в режиме брокера рейсы
+// завершает рабочий процесс: BusMode и время ожидания SettledS), сводка
+// рейсов, ожидаемые
 // по истине итоги и рейсы с расхождением, рейсы, где решение API отличается
 // от эталона «вся история сразу», рейсы с разрывом нумерации ревизий и
 // метрики QA по сходам. Outcomes и Verdicts - полные данные API для
@@ -38,6 +42,8 @@ type SimResult struct {
 	Counts           sim.Counts                `json:"sim_counts"`
 	Delivery         Stats                     `json:"delivery"`
 	AdvanceRevised   int                       `json:"advance_revised"`
+	BusMode          bool                      `json:"bus_mode,omitempty"`
+	SettledS         float64                   `json:"settled_s,omitempty"`
 	Trips            []TripLine                `json:"trips"`
 	Expected         map[string]domain.Tri     `json:"expected"`
 	ExpectedMismatch []string                  `json:"expected_mismatch"`
@@ -53,7 +59,8 @@ type SimResult struct {
 
 // RunSim выполняет прогон run: симулятор в процессе, доставка пачек в
 // порядке приёма через клиент c (перед каждой пачкой вызывается before),
-// перевод рейсов в FINISHED, чтение итогов через API, эталон «вся история
+// перевод рейсов в FINISHED (в режиме брокера - ожидание, пока их завершит
+// рабочий процесс, AdvanceOrSettle), чтение итогов через API, эталон «вся история
 // сразу» с политикой pol и оценка QA сходов против истины. Момент перевода
 // в FINISHED задаёт advanceAt по моменту finishAfter, когда все рейсы уже
 // завершены по плану и все точки приняты (nil или нулевой результат -
@@ -89,11 +96,11 @@ func RunSim(ctx context.Context, c *Client, run SimRun, pol domain.Policy, befor
 	if advanceAt != nil {
 		asOf = advanceAt(finishAfter)
 	}
-	adv, err := c.Advance(ctx, asOf)
+	adv, err := c.AdvanceOrSettle(ctx, asOf, run.Settle)
 	if err != nil {
 		return res, err
 	}
-	res.AdvanceRevised = len(adv.Revised)
+	res.AdvanceRevised, res.BusMode, res.SettledS = len(adv.Result.Revised), adv.BusMode, adv.SettledS
 	if res.Outcomes, err = Collect(ctx, c); err != nil {
 		return res, err
 	}

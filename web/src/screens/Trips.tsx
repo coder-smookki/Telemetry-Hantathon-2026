@@ -1,220 +1,233 @@
 /**
- * Список рейсов с фильтрами по состоянию (жизненный цикл, решение,
- * статус решения) через параметры API, поиском по рейсу и ТС и
- * постраничной загрузкой. Строки на экране обновляются по сообщениям
- * trip.revised потока изменений без перезагрузки списка.
+ * Рейсы (D02): поиск по автобусу, рейсу и маршруту, фильтры периода
+ * (сегодня, вчера, последние 7 и 30 дней, свой период, все дни плана),
+ * маршрута, решения и причины, вкладки с числом рейсов (все, в пути,
+ * завершены, недостаточно данных, ручные решения, ждут решения) и таблица
+ * рейсов: время и маршрут, ТС и конечные, ход по остановкам, решение
+ * (окончательное - заливка, предварительное - пунктир), причина, ревизия и
+ * быстрые действия по роли. Все рейсы арендатора приходят в снимке потока
+ * изменений, строки обновляются по сообщениям trip.revised; подробности
+ * строк берутся из карточек рейсов. Период отбирает рейсы по дню
+ * обслуживания (местная дата планового начала), и вкладки, счётчики и
+ * списки маршрутов и причин считаются по рейсам периода. Если в плане нет
+ * рейсов на сегодня, период по умолчанию показывает все дни плана и
+ * говорит об этом.
  */
 import { useMemo, useState } from 'react';
-import type { TripPage, TripSummary } from '../api/types';
+import type { TripSummary } from '../api/types';
 import { useLive, useSession } from '../app/context';
-import { formatRoute, navigate, type TripsQuery } from '../app/router';
-import { useAsync } from '../app/useAsync';
+import { usePatterns, useTripCards } from '../app/data';
+import { formatRoute, navigate, tripRoute, type TripsQuery } from '../app/router';
+import { Icon } from '../components/Icon';
+import { PeriodControl } from '../components/PeriodControl';
 import { RecomputeRange } from '../components/TripActions';
-import { Card, Chip, Empty, ErrorState, Loading, PageHeader } from '../components/ui';
-import { formatWindow, plural, timeZoneLabel } from '../domain/format';
-import { lifecycleView, reasonText, resultView, statusView } from '../domain/verdict';
+import { Card, Empty, FilterSelect, Loading, PageHeader, TabButtons, VerdictPill } from '../components/ui';
+import { formatTime, plural, timeZoneLabel } from '../domain/format';
+import { ALL_DAYS_LABEL, dayCount, daySpan, formatDay, inRange, localDate, periodLabel, periodQuery, rangeLabel, tripDay, tripsPeriod } from '../domain/period';
+import { MAX_SUMMARY_DAYS } from '../domain/summary';
+import { reasonShort, revisionNote, routeNumber, stopProgress, tripMatches, tripSubtitle, tripTitle } from '../domain/trip';
+import { isManual, lifecycleView, reasonText } from '../domain/verdict';
+import { needsDecision } from '../live/notify';
+import { sortedTrips } from '../live/store';
+import { filterTrips } from './Overview';
 
-/** Варианты фильтра по жизненному циклу. */
-const LIFECYCLES: { value: string; label: string }[] = [
-  { value: '', label: 'Все' },
-  { value: 'IN_PROGRESS', label: 'В пути' },
-  { value: 'FINISHED', label: 'Завершены' },
-  { value: 'SCHEDULED', label: 'Запланированы' },
+/** Размер страницы таблицы. */
+const PAGE = 50;
+
+/** Вкладки списка рейсов: отбор по состоянию. */
+const TABS: { id: string; label: string; test: (t: TripSummary) => boolean }[] = [
+  { id: '', label: 'Все', test: () => true },
+  { id: 'in_progress', label: 'В пути', test: (t) => t.lifecycle === 'IN_PROGRESS' },
+  { id: 'finished', label: 'Завершены', test: (t) => t.lifecycle === 'FINISHED' },
+  { id: 'insufficient', label: 'Недостаточно данных', test: (t) => t.reason_codes.includes('INSUFFICIENT_EVIDENCE') },
+  { id: 'manual', label: 'Ручные решения', test: (t) => isManual(t) },
+  { id: 'decision', label: 'Ждут решения', test: (t) => needsDecision(t) },
 ];
 
-/** Варианты фильтра по решению. */
-const RESULTS: { value: string; label: string }[] = [
-  { value: '', label: 'Любое решение' },
-  { value: 'PASS', label: 'Зачёт' },
-  { value: 'FAIL', label: 'Незачёт' },
-  { value: 'UNKNOWN', label: 'Не определено' },
-];
-
-/** Варианты фильтра по статусу решения. */
-const STATUSES: { value: string; label: string }[] = [
-  { value: '', label: 'Любой статус' },
-  { value: 'PROVISIONAL', label: 'Предварительные' },
-  { value: 'FINAL', label: 'Окончательные' },
-];
-
-/** Размер страницы списка. */
-const PAGE_SIZE = 100;
-
-/** Строки списка: загруженные сводки с более новыми ревизиями из потока и отбором по строке поиска q. */
-export function mergeRows(items: TripSummary[], live: Record<string, TripSummary>, q: string): TripSummary[] {
-  const needle = q.trim().toLowerCase();
-  return items
-    .map((t) => {
-      const l = live[t.trip_id];
-      return l && l.revision > t.revision ? { ...t, lifecycle: l.lifecycle, status: l.status, result: l.result, revision: l.revision, reason_codes: l.reason_codes } : t;
-    })
-    .filter((t) => needle === '' || t.trip_id.toLowerCase().includes(needle) || t.vehicle_id.toLowerCase().includes(needle));
+/** Порядок таблицы: незачёты сверху, затем по времени, новые раньше. */
+export function sortRows(rows: TripSummary[]): TripSummary[] {
+  const rank = (t: TripSummary) => (t.result === 'FAIL' && t.lifecycle !== 'SCHEDULED' ? 0 : needsDecision(t) ? 1 : t.lifecycle === 'SCHEDULED' ? 3 : 2);
+  return [...rows].sort((a, b) => rank(a) - rank(b) || b.planned_start.localeCompare(a.planned_start) || a.trip_id.localeCompare(b.trip_id));
 }
 
 /** Экран списка рейсов с фильтром query из адреса. */
 export function Trips({ query }: { query: TripsQuery }) {
-  const { client, signOut } = useSession();
+  const { caps } = useSession();
   const { state, now } = useLive();
-  const [extra, setExtra] = useState<{ key: string; pages: TripPage[] }>({ key: '', pages: [] });
-  const [moreError, setMoreError] = useState<unknown>(null);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const key = `${query.lifecycle}|${query.result}|${query.status}`;
-  const filter = useMemo(
-    () => ({
-      lifecycle: query.lifecycle ? [query.lifecycle] : [],
-      result: query.result ? [query.result] : [],
-      status: query.status ? [query.status] : [],
-    }),
-    [query.lifecycle, query.result, query.status],
-  );
-  const first = useAsync(key, (signal) => client.trips(filter, undefined, PAGE_SIZE, signal));
-  const pages = useMemo(() => (first.data ? [first.data, ...(extra.key === key ? extra.pages : [])] : []), [first.data, extra, key]);
-  const items = useMemo(() => pages.flatMap((p) => p.items), [pages]);
-  const nextCursor = pages.at(-1)?.next_cursor;
-  const rows = useMemo(() => mergeRows(items, state.trips, query.q), [items, state.trips, query.q]);
-
+  const [limit, setLimit] = useState(PAGE);
+  const all = useMemo(() => sortedTrips(state.trips), [state.trips]);
+  const { patterns } = usePatterns(all.map((t) => t.pattern_id));
   const setQuery = (patch: Partial<TripsQuery>) => {
+    setLimit(PAGE);
     navigate({ name: 'trips', query: { ...query, ...patch } });
   };
-  const loadMore = () => {
-    if (!nextCursor) {
-      return;
-    }
-    setLoadingMore(true);
-    setMoreError(null);
-    client.trips(filter, nextCursor, PAGE_SIZE).then(
-      (page) => {
-        setExtra((prev) => ({ key, pages: [...(prev.key === key ? prev.pages : []), page] }));
-        setLoadingMore(false);
-      },
-      (err: unknown) => {
-        setMoreError(err);
-        setLoadingMore(false);
-      },
-    );
-  };
-
+  const today = localDate(now);
+  const days = useMemo(() => new Map(all.map((t) => [t.trip_id, tripDay(t)])), [all]);
+  const { period, fallback } = useMemo(() => tripsPeriod(query, today, days.values()), [query, today, days]);
+  const scoped = useMemo(() => all.filter((t) => inRange(days.get(t.trip_id) ?? '', period.range)), [all, days, period]);
+  const base = useMemo(
+    () => filterTrips(scoped, 'all', query.route, now, patterns).filter((t) => (query.result === '' || t.result === query.result) && (query.reason === '' || t.reason_codes.includes(query.reason)) && tripMatches(t, patterns[t.pattern_id], query.q)),
+    [scoped, query.route, query.result, query.reason, query.q, now, patterns],
+  );
+  const tab = TABS.find((t) => t.id === query.tab) ?? TABS[0];
+  const rows = useMemo(() => sortRows(base.filter((t) => tab?.test(t) ?? true)), [base, tab]);
+  const shown = rows.slice(0, limit);
+  const cards = useTripCards(shown.filter((t) => t.revision > 0));
+  const routes = [...new Set([...scoped.map((t) => patterns[t.pattern_id]?.route_number ?? ''), query.route])].filter((r) => r !== '').sort((a, b) => Number(a) - Number(b));
+  const reasons = [...new Set([...scoped.flatMap((t) => t.reason_codes), query.reason])].filter((r) => r !== '').sort();
+  const span = daySpan(days.values());
+  const label = period.range ? periodLabel(period) : `${ALL_DAYS_LABEL}${span ? `, ${rangeLabel(span)}` : ''}`;
+  const summary = caps.summary && period.range && dayCount(period.range) <= MAX_SUMMARY_DAYS ? formatRoute({ name: 'summary', query: periodQuery(period) }) : null;
   return (
     <>
-      <PageHeader title="Рейсы" subtitle="Контроль выполнения и история решений по каждому рейсу" aside={<RecomputeRange />} />
-      <div className="filters" role="search" aria-label="Фильтры рейсов">
-        <div className="segmented" role="group" aria-label="Состояние рейса">
-          {LIFECYCLES.map((l) => (
-            <button
-              key={l.value}
-              type="button"
-              className="segmented__btn"
-              aria-pressed={query.lifecycle === l.value}
-              onClick={() => {
-                setQuery({ lifecycle: l.value });
-              }}
-            >
-              {l.label}
-            </button>
-          ))}
-        </div>
-        <label className="select">
-          <span className="sr-only">Решение</span>
-          <select
-            value={query.result}
-            onChange={(e) => {
-              setQuery({ result: e.target.value });
-            }}
-          >
-            {RESULTS.map((r) => (
-              <option key={r.value} value={r.value}>
-                {r.label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="select">
-          <span className="sr-only">Статус решения</span>
-          <select
-            value={query.status}
-            onChange={(e) => {
-              setQuery({ status: e.target.value });
-            }}
-          >
-            {STATUSES.map((r) => (
-              <option key={r.value} value={r.value}>
-                {r.label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="search">
-          <span className="sr-only">Поиск по рейсу или ТС</span>
+      <PageHeader
+        title="Рейсы"
+        subtitle={`${label} · время местное, ${timeZoneLabel(new Date(now))} · решения на ${state.lastSyncAt ? formatTime(new Date(state.lastSyncAt).toISOString()).slice(0, 5) : '...'}`}
+        aside={
+          <>
+            {summary ? (
+              <a className="btn btn--outline" href={summary}>
+                <Icon name="chart" size={18} />
+                Сводка за период
+              </a>
+            ) : null}
+            <RecomputeRange />
+          </>
+        }
+      />
+      <div className="toolbar" role="search" aria-label="Фильтры рейсов">
+        <label className="search search--page">
+          <Icon name="search" size={18} />
+          <span className="sr-only">Поиск по автобусу, рейсу или маршруту</span>
           <input
-            className="input"
             type="search"
-            placeholder="Рейс или ТС"
+            placeholder="Автобус, рейс или маршрут"
             value={query.q}
             onChange={(e) => {
               setQuery({ q: e.target.value });
             }}
           />
         </label>
+        <div className="toolbar__group">
+          <PeriodControl
+            period={period}
+            today={today}
+            allowAll
+            onChange={(q) => {
+              setQuery(fallback && q.period === '' ? { ...q, period: 'today' } : q);
+            }}
+          />
+          <FilterSelect label="Маршрут" value={query.route} onChange={(v) => { setQuery({ route: v }); }} options={[{ value: '', label: 'Все' }, ...routes.map((r) => ({ value: r, label: `№ ${r}` }))]} />
+          <FilterSelect label="Решение" value={query.result} onChange={(v) => { setQuery({ result: v }); }} options={[{ value: '', label: 'Все' }, { value: 'PASS', label: 'Зачёт' }, { value: 'FAIL', label: 'Незачёт' }, { value: 'UNKNOWN', label: 'Неизвестно' }]} />
+          <FilterSelect label="Причина" value={query.reason} onChange={(v) => { setQuery({ reason: v }); }} options={[{ value: '', label: 'Все' }, ...reasons.map((r) => ({ value: r, label: reasonText(r) }))]} />
+        </div>
       </div>
-      <Card title="Рейсы плана" titleId="trips-title">
-        {first.loading ? <Loading text="Загружаем рейсы" /> : null}
-        {first.error && !first.data ? <ErrorState error={first.error} onRetry={first.reload} onSignOut={signOut} /> : null}
-        {first.data && rows.length === 0 ? (
-          <Empty title={items.length === 0 ? 'Рейсов нет' : 'Ничего не найдено'} text={items.length === 0 ? 'По выбранному фильтру рейсов нет.' : 'Измените строку поиска или фильтр.'} />
-        ) : null}
-        {rows.length > 0 ? (
-          <>
-            <p className="muted" aria-live="polite">
-              Показано {rows.length} {plural(rows.length, 'рейс', 'рейса', 'рейсов')}
-              {nextCursor ? ', есть ещё' : ''}. Время - местное, {timeZoneLabel(new Date(now))}.
-            </p>
-            <div className="table-wrap">
-              <table className="table table--trips">
-                <caption className="sr-only">Рейсы и решения по ним</caption>
-                <thead>
-                  <tr>
-                    <th scope="col">Рейс</th>
-                    <th scope="col">ТС</th>
-                    <th scope="col">План</th>
-                    <th scope="col">Состояние</th>
-                    <th scope="col">Решение</th>
-                    <th scope="col">Причины</th>
-                    <th scope="col">Ревизия</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.map((t) => (
+      {fallback ? (
+        <p className="muted" role="status">
+          В плане нет рейсов на сегодня ({formatDay(today)}), поэтому показаны все дни плана. Выберите период, чтобы сузить список.
+        </p>
+      ) : null}
+      <TabButtons label="Состояние рейсов" value={query.tab} onChange={(id) => { setQuery({ tab: id }); }} items={TABS.map((t) => ({ id: t.id, label: `${t.label} · ${String(base.filter(t.test).length)}` }))} />
+      <Card title={period.preset === 'today' ? 'Сегодня в парке' : 'Рейсы за период'} titleId="trips-title">
+        {!state.hasSnapshot ? <Loading text="Загружаем рейсы" /> : null}
+        {state.hasSnapshot && rows.length === 0 ? <TripsEmpty total={all.length} inPeriod={scoped.length} span={span ? rangeLabel(span) : ''} /> : null}
+        {shown.length > 0 ? (
+          <div className="table-wrap">
+            <table className="table table--hover table--trips">
+              <caption className="sr-only">Рейсы и решения по ним</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Рейс</th>
+                  <th scope="col">Статус</th>
+                  <th scope="col">Решение</th>
+                  <th scope="col">Причина</th>
+                  <th scope="col">Ревизия</th>
+                  <th scope="col">
+                    <span className="sr-only">Действия</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {shown.map((t) => {
+                  const p = patterns[t.pattern_id];
+                  const card = cards[t.trip_id];
+                  const progress = card ? stopProgress(card.verdict) : '';
+                  const href = formatRoute(tripRoute(t.trip_id));
+                  const canDecide = caps.decide && t.lifecycle !== 'SCHEDULED' && !isManual(t) && t.result !== 'PASS';
+                  return (
                     <tr key={t.trip_id}>
                       <th scope="row">
-                        <a href={formatRoute({ name: 'trip', tripId: t.trip_id })}>{t.trip_id}</a>
-                        <span className="cell-sub">{t.pattern_id}</span>
+                        <a href={href} aria-label={`Рейс ${t.trip_id}, ${tripTitle(t, p)}`}>
+                          <span className="cell-strong">{tripTitle(t, p)}</span>
+                          <span className="cell-strong">{tripSubtitle(t, p)}</span>
+                        </a>
+                        <span className="cell-sub">
+                          {t.trip_id}
+                          {p ? '' : ` · маршрут ${routeNumber(p, t.pattern_id)}`}
+                        </span>
                       </th>
-                      <td>{t.vehicle_id || 'не назначено'}</td>
-                      <td>{formatWindow(t.planned_start, t.planned_end)}</td>
-                      <td>{lifecycleView(t.lifecycle).label}</td>
                       <td>
-                        <span className="cell-chips">
-                          <Chip view={resultView(t.result, t.lifecycle)} size="sm" />
-                          <Chip view={statusView(t.status)} size="sm" />
+                        {lifecycleView(t.lifecycle).label}
+                        {progress ? ` · ${progress}` : ''}
+                      </td>
+                      <td>
+                        <VerdictPill result={t.result} status={t.status} lifecycle={t.lifecycle} manual={isManual(t)} />
+                      </td>
+                      <td>{reasonShort(t, card)}</td>
+                      <td>{revisionNote(t, card)}</td>
+                      <td>
+                        <span className="row-actions">
+                          <span className="row-actions__inline">
+                            {canDecide ? (
+                              <a className="link-btn" href={formatRoute(tripRoute(t.trip_id))}>
+                                Ручной зачёт
+                              </a>
+                            ) : null}
+                            {caps.recompute && t.revision > 0 ? (
+                              <a className="link-btn" href={formatRoute(tripRoute(t.trip_id))}>
+                                Пересчитать
+                              </a>
+                            ) : null}
+                            <a className="link-btn" href={formatRoute(tripRoute(t.trip_id, 'replay'))}>
+                              Повтор
+                            </a>
+                          </span>
+                          <a className="icon-btn icon-btn--ghost icon-btn--sm" href={href} aria-label={`Открыть рейс ${t.trip_id}`}>
+                            <Icon name="chevron" size={18} />
+                          </a>
                         </span>
                       </td>
-                      <td>{t.reason_codes.length > 0 ? t.reason_codes.map(reasonText).join('; ') : 'нет'}</td>
-                      <td>{t.revision}</td>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         ) : null}
-        {first.error && first.data ? <ErrorState error={first.error} onRetry={first.reload} onSignOut={signOut} /> : null}
-        {moreError ? <ErrorState error={moreError} onRetry={loadMore} onSignOut={signOut} /> : null}
-        {nextCursor ? (
-          <button type="button" className="btn btn--outline" onClick={loadMore} disabled={loadingMore}>
-            {loadingMore ? 'Загружаем...' : 'Показать ещё'}
-          </button>
+        {rows.length > 0 ? (
+          <div className="table-foot">
+            <p className="caption" aria-live="polite">
+              Показано {shown.length} из {rows.length} {plural(rows.length, 'рейса', 'рейсов', 'рейсов')} · сортировка: незачёты сверху, затем по времени
+            </p>
+            {rows.length > limit ? (
+              <button type="button" className="btn btn--outline" onClick={() => { setLimit((l) => l + PAGE); }}>
+                Показать ещё {Math.min(PAGE, rows.length - limit)}
+              </button>
+            ) : null}
+          </div>
         ) : null}
       </Card>
     </>
   );
+}
+
+/** Пустой список: в плане нет рейсов, нет рейсов за период (span - дни плана) или фильтры ничего не нашли. */
+function TripsEmpty({ total, inPeriod, span }: { total: number; inPeriod: number; span: string }) {
+  if (total === 0) {
+    return <Empty title="Рейсов нет" text="В плане нет рейсов." />;
+  }
+  if (inPeriod === 0) {
+    return <Empty title="За период рейсов нет" text={`Рейсы плана есть за ${span}. Выберите другой период.`} />;
+  }
+  return <Empty title="Ничего не найдено" text="Измените строку поиска, фильтр или вкладку." />;
 }

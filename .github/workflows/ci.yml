@@ -164,10 +164,33 @@ jobs:
         if: always()
         run: docker compose down --volumes
 
+  compose-bus:
+    name: Надёжный конвейер через Docker Compose
+    runs-on: ubuntu-latest
+    steps:
+      - name: actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Поток симулятора через NATS, рабочий процесс приёма и API в режиме брокера
+        run: |
+          set -eu
+          for user in ADMIN API INGEST; do
+            value="p$(openssl rand -hex 24)"
+            echo "::add-mask::$value"
+            export "TRANSITLAB_NATS_${user}_PASSWORD=$value"
+          done
+          docker compose --profile bus up --build --detach --wait api-bus
+          docker compose --profile bus run --rm feed-bus
+      - name: Журналы сервисов
+        if: failure()
+        run: docker compose --profile bus logs --no-color
+      - name: Остановка
+        if: always()
+        run: docker compose --profile bus down --volumes
+
   image:
     name: Образ в GitHub Container Registry
     if: github.event_name == 'push'
-    needs: [check, web, audit, web-e2e, integration, compose]
+    needs: [check, web, audit, web-e2e, integration, compose, compose-bus]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -206,7 +229,7 @@ jobs:
   release:
     name: Релиз с бинарными файлами
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [check, web, audit, web-e2e, integration, compose]
+    needs: [check, web, audit, web-e2e, integration, compose, compose-bus]
     runs-on: ubuntu-latest
     permissions:
       contents: write

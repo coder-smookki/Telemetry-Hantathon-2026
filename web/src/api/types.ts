@@ -146,6 +146,7 @@ export type SourceKind = 'gnss' | 'dead_reckoning' | 'wifi';
 export interface TrackPoint {
   event_id: string;
   event_time: string;
+  received_at?: string | null;
   pos: LatLon | null;
   usable: boolean;
   flags?: string[];
@@ -200,22 +201,29 @@ export type AuditRecord = Schemas['AuditRecord'];
 /** Страница журнала аудита сервера. */
 export type AuditPage = Schemas['AuditPage'];
 
-/** Строка сводки по маршруту. */
+/**
+ * Строка сводки по маршруту. Как в контракте, unknown включает рейсы без
+ * ревизии, а scheduled - это рейсы без ревизии (ещё не начались); passed и
+ * failed - последние решения, в том числе предварительные.
+ */
 export interface RouteSummary {
   route: string;
   trips_total: number;
   passed: number;
   failed: number;
   unknown: number;
+  scheduled: number;
   provisional: number;
+  final: number;
   deviations: number;
   manual_decisions: number;
 }
 
 /**
- * Сводка за дату для руководителя: рейсы, зачтено, не зачтено, не
- * определено, предварительные, сходы (OFF_ROUTE и ODOMETER_DETOUR), ручные
- * решения и разбивка по маршрутам.
+ * Сводка за дату для руководителя: рейсы, зачтено, не зачтено, итог
+ * UNKNOWN (вместе с не начавшимися), не начались, предварительные и
+ * окончательные, сходы (OFF_ROUTE и ODOMETER_DETOUR), ручные решения и
+ * разбивка по маршрутам.
  */
 export interface DaySummary {
   date: string;
@@ -223,7 +231,9 @@ export interface DaySummary {
   passed: number;
   failed: number;
   unknown: number;
+  scheduled: number;
   provisional: number;
+  final: number;
   deviations: number;
   manual_decisions: number;
   routes: RouteSummary[];
@@ -241,4 +251,91 @@ export interface AuditEntry {
   zone_id: string;
   result: string;
   reason: string;
+}
+
+/** Состояние версии правил зачёта: действует, черновик, на согласовании, в архиве. */
+export type PolicyState = 'active' | 'draft' | 'review' | 'archived';
+
+/**
+ * Версия правил зачёта (domain.Policy) с автором и согласованием.
+ * Предлагаемое расширение контракта: GET /api/v1/policy. Интервалы в
+ * секундах, расстояния в метрах, доли в процентах.
+ */
+export interface PolicyVersion {
+  policy_id: string;
+  version: number;
+  state: PolicyState;
+  author: string;
+  created_at: string;
+  approved_by?: string | null;
+  approved_at?: string | null;
+  effective_from?: string | null;
+  combine: 'OR' | 'AND';
+  checkpoint_enabled: boolean;
+  stop_enabled: boolean;
+  early_tolerance_s: number;
+  late_tolerance_s: number;
+  stop_min_pct: number;
+  stop_radius_m: number;
+  trace_threshold_m: number;
+  trace_hold_s: number;
+  trace_min_points: number;
+  observation_gap_s: number;
+  profile: string;
+}
+
+/** Правила зачёта арендатора: действующая версия, черновик и история версий. */
+export interface PolicyBook {
+  active: PolicyVersion;
+  draft: PolicyVersion | null;
+  versions: PolicyVersion[];
+}
+
+/** Изменяемые поля черновика правил. */
+export type PolicyDraftInput = Pick<
+  PolicyVersion,
+  'combine' | 'checkpoint_enabled' | 'stop_enabled' | 'early_tolerance_s' | 'late_tolerance_s' | 'stop_min_pct' | 'stop_radius_m' | 'trace_threshold_m' | 'trace_hold_s' | 'trace_min_points' | 'profile'
+>;
+
+/** Решение рейса, которое изменится по черновику правил. */
+export interface PolicyChange {
+  trip_id: string;
+  vehicle_id: string;
+  pattern_id: string;
+  before: Tri;
+  after: Tri;
+  reason: string;
+}
+
+/** Предпросмотр черновика на завершённых рейсах даты date. */
+export interface PolicyPreview {
+  date: string;
+  total: number;
+  changed: PolicyChange[];
+}
+
+/** Состояние обработки события диспетчером: новое, в работе, закрыто. */
+export type EventState = 'new' | 'in_progress' | 'closed';
+
+/**
+ * Событие очереди диспетчера с состоянием обработки. Предлагаемое
+ * расширение контракта: GET /api/v1/events. Обработка не меняет трек и
+ * автоматическое решение рейса.
+ */
+export interface QueueEvent {
+  id: string;
+  trip_id: string;
+  vehicle_id: string;
+  pattern_id: string;
+  event: ControlEvent;
+  state: EventState;
+  assignee?: string | null;
+  note?: string | null;
+  updated_at: string;
+}
+
+/** Очередь событий и число событий по состояниям. */
+export interface EventQueue {
+  items: QueueEvent[];
+  counts: Record<EventState, number>;
 }

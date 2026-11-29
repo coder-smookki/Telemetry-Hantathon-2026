@@ -205,9 +205,9 @@ func TestIngestRecordTooLarge(t *testing.T) {
 	cases := []struct {
 		name, media, body, where string
 	}{
-		{"json element", MediaJSON, "[" + small + "," + big + "]", "element 1"},
-		{"ndjson line", MediaNDJSON, small + "\n" + big + "\n", "line 2"},
-		{"csv row", MediaCSV, csvHead + "\"D1\",\"60.1\",\"61.2\",\"30\",\"90\",\"" + pad + "\"\n", "row 1"},
+		{"json element", MediaJSON, "[" + small + "," + big + "]", "элемент 1"},
+		{"ndjson line", MediaNDJSON, small + "\n" + big + "\n", "строка 2"},
+		{"csv row", MediaCSV, csvHead + "\"D1\",\"60.1\",\"61.2\",\"30\",\"90\",\"" + pad + "\"\n", "строка CSV 1"},
 	}
 	for _, c := range cases {
 		rec := do(t, h, http.MethodPost, "/api/v1/telemetry?source_id=gw-1", keyEngineer, c.media, c.body)

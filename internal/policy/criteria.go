@@ -1,6 +1,8 @@
 package policy
 
 import (
+	"time"
+
 	"transitlab/internal/domain"
 )
 
@@ -49,16 +51,23 @@ func EvaluateCheckpoints(visits []domain.StopVisit, enabled bool) domain.Criteri
 
 // EvaluateStops оценивает критерий B по всем вхождениям остановок.
 // Посещённым считается вхождение со статусом ON_TIME, EARLY, LATE или
-// VISITED_NO_SCHEDULE. Правило ALL_VISITED_IN_WINDOW: FAIL, если любое
-// посещение вне окна допуска или если даже с неизвестными и ожидаемыми
-// вхождениями не набрать требуемое число; PASS, если посещено не меньше
-// требуемого; иначе UNKNOWN. Правило COUNT_IN_WINDOW засчитывает только
-// посещения в окне. Возвращает критерий и счётчики.
+// VISITED_NO_SCHEDULE. Проезд между точками (PASSED_UNOBSERVED, stops-06)
+// открыт, как UNKNOWN, а при StopPassedUnobservedCounts считается
+// посещением по интервалу проезда PassBounds (passStatus). Правило
+// ALL_VISITED_IN_WINDOW: FAIL, если любое посещение вне окна допуска или
+// если даже с неизвестными и ожидаемыми вхождениями не набрать требуемое
+// число; PASS, если посещено не меньше требуемого; иначе UNKNOWN. Правило
+// COUNT_IN_WINDOW засчитывает только посещения в окне. Возвращает критерий
+// и счётчики.
 func EvaluateStops(visits []domain.StopVisit, p domain.Policy) (domain.Criterion, domain.StopCounts) {
 	cnt := domain.StopCounts{Total: len(visits), Required: RequiredStops(len(visits), p.StopMinPct)}
 	open, outOfWindow := 0, 0
 	for _, v := range visits {
-		switch v.Status {
+		status := v.Status
+		if status == domain.VisitPassedUnobserved {
+			status = passStatus(v, p)
+		}
+		switch status {
 		case domain.VisitOnTime, domain.VisitNoSchedule:
 			cnt.Visited++
 			cnt.OnTime++
@@ -88,6 +97,33 @@ func EvaluateStops(visits []domain.StopVisit, p domain.Policy) (domain.Criterion
 		c.State = domain.TriUnknown
 	}
 	return c, cnt
+}
+
+// passStatus возвращает статус, с которым проезд остановки между точками
+// v (PASSED_UNOBSERVED) входит в критерий B: UNKNOWN, если политика p не
+// засчитывает проезд или интервал проезда не задан; VISITED_NO_SCHEDULE у
+// вхождения без планового времени; ON_TIME, если весь интервал PassBounds
+// лежит в окне допуска [план - EarlyToleranceS, план + LateToleranceS];
+// EARLY или LATE, если весь интервал раньше или позже окна; иначе UNKNOWN.
+func passStatus(v domain.StopVisit, p domain.Policy) domain.VisitStatus {
+	b := v.PassBounds
+	if !p.StopPassedUnobservedCounts || b.Earliest.IsZero() || b.Latest.IsZero() {
+		return domain.VisitUnknown
+	}
+	if v.PlannedTime == nil {
+		return domain.VisitNoSchedule
+	}
+	from := v.PlannedTime.Add(-time.Duration(p.EarlyToleranceS) * time.Second)
+	to := v.PlannedTime.Add(time.Duration(p.LateToleranceS) * time.Second)
+	switch {
+	case !b.Earliest.Before(from) && !b.Latest.After(to):
+		return domain.VisitOnTime
+	case b.Latest.Before(from):
+		return domain.VisitEarly
+	case b.Earliest.After(to):
+		return domain.VisitLate
+	}
+	return domain.VisitUnknown
 }
 
 func appendOnce(list []string, s string) []string {

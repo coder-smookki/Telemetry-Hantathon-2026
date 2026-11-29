@@ -1,0 +1,8 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="455" height="16" viewBox="0 0 455 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="Timeline">
+<path d="M0 8C0 5.79086 1.79086 4 4 4H451C453.209 4 455 5.79086 455 8V8C455 10.2091 453.209 12 451 12H4C1.79086 12 0 10.2091 0 8V8Z" fill="#EFEFED"/>
+<path id="Played" d="M0 8C0 5.79086 1.79086 4 4 4H288C290.209 4 292 5.79086 292 8V8C292 10.2091 290.209 12 288 12H4C1.79086 12 0 10.2091 0 8V8Z" fill="#FF7652"/>
+<circle id="Event 1" cx="292" cy="8" r="8" fill="#B93645"/>
+<circle id="Event 2" cx="291.606" cy="8" r="8" fill="#B93645"/>
+</g>
+</svg>

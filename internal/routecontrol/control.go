@@ -26,9 +26,9 @@ type TripResult struct {
 }
 
 // ControlTrip выполняет полный контроль рейса: DetectTrace, затем
-// MatchStops по тем же наблюдениям, зонам и окну (с посещениями по маякам;
-// непосещённая остановка без плана считается пропущенной, только если
-// критерий C известен), затем проверку объезда по одометру между соседними
+// MatchStops по тем же наблюдениям, зонам и окну с результатом контроля
+// трассы (конец рейса на прибытии, привязка точек вдоль трассы, исключённые
+// точки) и посещениями по маякам, затем проверку объезда по одометру между соседними
 // посещёнными остановками. В режиме OdometerDetourMode FAIL (по умолчанию)
 // каждое событие ODOMETER_DETOUR - подтверждённое нарушение: критерий C
 // становится FAIL с причиной ODOMETER_DETOUR (причины неизвестности при
@@ -44,7 +44,7 @@ func ControlTrip(in TripInput) TripResult {
 	res.Stops = MatchStops(StopInput{
 		Line: ti.Line, Stops: in.Stops, Planned: in.Planned, Obs: ti.Obs, Policy: ti.Policy,
 		WindowStart: ti.WindowStart, WindowEnd: ti.WindowEnd, Finished: ti.Finished,
-		CoverageKnown: res.Trace.Trace != domain.TriUnknown, Beacons: in.Beacons, Zones: ti.Zones,
+		Beacons: in.Beacons, Zones: ti.Zones, Trace: &res.Trace,
 	})
 	mode := ti.Policy.OdometerDetourMode
 	if mode == domain.OdometerDetourOff {

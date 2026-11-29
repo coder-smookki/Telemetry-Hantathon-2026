@@ -11,10 +11,14 @@ import (
 	"transitlab/internal/ports"
 )
 
-// Виды уведомлений ядра, передаваемые в поток WebSocket (ports.Notification.Kind).
+// Виды уведомлений ядра, передаваемые в поток WebSocket (ports.Notification.Kind):
+// новое live-положение, новая ревизия рейса, данные рейса после окна
+// автоматического пересчёта (волна 5) и оповещение (волна 5).
 const (
 	KindPositionDelta = "position.delta"
 	KindTripRevised   = "trip.revised"
+	KindTripPending   = ports.NotifyTripPending
+	KindAlert         = ports.NotifyAlert
 )
 
 // hubEvent - уведомление ядра с порядковым номером в потоке текущей эпохи.
@@ -24,13 +28,15 @@ type hubEvent struct {
 }
 
 // ringEntry - запись журнала уведомлений: вид, арендатор и затронутая
-// сущность. Журнал хранит только ключи, а не данные, потому что при
-// продолжении по курсору клиенту отправляется текущее состояние сущностей.
+// сущность (устройство, рейс или оповещение). Журнал хранит только ключи, а
+// не данные, потому что при продолжении по курсору клиенту отправляется
+// текущее состояние сущностей.
 type ringEntry struct {
 	kind     string
 	tenantID string
 	deviceID string
 	tripID   string
+	alertID  string
 }
 
 // subscriber - очередь уведомлений одного соединения WebSocket. owner -
@@ -49,8 +55,9 @@ type subscriber struct {
 // attachment - результат подключения подписчика. cursor - позиция потока
 // на момент подключения. resumed - курсор клиента from известен, devices и
 // trips - сущности арендатора соединения, изменённые после него, в порядке
-// первого изменения. resync - курсор клиента задан, но неизвестен или
-// устарел.
+// первого изменения, pending - рейсы с уведомлением о данных после окна
+// автоматического пересчёта, alerts - изменённые оповещения. resync -
+// курсор клиента задан, но неизвестен или устарел.
 type attachment struct {
 	cursor  string
 	from    string
@@ -58,6 +65,8 @@ type attachment struct {
 	resync  bool
 	devices []string
 	trips   []string
+	pending []string
+	alerts  []string
 }
 
 // hubStats - счётчики концентратора: Gaps - сколько раз обнаружен пропуск
@@ -260,7 +269,7 @@ func (h *tenantHub) publish(n ports.Notification) {
 		h.engineSeq = n.Seq
 	}
 	h.seq++
-	h.ring[h.head] = ringEntry{kind: n.Kind, tenantID: n.TenantID, deviceID: n.DeviceID, tripID: n.TripID}
+	h.ring[h.head] = entryOf(n)
 	h.head = (h.head + 1) % len(h.ring)
 	if h.count < len(h.ring) {
 		h.count++
@@ -354,7 +363,55 @@ func (h *tenantHub) attach(from string) (*subscriber, attachment, error) {
 	att.resumed = true
 	att.devices = devices
 	att.trips = trips
+	att.pending, att.alerts = h.pendingAndAlertsSinceLocked(from, h.tenant)
 	return sub, att, nil
+}
+
+// entryOf возвращает запись журнала по уведомлению n: рейс уведомления о
+// данных после окна пересчёта и идентификатор оповещения берутся из
+// полезной нагрузки, если их нет в самом уведомлении.
+func entryOf(n ports.Notification) ringEntry {
+	e := ringEntry{kind: n.Kind, tenantID: n.TenantID, deviceID: n.DeviceID, tripID: n.TripID}
+	switch n.Kind {
+	case KindTripPending:
+		if t, ok := summaryPayload(n); ok && e.tripID == "" {
+			e.tripID = t.TripID
+		}
+	case KindAlert:
+		if a, ok := alertPayload(n); ok {
+			e.alertID = a.ID
+		}
+	}
+	return e
+}
+
+// pendingAndAlertsSinceLocked возвращает рейсы арендатора tenantID с
+// уведомлением о данных после окна пересчёта и изменённые оповещения из
+// уведомлений после курсора cursor, в порядке первого изменения; курсор
+// уже проверен changesSinceLocked. Вызывается под мьютексом.
+func (h *tenantHub) pendingAndAlertsSinceLocked(cursor, tenantID string) (pending, alerts []string) {
+	_, seqText, _ := strings.Cut(cursor, ".")
+	from, err := strconv.ParseUint(seqText, 10, 64)
+	if err != nil || from > h.seq || h.seq-from > uint64(h.count) {
+		return nil, nil
+	}
+	seenTrip := map[string]bool{}
+	seenAlert := map[string]bool{}
+	for i := int(h.seq - from); i >= 1; i-- {
+		e := h.ring[(h.head-i+len(h.ring))%len(h.ring)]
+		if e.tenantID != "" && e.tenantID != tenantID {
+			continue
+		}
+		switch {
+		case e.kind == KindTripPending && e.tripID != "" && !seenTrip[e.tripID]:
+			seenTrip[e.tripID] = true
+			pending = append(pending, e.tripID)
+		case e.kind == KindAlert && e.alertID != "" && !seenAlert[e.alertID]:
+			seenAlert[e.alertID] = true
+			alerts = append(alerts, e.alertID)
+		}
+	}
+	return pending, alerts
 }
 
 // detach удаляет подписчика.

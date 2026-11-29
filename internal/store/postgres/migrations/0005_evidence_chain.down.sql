@@ -1,0 +1,23 @@
+DROP TRIGGER verdict_revisions_guard ON verdict_revisions;
+DROP FUNCTION transitlab_revision_guard();
+DROP INDEX verdict_revisions_service_date_idx;
+ALTER TABLE verdict_revisions DROP COLUMN finished_at;
+ALTER TABLE verdict_revisions DROP COLUMN finish_trigger;
+ALTER TABLE verdict_revisions DROP COLUMN actor;
+ALTER TABLE verdict_revisions DROP COLUMN content_sha256;
+ALTER TABLE verdict_revisions DROP COLUMN prev_sha256;
+ALTER TABLE verdict_revisions DROP COLUMN input_max_offset;
+ALTER TABLE verdict_revisions DROP COLUMN input_digest;
+ALTER TABLE verdict_revisions DROP COLUMN policy_sha256;
+ALTER TABLE verdict_revisions DROP COLUMN service_date;
+COMMENT ON COLUMN verdict_revisions.committed_at IS NULL;
+COMMENT ON TABLE observations IS
+    'История принятых уникальных наблюдений в канонической схеме; event_time NULL - пояс источника не подтверждён.';
+DROP TRIGGER audit_log_no_truncate ON audit_log;
+DROP TRIGGER beacon_visits_no_truncate ON beacon_visits;
+DROP TRIGGER verdict_revisions_no_truncate ON verdict_revisions;
+DROP TRIGGER observations_no_truncate ON observations;
+DROP TRIGGER dedup_ledger_no_truncate ON dedup_ledger;
+DROP TRIGGER raw_telemetry_no_truncate ON raw_telemetry;
+DROP TRIGGER observations_append_only ON observations;
+ALTER TABLE observations DROP COLUMN source_event_id;

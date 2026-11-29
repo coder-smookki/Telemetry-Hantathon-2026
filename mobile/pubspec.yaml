@@ -1,0 +1,46 @@
+name: transit_lab
+description: "Transit Lab - контроль выполнения рейсов (мобильный клиент)."
+publish_to: 'none'
+
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.12.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+
+  cupertino_icons: ^1.0.8
+  go_router: ^17.5.0
+  flutter_riverpod: ^3.4.3
+  http: ^1.6.0
+  web_socket_channel: ^3.0.3
+  flutter_map: ^8.3.2
+  latlong2: ^0.10.1
+  shared_preferences: ^2.5.6
+  flutter_secure_storage: ^11.2.0
+  flutter_svg: ^2.5.1
+  intl: ^0.20.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_driver:
+    sdk: flutter
+
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/icons/
+    - assets/demo/
+    - assets/demo/trips/
+    - assets/demo/patterns/
+  fonts:
+    - family: WixMadeforDisplay
+      fonts:
+        - asset: assets/fonts/WixMadeforDisplay.ttf

@@ -109,8 +109,9 @@ func count(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) int {
 }
 
 // TestMigratorUpDownAndDrift проверяет повторный Up без изменений, откат
-// Down с удалением таблиц, повторное применение и обнаружение неизвестной
-// или изменённой миграции в базе.
+// Down по одной версии с удалением объектов каждой миграции, откат
+// оставшихся, повторное применение и обнаружение неизвестной или
+// изменённой миграции в базе.
 func TestMigratorUpDownAndDrift(t *testing.T) {
 	ctx := context.Background()
 	_, pool := newTestStore(t)
@@ -126,34 +127,49 @@ func TestMigratorUpDownAndDrift(t *testing.T) {
 	if err != nil || len(status) != len(migs) || status[0].AppliedAt.IsZero() {
 		t.Fatalf("Status = %+v, %v", status, err)
 	}
-	done, err := m.Down(ctx, 1)
-	if err != nil || len(done) != 1 || done[0].Version != migs[len(migs)-1].Version {
-		t.Fatalf("Down(1) = %v, %v", done, err)
+	table := func(name string) func() bool {
+		return func() bool {
+			var reg *string
+			if err := pool.QueryRow(ctx, "SELECT to_regclass(current_schema() || '.' || $1)::text", name).Scan(&reg); err != nil {
+				t.Fatal(err)
+			}
+			return reg == nil
+		}
 	}
-	var reg *string
-	if err := pool.QueryRow(ctx, "SELECT to_regclass(current_schema() || '.audit_log')::text").Scan(&reg); err != nil || reg != nil {
-		t.Fatalf("audit_log after Down(1) = %v, %v; want dropped", reg, err)
+	column := func(tbl, col string) func() bool {
+		return func() bool {
+			return count(t, pool, "SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2", tbl, col) == 0
+		}
 	}
-	if n := count(t, pool, "SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'observations' AND column_name = 'odometer_m'"); n != 0 {
-		t.Fatalf("observations.odometer_m after Down(1): %d columns, want dropped", n)
+	steps := []struct {
+		name    string
+		removed func() bool
+	}{
+		{"outbox_retention", table("storage_settings")},
+		{"assignments", table("vehicle_assignments")},
+		{"registry", table("plan_versions")},
+		{"evidence_chain", column("observations", "source_event_id")},
+		{"roles_evidence", table("audit_log")},
+		{"revision_tenant", column("verdict_revisions", "tenant_id")},
+		{"dirty_ranges", table("dirty_ranges")},
 	}
-	if done, err := m.Down(ctx, 1); err != nil || len(done) != 1 {
-		t.Fatalf("second Down(1) = %v, %v", done, err)
+	if len(steps) != len(migs)-1 {
+		t.Fatalf("test covers %d migrations, embedded %d: add a step for the new migration", len(steps)+1, len(migs))
 	}
-	if n := count(t, pool, "SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'verdict_revisions' AND column_name = 'tenant_id'"); n != 0 {
-		t.Fatalf("verdict_revisions.tenant_id after Down(2): %d columns, want dropped", n)
+	for i, st := range steps {
+		done, err := m.Down(ctx, 1)
+		if err != nil || len(done) != 1 || done[0].Name != st.name {
+			t.Fatalf("Down #%d = %v, %v; want %s", i+1, done, err, st.name)
+		}
+		if !st.removed() {
+			t.Fatalf("objects of %s remain after Down", st.name)
+		}
 	}
-	if done, err := m.Down(ctx, 1); err != nil || len(done) != 1 {
-		t.Fatalf("third Down(1) = %v, %v", done, err)
-	}
-	if err := pool.QueryRow(ctx, "SELECT to_regclass(current_schema() || '.dirty_ranges')::text").Scan(&reg); err != nil || reg != nil {
-		t.Fatalf("dirty_ranges after Down(3) = %v, %v; want dropped", reg, err)
-	}
-	if done, err := m.Down(ctx, 5); err != nil || len(done) != len(migs)-3 {
+	if done, err := m.Down(ctx, 5); err != nil || len(done) != 1 {
 		t.Fatalf("Down(5) on remaining = %v, %v", done, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT to_regclass(current_schema() || '.verdict_revisions')::text").Scan(&reg); err != nil || reg != nil {
-		t.Fatalf("verdict_revisions after Down(5) = %v, %v; want dropped", reg, err)
+	if !table("verdict_revisions")() {
+		t.Fatal("verdict_revisions remains after reverting the core migration")
 	}
 	if done, err := m.Up(ctx); err != nil || len(done) != len(migs) {
 		t.Fatalf("Up after Down = %v, %v", done, err)
@@ -698,8 +714,14 @@ func TestRevisionTenantBackfill(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := NewMigrator(pool, migs)
-	if done, err := m.Down(ctx, 2); err != nil || len(done) != 2 || done[1].Name != "revision_tenant" {
-		t.Fatalf("Down(2) = %v, %v", done, err)
+	back := 0
+	for i, mig := range migs {
+		if mig.Name == "revision_tenant" {
+			back = len(migs) - i
+		}
+	}
+	if done, err := m.Down(ctx, back); err != nil || len(done) != back || done[back-1].Name != "revision_tenant" {
+		t.Fatalf("Down(%d) = %v, %v", back, done, err)
 	}
 	insert := `INSERT INTO verdict_revisions (trip_id, revision, supersedes, lifecycle, status, result, input_revision, evaluated_at, payload)
 VALUES ($1, $2, $3, 'IN_PROGRESS', 'PROVISIONAL', 'UNKNOWN', 1, now(), $4::jsonb)`
@@ -718,7 +740,7 @@ VALUES ($1, $2, $3, 'IN_PROGRESS', 'PROVISIONAL', 'UNKNOWN', 1, now(), $4::jsonb
 			t.Fatalf("insert %s/%d: %v", r.trip, r.revision, err)
 		}
 	}
-	if done, err := m.Up(ctx); err != nil || len(done) != 2 {
+	if done, err := m.Up(ctx); err != nil || len(done) != back {
 		t.Fatalf("Up = %v, %v", done, err)
 	}
 	if h, err := st.History(ctx, "t1", "old-t1"); err != nil || len(h) != 2 {

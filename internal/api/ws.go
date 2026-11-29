@@ -54,7 +54,12 @@ type PositionMessage struct {
 }
 
 // TripDelta - поля рейса, меняющиеся при пересмотре вердикта. EvaluatedAt
-// равен nil, если ядро передало только сводку рейса.
+// равен nil, если ядро передало только сводку рейса. Поля волны 5:
+// Significance - значимость пересмотра из уведомления ядра (MAJOR - смена
+// итога, статуса, критериев, причин или набора нарушений; MINOR - прогресс
+// по остановкам и уточнение границ; пусто - не задана, например при
+// досылке), Bucket - корзина сводки, Pending - данные после окна
+// автоматического пересчёта, NeedsDecision - нужно повторное решение.
 type TripDelta struct {
 	TripID      string               `json:"trip_id"`
 	PatternID   string               `json:"pattern_id,omitempty"`
@@ -64,6 +69,11 @@ type TripDelta struct {
 	Result      domain.Tri           `json:"result"`
 	ReasonCodes []string             `json:"reason_codes"`
 	EvaluatedAt *time.Time           `json:"evaluated_at,omitempty"`
+
+	Significance  string              `json:"significance,omitempty"`
+	Bucket        ports.SummaryBucket `json:"bucket,omitempty"`
+	Pending       domain.PendingData  `json:"pending,omitzero"`
+	NeedsDecision bool                `json:"needs_decision,omitempty"`
 }
 
 // TripMessage - уведомление о новой ревизии рейса (type = trip.revised).
@@ -87,18 +97,45 @@ type ResumedMessage struct {
 	Cursor string `json:"cursor"`
 }
 
+// PendingMessage - данные рейса пришли после окна автоматического пересчёта
+// и ждут пересчёта человеком (type = trip.pending, волна 5): Trip - сводка
+// рейса с Pending; сводка с нулевым Pending означает, что ожидающих данных
+// больше нет (пересчёт их применил). Seq - номер уведомления ядра, как в
+// PositionMessage.
+type PendingMessage struct {
+	Type   string            `json:"type"`
+	Cursor string            `json:"cursor"`
+	Seq    uint64            `json:"seq,omitempty"`
+	TripID string            `json:"trip_id"`
+	Trip   ports.TripSummary `json:"trip"`
+}
+
+// AlertMessage - оповещение создано или сменило состояние (type = alert,
+// волна 5). Соединение получает оповещения адресата своей роли:
+// диспетчер - диспетчера, инженер - инженера; руководитель оповещений не
+// получает.
+type AlertMessage struct {
+	Type   string      `json:"type"`
+	Cursor string      `json:"cursor"`
+	Seq    uint64      `json:"seq,omitempty"`
+	Alert  ports.Alert `json:"alert"`
+}
+
 // session - состояние одного соединения WebSocket: подписчик концентратора,
-// арендатор ключа, курсор последнего обработанного уведомления и последние
-// отправленные версии положений и рейсов, которые защищают клиента от
-// регрессии версий.
+// арендатор и роль ключа, курсор последнего обработанного уведомления,
+// последние отправленные версии положений и рейсов, которые защищают
+// клиента от регрессии версий, и последнее отправленное состояние
+// ожидающих данных рейсов (для сверки).
 type session struct {
 	srv       *server
 	conn      *websocket.Conn
 	sub       *subscriber
 	tenantID  string
+	role      Role
 	cursor    string
 	positions map[string]ports.LivePosition
 	trips     map[string]TripDelta
+	pending   map[string]domain.PendingData
 }
 
 // handleWS обслуживает поток изменений. Без курсора клиент получает снимок,
@@ -115,14 +152,14 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 	k, _ := keyFrom(r.Context())
 	release, scope := s.streams.acquire(k.TenantID, keySlot(k))
 	if release == nil {
-		writeBusy(w, scope, CodeStreamUnavailable, "change streams")
+		writeBusy(w, scope, CodeStreamUnavailable, "потоков изменений")
 		return
 	}
 	defer release()
 	sub, att, err := s.hub.attach(r.URL.Query().Get("cursor"), k.TenantID)
 	if err != nil {
 		s.log.Error("api: subscribe failed", "error", err)
-		writeError(w, http.StatusServiceUnavailable, CodeStreamUnavailable, "change stream is unavailable")
+		writeError(w, http.StatusServiceUnavailable, CodeStreamUnavailable, "поток изменений недоступен, повторите позже")
 		return
 	}
 	defer s.hub.detach(sub)
@@ -137,8 +174,10 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 		conn:      conn,
 		sub:       sub,
 		tenantID:  k.TenantID,
+		role:      k.Role.canonical(),
 		positions: map[string]ports.LivePosition{},
 		trips:     map[string]TripDelta{},
+		pending:   map[string]domain.PendingData{},
 	}
 	err = ss.run(ctx, att)
 	switch {
@@ -239,6 +278,7 @@ func (ss *session) snapshot(ctx context.Context, cursor string, resync bool) err
 			list[i].ReasonCodes = []string{}
 		}
 		ss.trips[t.TripID] = deltaFromSummary(list[i])
+		ss.pending[t.TripID] = list[i].Pending
 	}
 	slices.SortFunc(list, compareTrips)
 	if list == nil {
@@ -256,9 +296,11 @@ func (ss *session) snapshot(ctx context.Context, cursor string, resync bool) err
 }
 
 // resume отправляет текущее состояние устройств и рейсов, изменённых после
-// курсора клиента, с прежним курсором клиента и завершает досылку
-// сообщением resumed с текущей позицией потока. Текущее состояние ядра не
-// старее любого ранее доставленного, поэтому версии у клиента не убывают.
+// курсора клиента, текущие сводки рейсов с уведомлением о данных после
+// окна пересчёта и текущее состояние изменённых оповещений с прежним
+// курсором клиента и завершает досылку сообщением resumed с текущей
+// позицией потока. Текущее состояние ядра не старее любого ранее
+// доставленного, поэтому версии у клиента не убывают.
 func (ss *session) resume(ctx context.Context, att attachment) error {
 	ectx, cancel := context.WithTimeout(ctx, ss.srv.opts.RequestTimeout)
 	defer cancel()
@@ -286,8 +328,66 @@ func (ss *session) resume(ctx context.Context, att attachment) error {
 			return err
 		}
 	}
+	if err := ss.resumePending(ectx, ctx, att); err != nil {
+		return err
+	}
+	if err := ss.resumeAlerts(ectx, ctx, att); err != nil {
+		return err
+	}
 	ss.cursor = att.cursor
 	return ss.write(ctx, ResumedMessage{Type: MessageResumed, Cursor: att.cursor})
+}
+
+// resumePending досылает текущие сводки рейсов att.pending арендатора
+// соединения одним чтением сводок ядра (ectx - срок чтения, ctx - срок
+// соединения).
+func (ss *session) resumePending(ectx, ctx context.Context, att attachment) error {
+	if len(att.pending) == 0 {
+		return nil
+	}
+	trips, err := ss.srv.engine.Trips(ectx)
+	if err != nil {
+		return err
+	}
+	byID := map[string]ports.TripSummary{}
+	for _, t := range tenantTrips(trips, ss.tenantID) {
+		byID[t.TripID] = t
+	}
+	for _, id := range att.pending {
+		if t, ok := byID[id]; ok {
+			if err := ss.sendPending(ctx, att.from, 0, t); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// resumeAlerts досылает текущее состояние оповещений att.alerts адресата
+// роли соединения одним чтением оповещений ядра; ядро без оповещений и
+// роль без оповещений пропускаются.
+func (ss *session) resumeAlerts(ectx, ctx context.Context, att attachment) error {
+	audience := ss.alertAudience()
+	src, ok := ss.srv.engine.(ports.AlertSource)
+	if len(att.alerts) == 0 || audience == "" || !ok {
+		return nil
+	}
+	items, err := src.Alerts(ectx, ss.tenantID, ports.AlertQuery{Audience: audience})
+	if err != nil {
+		return err
+	}
+	byID := map[string]ports.Alert{}
+	for _, a := range items {
+		byID[a.ID] = a
+	}
+	for _, id := range att.alerts {
+		if a, ok := byID[id]; ok {
+			if err := ss.sendAlert(ctx, att.from, 0, a); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // reconcile сверяет отправленное соединению состояние с ядром и досылает
@@ -320,13 +420,23 @@ func (ss *session) reconcile(ctx context.Context) error {
 		if err := ss.sendTrip(ctx, ss.cursor, 0, deltaFromSummary(t)); err != nil {
 			return err
 		}
+		if prev, ok := ss.pending[t.TripID]; (ok && !samePending(prev, t.Pending)) || (!ok && t.Pending.Count > 0) {
+			if err := ss.sendPending(ctx, ss.cursor, 0, t); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
 
+// samePending сообщает, совпадают ли состояния ожидающих данных a и b.
+func samePending(a, b domain.PendingData) bool {
+	return a.Count == b.Count && a.Reason == b.Reason && a.Since.Equal(b.Since) && a.NewestEventTime.Equal(b.NewestEventTime)
+}
+
 // deliver отправляет дельту по уведомлению ev с номером уведомления ядра;
 // уведомления неизвестного вида, чужого арендатора и с устаревшей версией
-// пропускаются.
+// пропускаются, оповещения - также если они адресованы не роли соединения.
 func (ss *session) deliver(ctx context.Context, ev hubEvent) error {
 	cursor := formatCursor(ss.sub.epoch, ev.seq)
 	ss.cursor = cursor
@@ -344,9 +454,111 @@ func (ss *session) deliver(ctx context.Context, ev hubEvent) error {
 		if err != nil || !ok {
 			return err
 		}
+		d.Significance = ev.n.Significance
 		return ss.sendTrip(ctx, cursor, ev.n.Seq, d)
+	case KindTripPending:
+		t, ok, err := ss.resolvePending(ectx, ev.n)
+		if err != nil || !ok {
+			return err
+		}
+		return ss.sendPending(ctx, cursor, ev.n.Seq, t)
+	case KindAlert:
+		a, ok := alertPayload(ev.n)
+		if allowed, known := sameTenant(ss.tenantID, ev.n.TenantID, a.TenantID); !ok || !allowed || !known {
+			return nil
+		}
+		return ss.sendAlert(ctx, cursor, ev.n.Seq, a)
 	}
 	return nil
+}
+
+// summaryPayload извлекает сводку рейса из полезной нагрузки уведомления n.
+func summaryPayload(n ports.Notification) (ports.TripSummary, bool) {
+	switch p := n.Payload.(type) {
+	case ports.TripSummary:
+		return p, true
+	case *ports.TripSummary:
+		if p != nil {
+			return *p, true
+		}
+	}
+	return ports.TripSummary{}, false
+}
+
+// alertPayload извлекает оповещение из полезной нагрузки уведомления n.
+func alertPayload(n ports.Notification) (ports.Alert, bool) {
+	switch p := n.Payload.(type) {
+	case ports.Alert:
+		return p, true
+	case *ports.Alert:
+		if p != nil {
+			return *p, true
+		}
+	}
+	return ports.Alert{}, false
+}
+
+// resolvePending извлекает сводку рейса из уведомления n о данных после
+// окна пересчёта. Уведомление или сводка с другим арендатором
+// пропускаются; без сводки или без арендатора в ней сводка и арендатор
+// берутся у ядра, поэтому соединение получает только свои рейсы.
+func (ss *session) resolvePending(ctx context.Context, n ports.Notification) (ports.TripSummary, bool, error) {
+	t, have := summaryPayload(n)
+	allowed, known := sameTenant(ss.tenantID, n.TenantID, t.TenantID)
+	if !allowed {
+		return t, false, nil
+	}
+	id := cmp.Or(t.TripID, n.TripID)
+	if id == "" {
+		return t, false, nil
+	}
+	if have && known && t.TenantID != "" {
+		return t, true, nil
+	}
+	trips, err := ss.srv.engine.Trips(ctx)
+	if err != nil {
+		return t, false, err
+	}
+	for _, s := range tenantTrips(trips, ss.tenantID) {
+		if s.TripID == id {
+			return s, true, nil
+		}
+	}
+	return t, false, nil
+}
+
+// alertAudience возвращает адресата оповещений, которые получает
+// соединение: диспетчер - оповещения диспетчера, инженер - инженера;
+// пусто - роль оповещений не получает.
+func (ss *session) alertAudience() string {
+	switch ss.role {
+	case RoleDispatcher:
+		return ports.AudienceDispatcher
+	case RoleEngineer:
+		return ports.AudienceEngineer
+	}
+	return ""
+}
+
+// sendPending отправляет сводку рейса t с данными после окна пересчёта с
+// курсором cursor и номером уведомления ядра seq (0 - не задан) и
+// запоминает отправленное состояние ожидающих данных.
+func (ss *session) sendPending(ctx context.Context, cursor string, seq uint64, t ports.TripSummary) error {
+	if t.ReasonCodes == nil {
+		t.ReasonCodes = []string{}
+	}
+	ss.pending[t.TripID] = t.Pending
+	return ss.write(ctx, PendingMessage{Type: KindTripPending, Cursor: cursor, Seq: seq, TripID: t.TripID, Trip: t})
+}
+
+// sendAlert отправляет оповещение a с курсором cursor и номером
+// уведомления ядра seq, если оно адресовано роли соединения (оповещение
+// без адресата считается оповещением диспетчера).
+func (ss *session) sendAlert(ctx context.Context, cursor string, seq uint64, a ports.Alert) error {
+	if aud := ss.alertAudience(); aud == "" || cmp.Or(a.Audience, ports.AudienceDispatcher) != aud {
+		return nil
+	}
+	return ss.write(ctx, AlertMessage{Type: KindAlert, Cursor: cursor, Seq: seq, Alert: a})
 }
 
 // sameTenant сообщает, допускают ли метки арендатора tenants (пустые
@@ -490,35 +702,43 @@ func (ss *session) write(ctx context.Context, v any) error {
 	return wsjson.Write(wctx, ss.conn, v)
 }
 
-// deltaFromVerdict возвращает изменяемые поля рейса по ревизии v.
+// deltaFromVerdict возвращает изменяемые поля рейса по ревизии v: корзину
+// по ревизии (bucketOf), ожидающие данные на момент записи и признак
+// повторного решения.
 func deltaFromVerdict(v domain.Verdict) TripDelta {
 	return TripDelta{
-		TripID:      v.TripID,
-		PatternID:   v.PatternID,
-		Revision:    v.Revision,
-		Lifecycle:   v.Lifecycle,
-		Status:      v.Status,
-		Result:      v.Result,
-		ReasonCodes: slices.Clone(v.ReasonCodes),
-		EvaluatedAt: optTime(v.EvaluatedAt),
+		TripID:        v.TripID,
+		PatternID:     v.PatternID,
+		Revision:      v.Revision,
+		Lifecycle:     v.Lifecycle,
+		Status:        v.Status,
+		Result:        v.Result,
+		ReasonCodes:   slices.Clone(v.ReasonCodes),
+		EvaluatedAt:   optTime(v.EvaluatedAt),
+		Bucket:        ports.BucketOf(v),
+		Pending:       v.Pending,
+		NeedsDecision: !v.NeedsDecision.Since.IsZero(),
 	}
 }
 
 // deltaFromSummary возвращает изменяемые поля рейса по сводке t.
 func deltaFromSummary(t ports.TripSummary) TripDelta {
 	return TripDelta{
-		TripID:      t.TripID,
-		PatternID:   t.PatternID,
-		Revision:    t.Revision,
-		Lifecycle:   t.Lifecycle,
-		Status:      t.Status,
-		Result:      t.Result,
-		ReasonCodes: slices.Clone(t.ReasonCodes),
+		TripID:        t.TripID,
+		PatternID:     t.PatternID,
+		Revision:      t.Revision,
+		Lifecycle:     t.Lifecycle,
+		Status:        t.Status,
+		Result:        t.Result,
+		ReasonCodes:   slices.Clone(t.ReasonCodes),
+		Bucket:        t.Bucket,
+		Pending:       t.Pending,
+		NeedsDecision: t.NeedsDecision,
 	}
 }
 
 // applyTripDelta возвращает сводку t с изменяемыми полями из d; плановые
-// поля сводки сохраняются.
+// поля сводки и живое состояние ожидающих данных сохраняются.
 func applyTripDelta(t ports.TripSummary, d TripDelta) ports.TripSummary {
 	t.Revision = d.Revision
 	t.Lifecycle = d.Lifecycle
@@ -526,5 +746,7 @@ func applyTripDelta(t ports.TripSummary, d TripDelta) ports.TripSummary {
 	t.Result = d.Result
 	t.ReasonCodes = slices.Clone(d.ReasonCodes)
 	t.PatternID = cmp.Or(d.PatternID, t.PatternID)
+	t.Bucket = cmp.Or(d.Bucket, t.Bucket)
+	t.NeedsDecision = d.NeedsDecision
 	return t
 }

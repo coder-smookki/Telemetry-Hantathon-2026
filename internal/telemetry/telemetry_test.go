@@ -124,18 +124,23 @@ func TestSpeedSuspectAboveVehicleMax(t *testing.T) {
 }
 
 // TestQualityVersionNamesRuleSet проверяет, что наблюдения, разобранные по
-// правилам с COORD_INVALID для (0, 0), SPEED_SUSPECT и признаками точности
-// и пробега альтернативных источников, несут версию правил q3, а не q2
+// правилам с COORD_INVALID для (0, 0), SPEED_SUSPECT, признаками точности и
+// пробега альтернативных источников и проверкой времени измерения
+// (GPS_WEEK_ROLLOVER, TIME_IMPLAUSIBLE), несут версию правил q4, а не q3
 // прежних правил: по сохранённой истории видно, какими правилами получены
 // признаки.
 func TestQualityVersionNamesRuleSet(t *testing.T) {
 	pol := domain.DefaultPolicy("p", 100)
 	null := Normalize(RawPoint{DeviceID: "B", Lat: "0", Lon: "0", SpeedKmh: "120", TimeRaw: "2026-01-01T10:00:00Z", TimeIsUTC: true}, "t", "s", nil, time.Time{}, pol)
 	if !null.HasFlag(domain.FlagCoordInvalid) || !null.HasFlag(domain.FlagSpeedSuspect) {
-		t.Fatalf("q2 rules not applied in q3: %+v", null)
+		t.Fatalf("q2 rules not applied in q4: %+v", null)
 	}
-	if null.QualityVersion != "q3" || QualityVersion != "q3" {
-		t.Fatalf("quality version %q, want q3", null.QualityVersion)
+	old := Normalize(RawPoint{DeviceID: "B", Lat: "61", Lon: "69", TimeRaw: "2008-01-01T10:00:00Z", TimeIsUTC: true}, "t", "s", nil, time.Time{}, pol)
+	if !old.HasFlag(domain.FlagTimeImplausible) {
+		t.Fatalf("q4 time rule not applied: %+v", old.Flags)
+	}
+	if null.QualityVersion != "q4" || QualityVersion != "q4" {
+		t.Fatalf("quality version %q, want q4", null.QualityVersion)
 	}
 }
 

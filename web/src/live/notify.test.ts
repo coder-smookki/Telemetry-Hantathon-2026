@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { StreamMessage, TripSummary } from '../api/types';
 import { makePosition, makeTrip } from '../testing/fixtures';
-import { NOTICE_LIMIT, mergeNotices, needsDecision, noticesFor, unreadCount, visibleToasts, type AppNotice } from './notify';
+import { NOTICE_LIMIT, mergeNotices, needsDecision, noticesFor, unreadCount, type AppNotice } from './notify';
 import { initialLiveState, liveReducer, type LiveState } from './store';
 
 const revised = (trip: Partial<TripSummary> & { revision: number }, tripId = 'SYN-V1-01F'): StreamMessage => ({
@@ -75,13 +75,6 @@ describe('dispatcher notifications', () => {
     const many = mergeNotices([], Array.from({ length: NOTICE_LIMIT + 10 }, (_, i) => notice(`n${String(i)}`, i)));
     expect(many).toHaveLength(NOTICE_LIMIT);
     expect(many[0]?.id).toBe(`n${String(NOTICE_LIMIT + 9)}`);
-  });
-
-  it('shows toasts for a limited time unless closed', () => {
-    const list = [notice('d', 0, 'decision'), notice('x', 0, 'deviation')];
-    expect(visibleToasts(list, new Set(), 5000).map((n) => n.id)).toEqual(['d', 'x']);
-    expect(visibleToasts(list, new Set(), 15_000).map((n) => n.id)).toEqual(['d']);
-    expect(visibleToasts(list, new Set(['d']), 5000).map((n) => n.id)).toEqual(['x']);
   });
 
   it('collects notices in the live reducer and marks them read', () => {

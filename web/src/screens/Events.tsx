@@ -1,153 +1,219 @@
 /**
- * События по всем начатым рейсам: сначала подтверждённые нарушения, затем
- * качество данных и стоянки. В API нет общего списка событий, поэтому
- * экран читает карточки рейсов (не больше MAX_TRIPS, по EVENT_CONCURRENCY
- * запросов одновременно) и собирает их нарушения, разрывы, события
- * качества ГЛОНАСС/GPS и стоянки.
+ * События (D04): очередь событий диспетчера - нарушения, затем качество
+ * данных, затем справочные - с вкладками обработки (новые, в работе,
+ * закрытые), фильтрами типа и маршрута, сортировкой и панелью выбранного
+ * события с картой, границами, длительностью, удалением и действиями
+ * «Взять в работу», «Открыть доказательства», «Связаться с водителем».
+ * Обработка хранится на сервере (GET /api/v1/events); пока сервер её не
+ * отдаёт, очередь собирается из карточек начатых рейсов без статусов. В
+ * одну колонку (телефон, планшет) выбор события прокручивает экран к его
+ * панели. Итоги действий сообщают всплывающие уведомления.
  */
 import { useMemo, useState } from 'react';
-import type { ApiClient } from '../api/client';
-import type { ControlEvent, TripCard, TripSummary } from '../api/types';
+import { actionErrorMessage, isMissingEndpoint } from '../api/client';
+import type { ControlEvent, EventState, QueueEvent, TripSummary } from '../api/types';
 import { useLive, useSession } from '../app/context';
-import { formatRoute } from '../app/router';
+import { usePatterns, useTripCards } from '../app/data';
+import { formatRoute, navigate, tripRoute, type EventsQuery } from '../app/router';
 import { useAsync } from '../app/useAsync';
-import { Icon } from '../components/Icon';
-import { Card, Empty, ErrorState, Loading, PageHeader, Tag } from '../components/ui';
-import { formatDistance, formatTime, plural } from '../domain/format';
-import { eventDuration, eventKind } from '../domain/verdict';
+import { type IconName } from '../components/Icon';
+import { useToast } from '../components/Toasts';
+import { TripMap } from '../components/TripMap';
+import { Badge, Card, Empty, ErrorState, FilterSelect, ListLink, Loading, Notice, PageHeader, TabButtons, type TileTone } from '../components/ui';
+import { formatDistance, formatTime, plural, timeZoneLabel } from '../domain/format';
+import { durationRange, eventMeta, eventSpan, eventTitle, routeLabel, routeNumber } from '../domain/trip';
+import { eventKind } from '../domain/verdict';
 import { sortedTrips } from '../live/store';
+import { AssignDialog } from './Evidence';
 
-/** Наибольшее число карточек рейсов, которые читает экран событий. */
-const MAX_TRIPS = 100;
+/** Ширина, на которой очередь и панель события стоят в одну колонку. */
+const ONE_COLUMN = '(max-width: 1023px)';
 
-/** Число одновременных запросов карточек. */
-const EVENT_CONCURRENCY = 4;
+/** Идентификатор панели выбранного события: к ней прокручивается экран в одну колонку. */
+const DETAIL_ID = 'event-detail';
 
-/** Событие с рейсом и ТС. */
-export interface FeedEvent {
-  event: ControlEvent;
-  tripId: string;
-  vehicleId: string;
+/** Подписи состояний обработки. */
+const STATES: { id: EventState; label: string }[] = [
+  { id: 'new', label: 'Новые' },
+  { id: 'in_progress', label: 'В работе' },
+  { id: 'closed', label: 'Закрытые' },
+];
+
+/** Порядок важности события: нарушения, качество данных, справочные. */
+function rank(e: ControlEvent): number {
+  const k = eventKind(e.type).category;
+  return k === 'violation' ? 0 : k === 'quality' ? 1 : 2;
 }
 
-/** Категория фильтра событий. */
-type Category = 'all' | 'violation' | 'quality' | 'info';
-
-/** События карточки card: нарушения, разрывы, качество ГЛОНАСС/GPS и стоянки. */
-export function eventsOfCard(card: TripCard): FeedEvent[] {
-  const v = card.verdict;
-  const vehicleId = v.vehicle_id ?? '';
-  const all = [...(v.violations ?? []).filter((e) => e.confirmed), ...(v.gaps ?? []), ...(v.quality_events ?? []), ...(v.dwells ?? [])];
-  return all.map((event) => ({ event, tripId: card.trip_id, vehicleId }));
+/** Значок и тон плитки события. */
+function look(e: ControlEvent): { icon: IconName; tone: TileTone } {
+  if (e.type === 'LINK_OUTAGE' || e.type === 'OBSERVATION_GAP') {
+    return { icon: 'offline', tone: 'warn' };
+  }
+  if (e.type === 'LONG_DWELL') {
+    return { icon: 'clock', tone: 'neutral' };
+  }
+  if (eventKind(e.type).category === 'violation') {
+    return { icon: e.type.includes('LATE') || e.type.includes('EARLY') ? 'clock' : 'alert', tone: 'fail' };
+  }
+  return { icon: 'locate', tone: 'warn' };
 }
 
-/** Порядок ленты: нарушения, затем качество данных, затем прочее; внутри - сначала новые. */
-export function sortFeed(items: FeedEvent[]): FeedEvent[] {
-  const rank = { violation: 0, quality: 1, info: 2 } as const;
-  return [...items].sort(
-    (a, b) => rank[eventKind(a.event.type).category] - rank[eventKind(b.event.type).category] || b.event.start.earliest.localeCompare(a.event.start.earliest),
-  );
+/** События карточек рейсов без статусов обработки (сервер их пока не хранит). */
+function fromCards(trips: TripSummary[], cards: ReturnType<typeof useTripCards>): QueueEvent[] {
+  return trips.flatMap((t) => {
+    const v = cards[t.trip_id]?.verdict;
+    if (!v) {
+      return [];
+    }
+    const all = [...(v.violations ?? []).filter((e) => e.confirmed), ...(v.gaps ?? []), ...(v.quality_events ?? []), ...(v.dwells ?? [])];
+    return all.map((event) => ({ id: `${t.trip_id}:${event.id}`, trip_id: t.trip_id, vehicle_id: t.vehicle_id, pattern_id: t.pattern_id, event, state: 'new' as const, updated_at: event.end.latest }));
+  });
 }
 
-/** Читает карточки рейсов trips не более чем по limit одновременно. */
-async function loadCards(client: ApiClient, trips: TripSummary[], limit: number, signal: AbortSignal): Promise<TripCard[]> {
-  const out: TripCard[] = [];
-  let next = 0;
-  const worker = async () => {
-    while (next < trips.length && !signal.aborted) {
-      const t = trips[next];
-      next += 1;
-      if (t) {
-        out.push(await client.trip(t.trip_id, signal));
-      }
+/** Экран событий с фильтром query из адреса. */
+export function Events({ query }: { query: EventsQuery }) {
+  const { client, caps, signOut } = useSession();
+  const { state, now } = useLive();
+  const notify = useToast();
+  const version = String(Object.values(state.trips).reduce((n, t) => n + t.revision, 0));
+  const queue = useAsync('events', (signal) => client.events('', signal), version);
+  const missing = queue.error !== null && isMissingEndpoint(queue.error);
+  const started = useMemo(() => sortedTrips(state.trips).filter((t) => t.lifecycle !== 'SCHEDULED').reverse().slice(0, 60), [state.trips]);
+  const cards = useTripCards(missing ? started : []);
+  const items = useMemo(() => (missing ? fromCards(started, cards) : (queue.data?.items ?? [])), [missing, started, cards, queue.data]);
+  const { patterns } = usePatterns(items.map((e) => e.pattern_id));
+  const [assign, setAssign] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const stateTab = (query.state || 'new') as EventState;
+  const types = [...new Set(items.map((e) => e.event.type))];
+  const routes = [...new Set(items.map((e) => routeNumber(patterns[e.pattern_id], e.pattern_id)))].sort();
+  const shown = items
+    .filter((e) => (missing || e.state === stateTab) && (query.type === '' || e.event.type === query.type) && (query.route === '' || routeNumber(patterns[e.pattern_id], e.pattern_id) === query.route))
+    .sort((a, b) => (query.sort === 'time' ? 0 : rank(a.event) - rank(b.event)) || b.event.start.earliest.localeCompare(a.event.start.earliest));
+  const selected = shown.find((e) => e.id === query.id) ?? shown[0];
+  const setQuery = (patch: Partial<EventsQuery>) => {
+    navigate({ name: 'events', query: { ...query, ...patch } });
+  };
+  const select = (id: string) => {
+    setQuery({ id });
+    if (window.matchMedia(ONE_COLUMN).matches) {
+      window.requestAnimationFrame(() => {
+        const detail = document.getElementById(DETAIL_ID);
+        detail?.scrollIntoView({ block: 'start' });
+        detail?.focus({ preventScroll: true });
+      });
     }
   };
-  await Promise.all(Array.from({ length: Math.min(limit, trips.length) }, worker));
-  return out;
-}
-
-/** Экран событий. */
-export function Events() {
-  const { client, signOut } = useSession();
-  const { state } = useLive();
-  const [category, setCategory] = useState<Category>('all');
-  const started = useMemo(
-    () =>
-      sortedTrips(state.trips)
-        .filter((t) => t.lifecycle !== 'SCHEDULED')
-        .reverse()
-        .slice(0, MAX_TRIPS),
-    [state.trips],
-  );
-  const version = started.map((t) => `${t.trip_id}@${t.revision}`).join(',');
-  const cards = useAsync('events', (signal) => loadCards(client, started, EVENT_CONCURRENCY, signal), version);
-  const feed = useMemo(() => sortFeed((cards.data ?? []).flatMap(eventsOfCard)), [cards.data]);
-  const shown = feed.filter((f) => category === 'all' || eventKind(f.event.type).category === category);
-  const counts = {
-    violation: feed.filter((f) => eventKind(f.event.type).category === 'violation').length,
-    quality: feed.filter((f) => eventKind(f.event.type).category === 'quality').length,
-    info: feed.filter((f) => eventKind(f.event.type).category === 'info').length,
+  const counts = queue.data?.counts;
+  const act = (fn: () => Promise<unknown>, done: string, failed: string) => {
+    setBusy(true);
+    fn().then(
+      () => {
+        setBusy(false);
+        notify.success(done);
+        queue.reload();
+      },
+      (err: unknown) => {
+        setBusy(false);
+        if (isMissingEndpoint(err)) {
+          notify.warning('Обработка событий недоступна', { text: 'Сервер пока не хранит обработку событий.' });
+        } else {
+          notify.error(failed, {
+            text: actionErrorMessage(err),
+            action: {
+              label: 'Повторить',
+              onClick: () => {
+                act(fn, done, failed);
+              },
+            },
+          });
+        }
+      },
+    );
   };
-  const tabs: { id: Category; label: string }[] = [
-    { id: 'all', label: `Все ${feed.length}` },
-    { id: 'violation', label: `Нарушения ${counts.violation}` },
-    { id: 'quality', label: `Качество данных ${counts.quality}` },
-    { id: 'info', label: `Стоянки ${counts.info}` },
-  ];
-
+  const selectedCard = useTripCards(selected ? [{ trip_id: selected.trip_id, revision: state.trips[selected.trip_id]?.revision ?? 0 }] : []);
+  const card = selected ? selectedCard[selected.trip_id] : undefined;
   return (
     <>
-      <PageHeader title="События" subtitle="Сначала подтверждённые нарушения, затем качество данных" />
-      <div className="segmented" role="group" aria-label="Категория событий">
-        {tabs.map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            className="segmented__btn"
-            aria-pressed={category === t.id}
-            onClick={() => {
-              setCategory(t.id);
-            }}
-          >
-            {t.label}
-          </button>
-        ))}
+      <PageHeader title="События" subtitle={`Нарушения -> качество данных -> справочно · новые сверху · данные на ${state.lastSyncAt ? formatTime(new Date(state.lastSyncAt).toISOString()).slice(0, 5) : '...'} (${timeZoneLabel(new Date(now))})`} />
+      <div className="toolbar toolbar--split">
+        {missing ? <span className="muted">Статусы обработки событий сервер пока не хранит: показаны события начатых рейсов.</span> : <TabButtons label="Состояние обработки" value={stateTab} onChange={(id) => { setQuery({ state: id, id: '' }); }} items={STATES.map((s) => ({ id: s.id, label: s.id === 'closed' ? s.label : `${s.label} · ${String(counts?.[s.id] ?? 0)}` }))} />}
+        <div className="toolbar__group">
+          <FilterSelect label="Тип события" value={query.type} onChange={(v) => { setQuery({ type: v, id: '' }); }} options={[{ value: '', label: 'Все' }, ...types.map((t) => ({ value: t, label: eventKind(t).label }))]} />
+          <FilterSelect label="Маршрут" value={query.route} onChange={(v) => { setQuery({ route: v, id: '' }); }} options={[{ value: '', label: 'Все' }, ...routes.map((r) => ({ value: r, label: `№ ${r}` }))]} />
+          <FilterSelect label="Сортировка" value={query.sort} onChange={(v) => { setQuery({ sort: v }); }} options={[{ value: '', label: 'По важности' }, { value: 'time', label: 'По времени' }]} />
+        </div>
       </div>
-      <Card title="Очередь событий" titleId="events-title">
-        {!state.hasSnapshot || cards.loading ? <Loading text="Собираем события рейсов" /> : null}
-        {cards.error && !cards.data ? <ErrorState error={cards.error} onRetry={cards.reload} onSignOut={signOut} /> : null}
-        {state.hasSnapshot && cards.data && shown.length === 0 ? <Empty title="Событий нет" text="В выбранной категории событий не зафиксировано." icon="check" /> : null}
-        {shown.length > 0 ? (
+      <div className="grid-events">
+        <Card title="Очередь событий" titleId="events-title">
+          <p className="muted">
+            {shown.length} {plural(shown.length, 'событие', 'события', 'событий')} · {state.lastSyncAt ? formatTime(new Date(state.lastSyncAt).toISOString()) : ''}
+          </p>
+          {queue.loading && !missing ? <Loading text="Собираем события" /> : null}
+          {queue.error && !missing ? <ErrorState error={queue.error} onRetry={queue.reload} onSignOut={signOut} /> : null}
+          {!queue.loading && shown.length === 0 ? <Empty title="Событий нет" text="В выбранной вкладке и по фильтрам событий нет." icon="check" /> : null}
           <ul className="attention">
-            {shown.map((f) => {
-              const kind = eventKind(f.event.type);
+            {shown.slice(0, 40).map((e) => {
+              const l = look(e.event);
               return (
-                <li key={`${f.tripId}:${f.event.id}`}>
-                  <a className="attention__item" href={formatRoute({ name: 'trip', tripId: f.tripId })}>
-                    <span className={`attention__icon attention__icon--${kind.tone}`} aria-hidden="true">
-                      <Icon name={kind.category === 'violation' ? 'alert' : kind.category === 'quality' ? 'signal' : 'clock'} />
-                    </span>
-                    <span className="attention__body">
-                      <span className="attention__title">
-                        {kind.label} <Tag tone={kind.tone}>{kind.category === 'violation' ? 'нарушение' : kind.category === 'quality' ? 'качество данных' : 'информация'}</Tag>
-                      </span>
-                      <span className="attention__meta">
-                        Рейс {f.tripId}
-                        {f.vehicleId ? `, ТС ${f.vehicleId}` : ''}, {formatTime(f.event.start.earliest)}, {eventDuration(f.event)}
-                        {f.event.max_distance_m ? `, до ${formatDistance(f.event.max_distance_m)}` : ''}
-                      </span>
-                    </span>
-                    <Icon name="chevron" />
-                  </a>
+                <li key={e.id}>
+                  <ListLink icon={l.icon} tone={l.tone} current={selected?.id === e.id} title={eventTitle(e.event, e.vehicle_id)} meta={`${eventMeta(e.event)}${e.assignee ? ` · ${e.assignee}` : ''}`} onClick={() => { select(e.id); }} />
                 </li>
               );
             })}
           </ul>
+        </Card>
+        {selected ? (
+          <Card title={eventKind(selected.event.type).label} titleId="event-title" id={DETAIL_ID}>
+            <div className="row">
+              <Badge>{selected.state === 'new' ? 'Новое' : selected.state === 'in_progress' ? `В работе · ${selected.assignee ?? ''}` : 'Закрыто'}</Badge>
+              <Badge>
+                Рейс {state.trips[selected.trip_id] ? formatTime(state.trips[selected.trip_id]?.planned_start).slice(0, 5) : selected.trip_id} · {routeLabel(patterns[selected.pattern_id], selected.pattern_id)} · {selected.vehicle_id}
+              </Badge>
+            </div>
+            {card ? <TripMap tripId={selected.trip_id} verdict={card.verdict} focus={selected.event.type === 'OFF_ROUTE' ? selected.event.id : null} height={340} legend={false} /> : <Loading text="Загружаем карту рейса" />}
+            <dl className="facts facts--grid">
+              <div>
+                <dt>Начало</dt>
+                <dd>{eventSpan(selected.event).replace(/ и .*$/, '')} и {formatTime(selected.event.start.latest)}</dd>
+              </div>
+              <div>
+                <dt>Длительность</dt>
+                <dd>{durationRange(selected.event)}</dd>
+              </div>
+              {selected.event.max_distance_m ? (
+                <div>
+                  <dt>Макс. расстояние</dt>
+                  <dd className="text-danger">{formatDistance(selected.event.max_distance_m)}</dd>
+                </div>
+              ) : null}
+            </dl>
+            <Notice>Подтверждение обработки не меняет исходный трек и автоматический вердикт.</Notice>
+            <div className="row">
+              {caps.decide && !missing && selected.state === 'new' ? (
+                <button type="button" className="btn btn--primary" disabled={busy} onClick={() => { act(() => client.takeEvent(selected.id), 'Событие взято в работу', 'Событие не взято в работу'); }}>
+                  Взять в работу
+                </button>
+              ) : null}
+              {caps.decide && !missing && selected.state === 'in_progress' ? (
+                <button type="button" className="btn btn--primary" disabled={busy} onClick={() => { act(() => client.closeEvent(selected.id, 'разобрано'), 'Событие закрыто', 'Событие не закрыто'); }}>
+                  Закрыть событие
+                </button>
+              ) : null}
+              <a className="btn btn--outline" href={selected.event.type === 'OFF_ROUTE' ? formatRoute({ name: 'evidence', tripId: selected.trip_id, eventId: selected.event.id }) : selected.event.type === 'LINK_OUTAGE' ? formatRoute({ name: 'vehicle', deviceId: selected.vehicle_id }) : formatRoute(tripRoute(selected.trip_id, 'events'))}>
+                Открыть доказательства
+              </a>
+              {caps.decide && !missing ? (
+                <button type="button" className="btn btn--outline" onClick={() => { setAssign(selected.id); }}>
+                  Назначить разбор
+                </button>
+              ) : null}
+            </div>
+          </Card>
         ) : null}
-        <p className="muted">
-          Просмотрено {cards.data?.length ?? 0} {plural(cards.data?.length ?? 0, 'начатый рейс', 'начатых рейса', 'начатых рейсов')} (не больше {MAX_TRIPS}). Общего списка событий в API пока нет.
-        </p>
-      </Card>
+      </div>
+      <AssignDialog open={assign !== null} id={assign ?? ''} onClose={() => { setAssign(null); queue.reload(); }} />
     </>
   );
 }

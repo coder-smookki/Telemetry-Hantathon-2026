@@ -1,34 +1,50 @@
 /**
- * Корневой компонент: вход по ключу доступа, определение роли ключа,
- * оболочка с навигацией по правам роли (боковая панель на широком экране,
- * нижняя панель на телефоне), верхняя полоса с поиском рейса, свежестью
- * данных и уведомлениями, всплывающие уведомления, режим высокой
- * контрастности и экраны по маршруту hash-адреса. Обзор во весь экран
- * открывается без навигации и предназначен только для чтения.
+ * Корневой компонент: настройки устройства и всплывающие уведомления над
+ * всем приложением (и над экраном входа), вход по ключу доступа или в
+ * демо-режим, определение роли ключа, оболочка TL2 (рейл с разделами по
+ * правам роли, настройками и профилем; верхняя полоса с партнёрами,
+ * поиском, задержкой до сервера и уведомлениями; на телефоне - нижняя панель
+ * с тремя разделами и меню «Ещё», где остальные разделы, профиль,
+ * настройки, уведомления и выход) и экраны по маршруту hash-адреса. Обзор
+ * во весь экран открывается без навигации и предназначен только для
+ * чтения.
  */
 import { useCallback, useEffect, useMemo, useState, type ReactNode, type SyntheticEvent } from 'react';
 import { ApiClient } from '../api/client';
+import { displayName, initials } from '../auth/profile';
 import { capabilitiesFor, detectRole, homeRoute, uiRole, type UiRole } from '../auth/role';
 import { browserSessionStore } from '../auth/session';
-import { Icon, type IconName } from '../components/Icon';
-import { Logo } from '../components/Logo';
-import { NotificationBell, ToastStack } from '../components/Notifications';
-import { ErrorState, Loading, NoAccess } from '../components/ui';
-import { timeZoneLabel } from '../domain/format';
-import { freshnessView } from '../live/freshness';
+import { ConnectionStatus } from '../components/ConnectionStatus';
+import { Icon } from '../components/Icon';
+import { Logo, Partners, RailLogo } from '../components/Logo';
+import { NoticeToasts, NotificationBell } from '../components/Notifications';
+import { ToastProvider, ToastViewport } from '../components/Toasts';
+import { Dialog, ErrorState, ListLink, Loading, NoAccess } from '../components/ui';
 import { AuditScreen } from '../screens/Audit';
+import { DemoScreen } from '../screens/Demo';
+import { EtaScreen } from '../screens/Eta';
+import { LinkLossScreen } from '../screens/LinkLoss';
+import { ManualDecisionScreen } from '../screens/ManualDecision';
+import { EvidenceScreen } from '../screens/Evidence';
 import { Events } from '../screens/Events';
 import { Overview } from '../screens/Overview';
+import { MoreScreen, NotificationsScreen, ProfileScreen } from '../screens/Account';
+import { ParkScreen, ReportsScreen } from '../screens/Park';
+import { PoliciesScreen } from '../screens/Policies';
+import { SettingsScreen } from '../screens/Settings';
 import { SignIn } from '../screens/SignIn';
 import { SummaryScreen } from '../screens/Summary';
-import { TripCardScreen } from '../screens/TripCard';
+import { TripScreen } from '../screens/TripCard';
 import { Trips } from '../screens/Trips';
 import { Wallboard } from '../screens/Wallboard';
 import { ZonesScreen } from '../screens/Zones';
-import { navItems, routeAllowed } from './access';
+import { navItems, PHONE_TABS, routeAllowed, type NavItem } from './access';
 import { LiveProvider, SessionProvider, useLive, useSession } from './context';
+import { DataProvider } from './data';
 import { emptyTripsQuery, formatRoute, navigate, parseRoute, type Route } from './router';
+import { demoKey, demoTransport, isDemoKey, realTransport, DEMO_ENABLED, type Transport } from './transport';
 import { useAsync } from './useAsync';
+import { SettingsProvider } from './useSettings';
 
 /** Текущий маршрут hash-адреса с подпиской на hashchange. */
 function useRoute(): Route {
@@ -45,45 +61,62 @@ function useRoute(): Route {
   return route;
 }
 
-/** Имя записи с режимом высокой контрастности. */
-const CONTRAST_KEY = 'transitlab.contrast';
-
-/** Режим высокой контрастности: значение и переключатель; сохраняется на устройстве. */
-function useContrast(): [boolean, () => void] {
-  const [high, setHigh] = useState(() => {
-    try {
-      return window.localStorage.getItem(CONTRAST_KEY) === 'high';
-    } catch {
-      return false;
-    }
-  });
+/** Транспорт сессии по ключу: настоящий сервер или генератор демо-данных; null - ещё не готов. */
+function useTransport(apiKey: string | null): { transport: Transport | null; error: unknown } {
+  const demo = apiKey !== null && isDemoKey(apiKey);
+  const [loaded, setLoaded] = useState<{ transport: Transport | null; error: unknown }>({ transport: null, error: null });
   useEffect(() => {
-    document.documentElement.dataset.contrast = high ? 'high' : 'normal';
-    try {
-      if (high) {
-        window.localStorage.setItem(CONTRAST_KEY, 'high');
-      } else {
-        window.localStorage.removeItem(CONTRAST_KEY);
-      }
-    } catch {
+    if (!demo) {
       return;
     }
-  }, [high]);
-  const toggle = useCallback(() => {
-    setHigh((h) => !h);
-  }, []);
-  return [high, toggle];
+    let alive = true;
+    demoTransport().then(
+      (t) => {
+        if (alive) {
+          setLoaded({ transport: t, error: null });
+        }
+      },
+      (err: unknown) => {
+        if (alive) {
+          setLoaded({ transport: null, error: err });
+        }
+      },
+    );
+    return () => {
+      alive = false;
+    };
+  }, [demo]);
+  if (apiKey === null) {
+    return { transport: null, error: null };
+  }
+  return demo ? loaded : { transport: realTransport, error: null };
 }
 
-/** Приложение: экран входа без ключа, проверка роли, затем оболочка с live-данными. */
+/** Приложение: настройки устройства и всплывающие уведомления над экранами; область уведомлений - последней в документе. */
 export function App() {
+  return (
+    <SettingsProvider>
+      <ToastProvider>
+        <Root />
+        <ToastViewport />
+      </ToastProvider>
+    </SettingsProvider>
+  );
+}
+
+/** Экран входа без ключа, проверка роли, затем оболочка с live-данными. */
+function Root() {
   const store = useMemo(() => browserSessionStore(), []);
-  const [apiKey, setApiKey] = useState<string | null>(() => store.load());
+  const [apiKey, setApiKey] = useState<string | null>(() => {
+    const saved = store.load();
+    return saved && isDemoKey(saved) && !DEMO_ENABLED ? null : saved;
+  });
   const [role, setRole] = useState<UiRole | null>(() => {
     const saved = store.loadRole();
     return saved ? uiRole(saved) : null;
   });
-  const client = useMemo(() => (apiKey ? new ApiClient(apiKey) : null), [apiKey]);
+  const { transport, error } = useTransport(apiKey);
+  const client = useMemo(() => (apiKey && transport ? new ApiClient(apiKey, '', transport.fetcher) : null), [apiKey, transport]);
   const signOut = useCallback(() => {
     store.clear();
     setApiKey(null);
@@ -98,6 +131,12 @@ export function App() {
     },
     [store],
   );
+  const startDemo = useCallback(
+    (r: UiRole) => {
+      signIn(demoKey(r), true, r);
+    },
+    [signIn],
+  );
   const acceptRole = useCallback(
     (r: UiRole) => {
       store.saveRole(r);
@@ -105,9 +144,19 @@ export function App() {
     },
     [store],
   );
-  const session = useMemo(() => (client && role ? { client, caps: capabilitiesFor(role), signOut } : null), [client, role, signOut]);
-  if (!client) {
-    return <SignIn onSignIn={signIn} />;
+  const session = useMemo(() => (client && role && transport ? { client, caps: capabilitiesFor(role), signOut, demo: transport.demo } : null), [client, role, signOut, transport]);
+  if (apiKey === null) {
+    return <SignIn onSignIn={signIn} onDemo={DEMO_ENABLED ? startDemo : null} />;
+  }
+  if (!client || !transport) {
+    return (
+      <main className="signin" id="main">
+        <div className="signin__card">
+          <Logo />
+          {error ? <ErrorState error={error} onSignOut={signOut} /> : <Loading text="Запускаем генератор демо-данных" />}
+        </div>
+      </main>
+    );
   }
   if (!session) {
     return <RoleCheck client={client} onRole={acceptRole} onSignOut={signOut} />;
@@ -115,8 +164,10 @@ export function App() {
   return (
     <SessionProvider session={session}>
       <RoleRefresh client={client} role={session.caps.role} onRole={acceptRole} />
-      <LiveProvider client={session.client}>
-        <Shell />
+      <LiveProvider client={session.client} createSocket={transport.createSocket}>
+        <DataProvider client={session.client}>
+          <Shell />
+        </DataProvider>
       </LiveProvider>
     </SessionProvider>
   );
@@ -161,31 +212,92 @@ function RoleRefresh({ client, role, onRole }: { client: ApiClient; role: UiRole
 
 /** Заголовки вкладки браузера по маршрутам. */
 const TITLES: Record<Route['name'], string> = {
-  overview: 'Обзор',
+  overview: 'Город в движении',
   trips: 'Рейсы',
   trip: 'Карточка рейса',
+  evidence: 'Доказательства схода',
+  vehicle: 'Разрыв наблюдений',
   events: 'События',
+  policies: 'Правила зачёта',
+  park: 'Работа парка',
+  notifications: 'Уведомления',
+  profile: 'Профиль',
+  settings: 'Настройки',
+  more: 'Ещё',
+  reports: 'Отчёты и экспорт',
   zones: 'Зоны помех',
   summary: 'Сводка',
   audit: 'Журнал действий',
   board: 'Обзор во весь экран',
+  demo: 'Генератор демо-данных',
   'not-found': 'Страница не найдена',
 };
 
-/** Оболочка с навигацией и экраном текущего маршрута. */
+/** Маршруты, которые на телефоне открываются из меню «Ещё», кроме разделов навигации. */
+const MORE_ROUTES: Route['name'][] = ['profile', 'settings', 'notifications', 'more'];
+
+/**
+ * Меню «Ещё» для телефона (макеты M30 и M32): разделы, не поместившиеся в
+ * нижнюю панель, профиль, настройки, уведомления, обзор во весь экран и
+ * выход. Тот же состав открывается страницей по адресу "#/more".
+ */
+function MoreSheet({ open, onClose, items, route, name }: { open: boolean; onClose: () => void; items: NavItem[]; route: Route; name: string }) {
+  const { caps, signOut } = useSession();
+  return (
+    <Dialog open={open} title={`Ещё · ${caps.label}`} onClose={onClose} sheet>
+      <div className="dialog__body">
+        <ul className="attention" aria-label="Разделы и настройки">
+          {items.map((n) => (
+            <li key={n.label}>
+              <ListLink href={formatRoute(n.route)} icon={n.icon} tone="neutral" title={n.label} meta={TITLES[n.route.name]} current={n.match.includes(route.name)} onClick={onClose} />
+            </li>
+          ))}
+          <li>
+            <ListLink href={formatRoute({ name: 'profile' })} icon="user" tone="neutral" title="Профиль" meta={`${name || caps.label} · ${caps.label.toLowerCase()}`} current={route.name === 'profile'} onClick={onClose} />
+          </li>
+          <li>
+            <ListLink href={formatRoute({ name: 'settings', section: '' })} icon="settings" tone="neutral" title="Настройки" meta="Оформление, уведомления, карта и данные на устройстве" current={route.name === 'settings'} onClick={onClose} />
+          </li>
+          {caps.role !== 'manager' ? (
+            <li>
+              <ListLink href={formatRoute({ name: 'notifications' })} icon="bell" tone="neutral" title="Уведомления" meta="Сходы, потеря связи и рейсы на решение" current={route.name === 'notifications'} onClick={onClose} />
+            </li>
+          ) : null}
+          <li>
+            <ListLink href={formatRoute({ name: 'board' })} icon="fullscreen" tone="neutral" title="Обзор во весь экран" meta="Только чтение, для большого монитора" onClick={onClose} />
+          </li>
+        </ul>
+        <button type="button" className="btn btn--outline btn--block" onClick={signOut}>
+          <Icon name="logout" size={18} />
+          Выйти
+        </button>
+      </div>
+    </Dialog>
+  );
+}
+
+/** Оболочка с рейлом, верхней полосой и экраном текущего маршрута. */
 function Shell() {
   const route = useRoute();
-  const { signOut, caps } = useSession();
+  const { client, caps, demo, signOut } = useSession();
   const live = useLive();
-  const [highContrast, toggleContrast] = useContrast();
-  const nav = navItems(caps);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const closeMore = useCallback(() => {
+    setMoreOpen(false);
+  }, []);
+  const me = useAsync('me', (signal) => client.me(signal));
+  const nav = navItems(caps, demo !== null);
+  const primary = nav.slice(0, PHONE_TABS);
+  const rest = nav.slice(PHONE_TABS);
+  const moreCurrent = MORE_ROUTES.includes(route.name) || (rest.some((n) => n.match.includes(route.name)) && !primary.some((n) => n.match.includes(route.name)));
+  const name = displayName(me.data?.name, caps.label);
   useEffect(() => {
-    document.title = `${TITLES[route.name]} - Transit Lab`;
+    document.title = `${TITLES[route.name]} - Transit lab`;
   }, [route.name]);
   useEffect(() => {
     const h = window.location.hash;
     if (homeRoute(caps.role) === 'summary' && (h === '' || h === '#' || h === '#/')) {
-      window.location.replace(formatRoute({ name: 'summary', date: '' }));
+      window.location.replace(formatRoute({ name: 'park' }));
     }
   }, [caps.role]);
   if (route.name === 'board') {
@@ -203,58 +315,64 @@ function Shell() {
       >
         К содержимому
       </a>
-      <aside className="sidebar" aria-label="Разделы">
-        <Logo />
+      <aside className="rail" aria-label="Разделы">
+        <RailLogo />
         <nav aria-label="Основная навигация">
-          <ul className="nav">
+          <ul className="rail__nav">
             {nav.map((n) => (
               <li key={n.label}>
-                <a className="nav__link" href={formatRoute(n.route)} aria-current={n.match.includes(route.name) ? 'page' : undefined}>
-                  <Icon name={n.icon} />
-                  <span>{n.label}</span>
+                <a className="rail-btn" href={formatRoute(n.route)} aria-current={n.match.includes(route.name) ? 'page' : undefined}>
+                  <Icon name={n.icon} size={24} />
+                  <span className="tip">{n.label}</span>
                 </a>
               </li>
             ))}
           </ul>
         </nav>
-        <div className="sidebar__foot">
-          <button type="button" className="btn btn--outline btn--block btn--sm" aria-pressed={highContrast} onClick={toggleContrast}>
-            <Icon name="contrast" size={18} />
-            Высокий контраст
-          </button>
-          <p className="sidebar__note">Время на экранах: местное, {timeZoneLabel(new Date(live.now))}</p>
-          <div className="role-card">
-            <span className="role-card__avatar" aria-hidden="true">
-              <Icon name="user" size={20} />
+        <div className="rail__foot">
+          <a className="rail-btn" href={formatRoute({ name: 'settings', section: '' })} aria-current={route.name === 'settings' ? 'page' : undefined}>
+            <Icon name="settings" size={24} />
+            <span className="tip">Настройки</span>
+          </a>
+          <a className="avatar" href={formatRoute({ name: 'profile' })} aria-current={route.name === 'profile' ? 'page' : undefined}>
+            <span aria-hidden="true">{initials(name)}</span>
+            <span className="sr-only">
+              Профиль: <span data-testid="role-badge">{caps.label}</span>
             </span>
-            <span className="role-card__body">
-              <span className="role-card__label">Роль ключа</span>
-              <span className="role-card__role" data-testid="role-badge">
-                {caps.label}
-              </span>
+            <span className="tip" aria-hidden="true">
+              Профиль
             </span>
-          </div>
-          <button type="button" className="btn btn--outline btn--block" onClick={signOut}>
-            <Icon name="logout" size={18} />
-            Выйти
-          </button>
+          </a>
         </div>
       </aside>
       <div className="shell__main">
-        <TopBar onSignOut={signOut} highContrast={highContrast} onToggleContrast={toggleContrast} notices={caps.role !== 'manager'} />
+        <TopBar notices={caps.role !== 'manager'} />
         <main id="main" tabIndex={-1} className="content">
           <RouteView route={route} />
         </main>
       </div>
       <nav className="bottom-nav" aria-label="Основная навигация (телефон)">
-        {nav.map((n) => (
+        {primary.map((n) => (
           <a key={n.label} className="bottom-nav__link" href={formatRoute(n.route)} aria-current={n.match.includes(route.name) ? 'page' : undefined}>
             <Icon name={n.icon} size={22} />
             <span>{n.label}</span>
           </a>
         ))}
+        <button
+          type="button"
+          className={`bottom-nav__link bottom-nav__more ${moreCurrent ? 'bottom-nav__link--current' : ''}`}
+          aria-haspopup="dialog"
+          aria-expanded={moreOpen}
+          onClick={() => {
+            setMoreOpen(true);
+          }}
+        >
+          <Icon name="more" size={22} />
+          <span>Ещё</span>
+        </button>
       </nav>
-      {caps.role !== 'manager' ? <ToastStack /> : null}
+      <MoreSheet open={moreOpen} onClose={closeMore} items={rest} route={route} name={name} />
+      {caps.role !== 'manager' ? <NoticeToasts /> : null}
     </div>
   );
 }
@@ -270,13 +388,13 @@ function DeniedMain({ onSignOut }: { onSignOut: () => void }) {
 
 /** Экран маршрута route с проверкой прав роли. */
 function RouteView({ route }: { route: Route }): ReactNode {
-  const { caps, signOut } = useSession();
+  const { caps, signOut, demo } = useSession();
   const live = useLive();
-  if (!routeAllowed(route, caps)) {
-    const first = navItems(caps)[0];
+  if (!routeAllowed(route, caps, demo !== null)) {
+    const first = navItems(caps, demo !== null)[0];
     return (
       <div className="state state--empty">
-        <p className="state__title">Раздел недоступен</p>
+        <h1 className="state__title">Раздел недоступен</h1>
         <p className="state__text">
           Роль «{caps.label}» не работает с этим разделом. <a href={first ? formatRoute(first.route) : '#/'}>Перейти к началу</a>
         </p>
@@ -292,21 +410,41 @@ function RouteView({ route }: { route: Route }): ReactNode {
     case 'trips':
       return <Trips query={route.query} />;
     case 'trip':
-      return <TripCardScreen key={route.tripId} tripId={route.tripId} />;
+      return route.view === 'decision' ? <ManualDecisionScreen key={route.tripId} tripId={route.tripId} /> : route.view === 'eta' ? <EtaScreen key={route.tripId} tripId={route.tripId} /> : <TripScreen key={route.tripId} tripId={route.tripId} view={route.view} at={route.at} />;
+    case 'evidence':
+      return <EvidenceScreen key={`${route.tripId}/${route.eventId}`} tripId={route.tripId} eventId={route.eventId} />;
+    case 'vehicle':
+      return <LinkLossScreen key={route.deviceId} deviceId={route.deviceId} />;
     case 'events':
-      return <Events />;
+      return <Events query={route.query} />;
+    case 'policies':
+      return <PoliciesScreen />;
+    case 'park':
+      return <ParkScreen />;
+    case 'notifications':
+      return <NotificationsScreen />;
+    case 'profile':
+      return <ProfileScreen />;
+    case 'settings':
+      return <SettingsScreen section={route.section} />;
+    case 'more':
+      return <MoreScreen />;
+    case 'reports':
+      return <ReportsScreen />;
     case 'zones':
       return <ZonesScreen />;
     case 'summary':
-      return <SummaryScreen date={route.date} />;
+      return <SummaryScreen query={route.query} />;
     case 'audit':
       return <AuditScreen />;
+    case 'demo':
+      return <DemoScreen />;
     case 'board':
       return <Wallboard />;
     case 'not-found':
       return (
         <div className="state state--empty">
-          <p className="state__title">Страница не найдена</p>
+          <h1 className="state__title">Страница не найдена</h1>
           <p className="state__text">
             Адрес {route.path} не относится к приложению. <a href="#/">Перейти к началу</a>
           </p>
@@ -315,8 +453,8 @@ function RouteView({ route }: { route: Route }): ReactNode {
   }
 }
 
-/** Верхняя полоса: поиск рейса или ТС, свежесть данных, уведомления, контрастность и выход. */
-function TopBar({ onSignOut, highContrast, onToggleContrast, notices }: { onSignOut: () => void; highContrast: boolean; onToggleContrast: () => void; notices: boolean }) {
+/** Верхняя полоса: партнёры, поиск рейса или ТС, задержка до сервера с историей связи и уведомления; выход - в профиле, на телефоне - в меню «Ещё». */
+function TopBar({ notices }: { notices: boolean }) {
   const [q, setQ] = useState('');
   const search = (ev: SyntheticEvent) => {
     ev.preventDefault();
@@ -324,49 +462,27 @@ function TopBar({ onSignOut, highContrast, onToggleContrast, notices }: { onSign
   };
   return (
     <header className="topbar">
-      <div className="topbar__brand">
-        <Logo />
-      </div>
-      <form className="topbar__search" role="search" aria-label="Поиск рейса" onSubmit={search}>
+      <span className="topbar__brand">
+        <RailLogo />
+      </span>
+      <Partners />
+      <form className="search" role="search" aria-label="Поиск рейса" onSubmit={search}>
         <Icon name="search" size={18} />
         <label className="sr-only" htmlFor="global-search">
-          Найти рейс или ТС
+          Найти автобус, рейс или маршрут
         </label>
         <input
           id="global-search"
-          className="topbar__input"
           type="search"
-          placeholder="Найти рейс или ТС"
+          placeholder="Найти автобус, рейс или маршрут"
           value={q}
           onChange={(e) => {
             setQ(e.target.value);
           }}
         />
       </form>
-      <FreshnessBadge />
+      <ConnectionStatus />
       {notices ? <NotificationBell /> : null}
-      <button type="button" className="icon-btn topbar__contrast" aria-pressed={highContrast} aria-label="Высокая контрастность" onClick={onToggleContrast}>
-        <Icon name="contrast" />
-      </button>
-      <button type="button" className="icon-btn topbar__logout" onClick={onSignOut} aria-label="Выйти">
-        <Icon name="logout" />
-      </button>
     </header>
-  );
-}
-
-/** Метка свежести данных потока; при отсутствии сети и устаревших данных - заметная полоса. */
-export function FreshnessBadge() {
-  const { state, online, now } = useLive();
-  const f = freshnessView(state, online, now);
-  const icon: IconName = f.kind === 'offline' ? 'offline' : f.kind === 'live' ? 'signal' : f.kind === 'stale' ? 'alert' : 'clock';
-  return (
-    <div className={`freshness freshness--${f.kind}`}>
-      <Icon name={icon} size={18} />
-      <span className="freshness__label" role="status">
-        {f.label}
-      </span>
-      <span className="freshness__detail">{f.detail}</span>
-    </div>
   );
 }

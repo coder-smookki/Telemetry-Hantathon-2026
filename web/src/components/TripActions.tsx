@@ -1,14 +1,15 @@
 /**
  * Быстрые действия карточки рейса по роли: ручной зачёт и ручной незачёт
  * с обязательной причиной и отмена ручного решения (диспетчер), пересчёт
- * (инженер данных), «Проверить» (переход к доказательствам) и связь с
- * водителем по контакту из плана. Права проверяет сервер; ошибки и успех
- * показываются рядом с кнопками.
+ * (инженер данных) и связь с водителем по контакту из плана. Права
+ * проверяет сервер; успех и ошибки действий сообщаются всплывающими
+ * уведомлениями, подсказки к полям формы остаются рядом с полями.
  */
 import { useId, useRef, useState, type SyntheticEvent } from 'react';
 import { actionErrorMessage } from '../api/client';
 import type { ManualResult, TripCard } from '../api/types';
 import { useSession } from '../app/context';
+import { formatRoute, tripRoute } from '../app/router';
 import {
   REASON_MAX,
   REASON_PRESETS,
@@ -26,10 +27,8 @@ import {
 import { localInputValue } from '../domain/zones';
 import { resultView } from '../domain/verdict';
 import { Icon } from './Icon';
-import { ActionStatus, Dialog } from './ui';
-
-/** Результат действия для строки состояния. */
-type Status = { tone: 'pass' | 'fail'; text: string } | null;
+import { useToast } from './Toasts';
+import { Dialog } from './ui';
 
 /** Открытый диалог: ручное решение с итогом или отмена ручного решения. */
 type DialogState = { kind: 'decide'; result: ManualResult } | { kind: 'revoke' } | null;
@@ -37,99 +36,65 @@ type DialogState = { kind: 'decide'; result: ManualResult } | { kind: 'revoke' }
 /** Панель действий карточки card; onChanged вызывается после успешного изменения решения. */
 export function TripActionsBar({ card, onChanged }: { card: TripCard; onChanged: () => void }) {
   const { caps, client } = useSession();
+  const notify = useToast();
   const actions = tripActions(caps, card);
   const [dialog, setDialog] = useState<DialogState>(null);
-  const [status, setStatus] = useState<Status>(null);
   const [contactOpen, setContactOpen] = useState(false);
   const [recomputing, setRecomputing] = useState(false);
   const contactId = useId();
   const contact = driverContact(card);
   const phoneHref = contact ? telHref(contact.phone) : null;
 
-  const check = () => {
-    const target = document.getElementById('evidence');
-    target?.scrollIntoView({ block: 'start' });
-    target?.focus({ preventScroll: true });
-  };
   const recompute = () => {
     setRecomputing(true);
-    setStatus(null);
     client.recomputeTrip(card.trip_id).then(
       (res) => {
         setRecomputing(false);
-        setStatus({ tone: 'pass', text: res && !res.revised ? 'Пересчёт выполнен: решение не изменилось.' : 'Пересчёт выполнен: создана новая ревизия решения.' });
+        notify.success('Пересчёт выполнен', { text: res && !res.revised ? 'Решение не изменилось.' : 'Создана новая ревизия решения.' });
         onChanged();
       },
       (err: unknown) => {
         setRecomputing(false);
-        setStatus({ tone: 'fail', text: actionErrorMessage(err) });
+        notify.error('Пересчёт не выполнен', { text: actionErrorMessage(err), action: { label: 'Повторить', onClick: recompute } });
       },
     );
   };
-  const done = (text: string) => {
+  const done = (title: string, text: string) => {
     setDialog(null);
-    setStatus({ tone: 'pass', text });
+    notify.success(title, { text });
     onChanged();
   };
 
   return (
-    <section className="actions" aria-label="Действия по рейсу">
+    <section className="stack stack--tight" aria-label="Действия по рейсу">
       {caps.decide && cardNeedsDecision(card) ? (
         <p className="banner banner--decision">
           <Icon name="alert" size={18} />
           Рейс ждёт решения диспетчера: выполнение не доказано данными ГЛОНАСС/GPS. Проверьте доказательства и примите ручное решение с причиной.
         </p>
       ) : null}
-      <div className="actions__row">
+      <div className="actions-col">
         {actions.credit ? (
-          <button
-            type="button"
-            className="btn btn--pass"
-            onClick={() => {
-              setStatus(null);
-              setDialog({ kind: 'decide', result: 'PASS' });
-            }}
-          >
-            <Icon name="check" size={18} />
+          <a className="btn btn--primary" href={formatRoute(tripRoute(card.trip_id, 'decision'))}>
             Ручной зачёт
-          </button>
-        ) : null}
-        {actions.fail ? (
-          <button
-            type="button"
-            className="btn btn--danger-outline"
-            onClick={() => {
-              setStatus(null);
-              setDialog({ kind: 'decide', result: 'FAIL' });
-            }}
-          >
-            <Icon name="cross" size={18} />
-            Ручной незачёт
-          </button>
+          </a>
         ) : null}
         {actions.revoke ? (
           <button
             type="button"
             className="btn btn--outline"
             onClick={() => {
-              setStatus(null);
               setDialog({ kind: 'revoke' });
             }}
           >
-            <Icon name="back" size={18} />
             Отменить ручное решение
           </button>
         ) : null}
         {actions.recompute ? (
-          <button type="button" className="btn btn--primary" onClick={recompute} disabled={recomputing}>
-            <Icon name="refresh" size={18} />
+          <button type="button" className="btn btn--outline" onClick={recompute} disabled={recomputing}>
             {recomputing ? 'Пересчитываем...' : 'Пересчитать'}
           </button>
         ) : null}
-        <button type="button" className="btn btn--outline" onClick={check}>
-          <Icon name="search" size={18} />
-          Проверить
-        </button>
         {actions.contact ? (
           <button
             type="button"
@@ -140,7 +105,6 @@ export function TripActionsBar({ card, onChanged }: { card: TripCard; onChanged:
               setContactOpen((o) => !o);
             }}
           >
-            <Icon name="phone" size={18} />
             Связаться с водителем
           </button>
         ) : null}
@@ -168,7 +132,6 @@ export function TripActionsBar({ card, onChanged }: { card: TripCard; onChanged:
           )}
         </div>
       ) : null}
-      <ActionStatus status={status} />
       <DecisionDialog
         card={card}
         state={dialog}
@@ -182,7 +145,7 @@ export function TripActionsBar({ card, onChanged }: { card: TripCard; onChanged:
 }
 
 /** Диалог ручного решения или его отмены для карточки card. */
-function DecisionDialog({ card, state, onClose, onDone }: { card: TripCard; state: DialogState; onClose: () => void; onDone: (text: string) => void }) {
+function DecisionDialog({ card, state, onClose, onDone }: { card: TripCard; state: DialogState; onClose: () => void; onDone: (title: string, text: string) => void }) {
   const title = state?.kind === 'decide' ? decisionTitle(state.result, card.trip_id) : 'Отменить ручное решение?';
   return (
     <Dialog open={state !== null} title={title} onClose={onClose}>
@@ -196,12 +159,12 @@ function DecisionDialog({ card, state, onClose, onDone }: { card: TripCard; stat
 }
 
 /** Форма ручного решения result: готовые причины, поле причины, счётчик и отправка. */
-function DecisionForm({ card, result, onCancel, onDone }: { card: TripCard; result: ManualResult; onCancel: () => void; onDone: (text: string) => void }) {
+function DecisionForm({ card, result, onCancel, onDone }: { card: TripCard; result: ManualResult; onCancel: () => void; onDone: (title: string, text: string) => void }) {
   const { client } = useSession();
+  const notify = useToast();
   const [text, setText] = useState('');
   const [touched, setTouched] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [serverError, setServerError] = useState<string | null>(null);
   const area = useRef<HTMLTextAreaElement | null>(null);
   const reasonId = useId();
   const errorId = useId();
@@ -217,15 +180,14 @@ function DecisionForm({ card, result, onCancel, onDone }: { card: TripCard; resu
       return;
     }
     setBusy(true);
-    setServerError(null);
     client.decide(card.trip_id, result, text.trim()).then(
       () => {
         setBusy(false);
-        onDone(result === 'PASS' ? 'Ручной зачёт сохранён: решение стало новой ревизией.' : 'Ручной незачёт сохранён: решение стало новой ревизией.');
+        onDone(result === 'PASS' ? 'Ручной зачёт сохранён' : 'Ручной незачёт сохранён', 'Решение стало новой ревизией рейса.');
       },
       (err: unknown) => {
         setBusy(false);
-        setServerError(actionErrorMessage(err));
+        notify.error('Решение не сохранено', { text: actionErrorMessage(err) });
       },
     );
   };
@@ -283,12 +245,6 @@ function DecisionForm({ card, result, onCancel, onDone }: { card: TripCard; resu
           {error}
         </p>
       ) : null}
-      {serverError ? (
-        <p className="field__error" role="alert">
-          <Icon name="alert" size={16} />
-          {serverError}
-        </p>
-      ) : null}
       <div className="dialog__actions">
         <button type="button" className="btn btn--outline" onClick={onCancel}>
           Отмена
@@ -302,23 +258,22 @@ function DecisionForm({ card, result, onCancel, onDone }: { card: TripCard; resu
 }
 
 /** Подтверждение отмены ручного решения карточки card. */
-function RevokeForm({ card, onCancel, onDone }: { card: TripCard; onCancel: () => void; onDone: (text: string) => void }) {
+function RevokeForm({ card, onCancel, onDone }: { card: TripCard; onCancel: () => void; onDone: (title: string, text: string) => void }) {
   const { client } = useSession();
+  const notify = useToast();
   const [busy, setBusy] = useState(false);
-  const [serverError, setServerError] = useState<string | null>(null);
   const auto = card.verdict.auto_result ? resultView(card.verdict.auto_result, card.lifecycle).label : null;
   const submit = (ev: SyntheticEvent) => {
     ev.preventDefault();
     setBusy(true);
-    setServerError(null);
-    client.revokeDecision(card.trip_id).then(
+    client.revokeDecision(card.trip_id, card.revision).then(
       () => {
         setBusy(false);
-        onDone('Ручное решение отменено: рейс вернулся к автоматическому итогу.');
+        onDone('Ручное решение отменено', 'Рейс вернулся к автоматическому итогу.');
       },
       (err: unknown) => {
         setBusy(false);
-        setServerError(actionErrorMessage(err));
+        notify.error('Ручное решение не отменено', { text: actionErrorMessage(err) });
       },
     );
   };
@@ -327,12 +282,6 @@ function RevokeForm({ card, onCancel, onDone }: { card: TripCard; onCancel: () =
       <p>
         Рейс вернётся к автоматическому решению{auto ? ` (сейчас: ${auto})` : ''}. Отмена станет новой ревизией; прежнее ручное решение останется в истории.
       </p>
-      {serverError ? (
-        <p className="field__error" role="alert">
-          <Icon name="alert" size={16} />
-          {serverError}
-        </p>
-      ) : null}
       <div className="dialog__actions">
         <button type="button" className="btn btn--outline" onClick={onCancel}>
           Оставить решение
@@ -348,17 +297,18 @@ function RevokeForm({ card, onCancel, onDone }: { card: TripCard; onCancel: () =
 /**
  * Пересчёт за период для инженера данных: например, ТС было без связи,
  * координаты дошли на следующий день и загружены в историю - решения
- * рейсов периода пересчитываются, и итог показывает, у каких рейсов
- * появилась новая ревизия.
+ * рейсов периода пересчитываются, и всплывающее уведомление показывает,
+ * у каких рейсов появилась новая ревизия. Ошибка периода показывается у
+ * полей, ошибка сервера - всплывающим уведомлением.
  */
 export function RecomputeRange() {
   const { client, caps } = useSession();
+  const notify = useToast();
   const [open, setOpen] = useState(false);
   const [from, setFrom] = useState(() => localInputValue(Date.now() - 24 * 3600 * 1000));
   const [to, setTo] = useState(() => localInputValue(Date.now()));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [status, setStatus] = useState<Status>(null);
   if (!caps.recompute) {
     return null;
   }
@@ -374,11 +324,11 @@ export function RecomputeRange() {
       (res) => {
         setBusy(false);
         setOpen(false);
-        setStatus({ tone: 'pass', text: rangeResultText(res) });
+        notify.success('Пересчёт за период выполнен', { text: rangeResultText(res) });
       },
       (err: unknown) => {
         setBusy(false);
-        setError(actionErrorMessage(err));
+        notify.error('Пересчёт за период не выполнен', { text: actionErrorMessage(err) });
       },
     );
   };
@@ -389,14 +339,12 @@ export function RecomputeRange() {
         className="btn btn--primary"
         onClick={() => {
           setError(null);
-          setStatus(null);
           setOpen(true);
         }}
       >
         <Icon name="refresh" size={18} />
         Пересчитать период
       </button>
-      <ActionStatus status={status} />
       <Dialog
         open={open}
         title="Пересчитать решения за период"

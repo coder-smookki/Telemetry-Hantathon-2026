@@ -107,7 +107,8 @@ func TestZoneStore(t *testing.T) {
 
 // TestBeaconStore проверяет посещения маяков: повтор ключа не сохраняется,
 // диапазон по времени включает границы, порядок по времени и маяку,
-// арендаторы и устройства разделены.
+// арендаторы и устройства разделены, номер сохранения IngestOffset растёт в
+// порядке записи, а не времени посещения (решение заказчика 2).
 func TestBeaconStore(t *testing.T) {
 	ctx := context.Background()
 	s := NewBeacons()
@@ -131,6 +132,9 @@ func TestBeaconStore(t *testing.T) {
 	if len(got) != 2 || got[0].BeaconID != "B1" || got[1].BeaconID != "B2" {
 		t.Fatalf("visits = %+v", got)
 	}
+	if got[1].IngestOffset != 1 || got[0].IngestOffset != 2 {
+		t.Fatalf("offsets follow the write order: %d %d", got[0].IngestOffset, got[1].IngestOffset)
+	}
 	if got, _ := s.Visits(ctx, "t1", "D1", t0.Add(time.Second), t0.Add(2*time.Minute)); len(got) != 1 {
 		t.Fatalf("range = %+v", got)
 	}
@@ -141,9 +145,9 @@ func TestBeaconStore(t *testing.T) {
 
 // TestBeaconInsertCost проверяет, что вставка посещений маяков одного
 // устройства не пересортировывает список: 40 000 посещений в порядке
-// времени и 10 000 вперемешку вставляются за доли секунды (с детектором
-// гонок предел в десять раз больше), порядок и выборка интервала
-// сохраняются.
+// времени и 10 000 вперемешку вставляются за доли секунды процессорного
+// времени (с детектором гонок предел в десять раз больше), порядок и
+// выборка интервала сохраняются.
 func TestBeaconInsertCost(t *testing.T) {
 	ctx := context.Background()
 	limit := time.Second
@@ -156,7 +160,7 @@ func TestBeaconInsertCost(t *testing.T) {
 		if shuffled {
 			n = 10_000
 		}
-		started := time.Now()
+		started := processCPU()
 		for i := 0; i < n; i++ {
 			k := i
 			if shuffled {
@@ -167,7 +171,7 @@ func TestBeaconInsertCost(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if took := time.Since(started); took > limit {
+		if took := processCPU() - started; took > limit {
 			t.Fatalf("shuffled=%v: %d inserts took %s, limit %s", shuffled, n, took, limit)
 		}
 		got, _ := s.Visits(ctx, "t1", "D1", t0.Add(100*time.Millisecond), t0.Add(199*time.Millisecond))

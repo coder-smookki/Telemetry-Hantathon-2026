@@ -112,7 +112,8 @@ func TestAuditLogIntegration(t *testing.T) {
 
 // TestBeaconVisitsIntegration проверяет посещения маяков в PostgreSQL:
 // повтор ключа не вставляется, диапазон по времени включает границы,
-// порядок по времени и маяку.
+// порядок по времени и маяку, номер сохранения IngestOffset (id строки)
+// растёт в порядке записи.
 func TestBeaconVisitsIntegration(t *testing.T) {
 	ctx := context.Background()
 	st, _ := newTestStore(t)
@@ -132,6 +133,9 @@ func TestBeaconVisitsIntegration(t *testing.T) {
 	got, err := st.Visits(ctx, "t1", "D1", at, at.Add(time.Minute))
 	if err != nil || len(got) != 2 || got[0].BeaconID != "B1" || got[1].StopID != "S2" || !got[1].ReceivedAt.Equal(v.ReceivedAt) {
 		t.Fatalf("visits = %+v %v", got, err)
+	}
+	if got[1].IngestOffset <= 0 || got[0].IngestOffset <= got[1].IngestOffset {
+		t.Fatalf("ingest offsets follow the write order: %d %d", got[0].IngestOffset, got[1].IngestOffset)
 	}
 	if got, _ := st.Visits(ctx, "t2", "D1", at, at.Add(time.Hour)); len(got) != 0 {
 		t.Fatalf("tenant t2 = %+v", got)

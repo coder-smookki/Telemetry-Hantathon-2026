@@ -16,6 +16,7 @@ import (
 
 	"transitlab/internal/domain"
 	"transitlab/internal/engine"
+	"transitlab/internal/memstore"
 	"transitlab/internal/ports"
 	"transitlab/internal/store/postgres"
 )
@@ -216,6 +217,10 @@ func TestConfigValidateAndPercentiles(t *testing.T) {
 		func(c *config) { c.AckWait = time.Millisecond },
 		func(c *config) { c.IsolateAfter = 0 },
 		func(c *config) { c.FaultExitAfterCommit = -1 },
+		func(c *config) { c.PolicyVersion = 0 },
+		func(c *config) { c.CorrectionHorizonDays = 0 },
+		func(c *config) { c.CorrectionHorizonDays = 32 },
+		func(c *config) { c.RelayTimeout = time.Millisecond },
 	}
 	for i, mutate := range bad {
 		c := ok
@@ -276,3 +281,44 @@ func TestFaultInjection(t *testing.T) {
 
 // discardLogger возвращает журнал без вывода.
 func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+// TestBuildPolicyVersionAndHorizon проверяет политику рабочего процесса
+// (stream-05, решение заказчика 2): версия и горизонт исправлений берутся
+// из флагов, по умолчанию версия 1 и 7 суток; другие настройки под той же
+// версией дают другой хеш содержания, и реестр политик отклоняет запуск.
+func TestBuildPolicyVersionAndHorizon(t *testing.T) {
+	cfg := defaultConfig()
+	pol, err := buildPolicy(cfg)
+	if err != nil || pol.Version != 1 || pol.CorrectionHorizonDays != domain.DefaultCorrectionHorizonDays || pol.TraceHoldS != 15 {
+		t.Fatalf("default policy = v%d horizon %d hold %d, %v", pol.Version, pol.CorrectionHorizonDays, pol.TraceHoldS, err)
+	}
+	cfg.PolicyVersion, cfg.CorrectionHorizonDays, cfg.FinalizeGraceS = 3, 1, 60
+	pol, err = buildPolicy(cfg)
+	if err != nil || pol.Version != 3 || pol.CorrectionHorizonDays != 1 || pol.FinalizeGraceS != 60 {
+		t.Fatalf("policy from flags = %+v, %v", pol, err)
+	}
+	for _, mutate := range []func(*config){
+		func(c *config) { c.ThresholdM = 0 },
+		func(c *config) { c.HoldS = -1 },
+		func(c *config) { c.PolicyVersion = 0 },
+		func(c *config) { c.CorrectionHorizonDays = 40 },
+	} {
+		c := defaultConfig()
+		mutate(&c)
+		if _, err := buildPolicy(c); !errors.Is(err, errConfig) {
+			t.Fatalf("buildPolicy(%+v) = %v, want errConfig", c, err)
+		}
+	}
+	reg := memstore.NewPolicies(nil)
+	ctx := context.Background()
+	base, _ := buildPolicy(defaultConfig())
+	if err := registerPolicy(ctx, reg, base, discardLogger()); err != nil {
+		t.Fatal(err)
+	}
+	changed := defaultConfig()
+	changed.ThresholdM = 150
+	other, _ := buildPolicy(changed)
+	if err := registerPolicy(ctx, reg, other, discardLogger()); !errors.Is(err, errConfig) || !errors.Is(err, ports.ErrPolicyConflict) {
+		t.Fatalf("changed settings under the same version = %v, want errConfig", err)
+	}
+}

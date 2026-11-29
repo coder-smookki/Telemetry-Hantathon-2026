@@ -113,7 +113,7 @@ func (l *rateLimiter) charge(id [sha256.Size]byte, tokens float64) {
 // целых секундах (округление вверх).
 func writeRateLimited(w http.ResponseWriter, wait time.Duration) {
 	w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
-	writeError(w, http.StatusTooManyRequests, CodeRateLimited, "too many requests, retry later")
+	writeError(w, http.StatusTooManyRequests, CodeRateLimited, "слишком много запросов, повторите позже")
 }
 
 // failureID - идентификатор общего ведра ответов на запросы без
@@ -136,7 +136,17 @@ func (s *server) authFailed(w http.ResponseWriter, r *http.Request, reason strin
 		attrs = append(attrs, "key_fp", hex.EncodeToString(digest[:4]))
 	}
 	s.log.Warn("api: authentication failed", attrs...)
-	writeError(w, http.StatusUnauthorized, CodeUnauthenticated, reason)
+	writeError(w, http.StatusUnauthorized, CodeUnauthenticated, authMessage(reason))
+}
+
+// authMessage возвращает сообщение ответа 401 для причины отказа reason
+// (причина пишется в журнал сервиса как есть): нет ключа или ключ не
+// принят.
+func authMessage(reason string) string {
+	if reason == "missing API key" {
+		return "нужен ключ доступа в заголовке X-API-Key"
+	}
+	return "ключ доступа не принят: он неизвестен серверу или отозван"
 }
 
 // denialLog - отметки последних записей аудита об отказах в доступе по
@@ -243,7 +253,7 @@ func (s *server) cors(next http.Handler) http.Handler {
 		same, allowed := s.originAllowed(origin, r.Host)
 		if !allowed {
 			s.log.Warn("api: cross-origin request refused", "origin", truncate(origin, 200), "method", r.Method, "path", r.URL.EscapedPath())
-			writeError(w, http.StatusForbidden, CodeOriginForbidden, "requests from this origin are not allowed")
+			writeError(w, http.StatusForbidden, CodeOriginForbidden, "запросы с этого адреса (Origin) не разрешены")
 			return
 		}
 		if !same {

@@ -53,8 +53,11 @@ var ctrlColumns = []string{"DeviceCode", "Longitude", "Latitude", "Speed", "Cour
 // запись больше предела транспорта (ports.ErrRecordTooLarge, режим
 // брокера) - 413 RECORD_TOO_LARGE без повтора; иная ошибка ядра - 503
 // INGEST_UNAVAILABLE с Retry-After, пачка не принята. Приём ключом
-// инженера - загрузка истории: она записывается в журнал аудита (источник
-// и итог приёма). До чтения тела занимается место в счётчиках пачек в
+// инженера - загрузка истории: сообщения идут по каналу
+// ports.ChannelHistory (история не двигает live-положение, не закрывает
+// потерю связи и не снимает признак Stale, telemetry-05), а загрузка
+// записывается в журнал аудита (источник и итог приёма); ключ источника
+// передаёт живой поток (канал не задан). До чтения тела занимается место в счётчиках пачек в
 // обработке (Options.MaxIngestPerKey и MaxIngest; сверх них - 429
 // RATE_LIMITED или 503 INGEST_UNAVAILABLE с Retry-After), после чтения ключ
 // расходует по маркеру частоты за каждые полные 64 КиБ тела; пачка больше
@@ -71,17 +74,17 @@ func (s *server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 	forced := r.URL.Query().Get("format")
 	if forced != "" && forced != FormatPointJSON && forced != FormatBeaconJSON {
-		writeError(w, http.StatusBadRequest, CodeInvalidParameter, "format must be point-json or beacon-json")
+		writeError(w, http.StatusBadRequest, CodeInvalidParameter, "format: point-json или beacon-json")
 		return
 	}
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil {
-		writeError(w, http.StatusUnsupportedMediaType, CodeUnsupportedMedia, "Content-Type must be application/json, application/x-ndjson or text/csv")
+		writeError(w, http.StatusUnsupportedMediaType, CodeUnsupportedMedia, "Content-Type: application/json, application/x-ndjson или text/csv")
 		return
 	}
 	release, scope := s.ingests.acquire(k.TenantID, keySlot(k))
 	if release == nil {
-		writeBusy(w, scope, CodeIngestUnavailable, "telemetry batches")
+		writeBusy(w, scope, CodeIngestUnavailable, "пачек телематики")
 		return
 	}
 	defer release()
@@ -98,13 +101,13 @@ func (s *server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		payloads, rerr = readNDJSON(body, lim)
 	case MediaCSV:
 		if forced != "" {
-			writeError(w, http.StatusBadRequest, CodeInvalidParameter, "format applies to JSON bodies only")
+			writeError(w, http.StatusBadRequest, CodeInvalidParameter, "параметр format применим только к телу JSON")
 			return
 		}
 		format = FormatCtrlCSVRow
 		payloads, rerr = readCtrlCSV(body, lim)
 	default:
-		writeError(w, http.StatusUnsupportedMediaType, CodeUnsupportedMedia, "Content-Type must be application/json, application/x-ndjson or text/csv")
+		writeError(w, http.StatusUnsupportedMediaType, CodeUnsupportedMedia, "Content-Type: application/json, application/x-ndjson или text/csv")
 		return
 	}
 	if rerr != nil {
@@ -112,10 +115,14 @@ func (s *server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(payloads) == 0 {
-		writeError(w, http.StatusBadRequest, CodeEmptyBatch, "batch contains no records")
+		writeError(w, http.StatusBadRequest, CodeEmptyBatch, "в пачке нет записей")
 		return
 	}
 	msgs := make([]ports.RawMessage, len(payloads))
+	channel := ""
+	if k.Role.canonical() == RoleEngineer {
+		channel = ports.ChannelHistory
+	}
 	beacons := 0
 	for i, p := range payloads {
 		f := format
@@ -124,16 +131,16 @@ func (s *server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		}
 		if f == FormatBeaconJSON {
 			if beacons++; beacons > maxBeaconRecords {
-				writeError(w, http.StatusRequestEntityTooLarge, CodeTooManyRecords, fmt.Sprintf("batch exceeds %d beacon visits", maxBeaconRecords))
+				writeError(w, http.StatusRequestEntityTooLarge, CodeTooManyRecords, fmt.Sprintf("в пачке больше %d посещений маяков", maxBeaconRecords))
 				return
 			}
 		}
 		if device, ok := recordDevice(f, p); ok && !k.allowsDevice(device) {
 			s.denied(r, k, "device is not registered to source "+sourceID)
-			writeError(w, http.StatusForbidden, CodeDeviceForbidden, fmt.Sprintf("record %d: device is not registered to source %s for this API key", i, sourceID))
+			writeError(w, http.StatusForbidden, CodeDeviceForbidden, fmt.Sprintf("запись %d: устройство не зарегистрировано за источником %s этого ключа", i, sourceID))
 			return
 		}
-		msgs[i] = ports.RawMessage{TenantID: k.TenantID, SourceID: sourceID, Format: f, Payload: p}
+		msgs[i] = ports.RawMessage{TenantID: k.TenantID, SourceID: sourceID, Format: f, Payload: p, Channel: channel}
 	}
 	res, err := s.engine.Ingest(r.Context(), msgs, s.opts.Now().UTC())
 	if errors.Is(err, ports.ErrRecordTooLarge) {
@@ -144,7 +151,7 @@ func (s *server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.log.Error("api: ingest failed", "tenant", k.TenantID, "source", sourceID, "records", len(msgs), "error", err)
 		w.Header().Set("Retry-After", "1")
-		writeError(w, http.StatusServiceUnavailable, CodeIngestUnavailable, "batch was not accepted, retry later")
+		writeError(w, http.StatusServiceUnavailable, CodeIngestUnavailable, "пачка не принята, повторите позже")
 		return
 	}
 	if res.LiveAdvanced == nil {
@@ -261,13 +268,13 @@ func recordDevice(format string, p []byte) (string, bool) {
 func resolveSource(k Key, query string) (string, *requestError) {
 	switch {
 	case k.SourceID != "" && query != "" && query != k.SourceID:
-		return "", &requestError{status: http.StatusForbidden, code: CodeSourceForbidden, message: "API key is bound to another source_id"}
+		return "", &requestError{status: http.StatusForbidden, code: CodeSourceForbidden, message: "ключ закреплён за другим source_id"}
 	case k.SourceID != "":
 		return k.SourceID, nil
 	case query == "":
-		return "", badRequest(CodeMissingSource, "source_id query parameter is required for this API key")
+		return "", badRequest(CodeMissingSource, "для этого ключа нужен параметр source_id")
 	case !validID(query):
-		return "", badRequest(CodeInvalidParameter, "source_id must be 1-128 characters of [A-Za-z0-9._:-]")
+		return "", badRequest(CodeInvalidParameter, "source_id: от 1 до 128 символов из [A-Za-z0-9._:-]")
 	}
 	return query, nil
 }
@@ -293,14 +300,14 @@ func validID(s string) bool {
 func bodyError(err error, code, message string) *requestError {
 	var mbe *http.MaxBytesError
 	if errors.As(err, &mbe) {
-		return &requestError{status: http.StatusRequestEntityTooLarge, code: CodePayloadTooLarge, message: fmt.Sprintf("request body exceeds %d bytes", mbe.Limit)}
+		return &requestError{status: http.StatusRequestEntityTooLarge, code: CodePayloadTooLarge, message: fmt.Sprintf("тело запроса больше %d байт", mbe.Limit)}
 	}
 	return badRequest(code, message)
 }
 
 // tooManyRecords возвращает ошибку 413 TOO_MANY_RECORDS для лимита limit.
 func tooManyRecords(limit int) *requestError {
-	return &requestError{status: http.StatusRequestEntityTooLarge, code: CodeTooManyRecords, message: fmt.Sprintf("batch exceeds %d records", limit)}
+	return &requestError{status: http.StatusRequestEntityTooLarge, code: CodeTooManyRecords, message: fmt.Sprintf("в пачке больше %d записей", limit)}
 }
 
 // recordLimits - пределы пачки телематики: число записей и размер одной
@@ -316,7 +323,7 @@ func (l recordLimits) checkRecord(size int, where string) *requestError {
 	if size <= l.maxBytes {
 		return nil
 	}
-	return &requestError{status: http.StatusRequestEntityTooLarge, code: CodeRecordTooLarge, message: fmt.Sprintf("%s: record of %d bytes exceeds %d bytes", where, size, l.maxBytes)}
+	return &requestError{status: http.StatusRequestEntityTooLarge, code: CodeRecordTooLarge, message: fmt.Sprintf("%s: запись размером %d байт больше предела %d байт", where, size, l.maxBytes)}
 }
 
 // pointPayload проверяет, что raw - JSON-объект, и возвращает его
@@ -324,11 +331,11 @@ func (l recordLimits) checkRecord(size int, where string) *requestError {
 func pointPayload(raw []byte, where string) ([]byte, *requestError) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return nil, badRequest(CodeInvalidJSON, where+": expected a JSON object")
+		return nil, badRequest(CodeInvalidJSON, where+": ожидается JSON-объект")
 	}
 	var buf bytes.Buffer
 	if err := json.Compact(&buf, trimmed); err != nil {
-		return nil, badRequest(CodeInvalidJSON, where+": invalid JSON")
+		return nil, badRequest(CodeInvalidJSON, where+": некорректный JSON")
 	}
 	return buf.Bytes(), nil
 }
@@ -342,10 +349,10 @@ func readJSONArray(body io.Reader, lim recordLimits) ([][]byte, *requestError) {
 	dec := json.NewDecoder(body)
 	tok, err := dec.Token()
 	if err != nil {
-		return nil, bodyError(err, CodeInvalidJSON, "invalid JSON: expected an array of points")
+		return nil, bodyError(err, CodeInvalidJSON, "некорректный JSON: ожидается массив точек")
 	}
 	if d, ok := tok.(json.Delim); !ok || d != '[' {
-		return nil, badRequest(CodeInvalidJSON, "expected a JSON array of points")
+		return nil, badRequest(CodeInvalidJSON, "ожидается JSON-массив точек")
 	}
 	var out [][]byte
 	for dec.More() {
@@ -354,9 +361,9 @@ func readJSONArray(body io.Reader, lim recordLimits) ([][]byte, *requestError) {
 		}
 		var raw json.RawMessage
 		if err := dec.Decode(&raw); err != nil {
-			return nil, bodyError(err, CodeInvalidJSON, fmt.Sprintf("element %d: invalid JSON", len(out)))
+			return nil, bodyError(err, CodeInvalidJSON, fmt.Sprintf("элемент %d: некорректный JSON", len(out)))
 		}
-		where := fmt.Sprintf("element %d", len(out))
+		where := fmt.Sprintf("элемент %d", len(out))
 		if rerr := lim.checkRecord(len(raw), where); rerr != nil {
 			return nil, rerr
 		}
@@ -367,13 +374,13 @@ func readJSONArray(body io.Reader, lim recordLimits) ([][]byte, *requestError) {
 		out = append(out, p)
 	}
 	if _, err := dec.Token(); err != nil {
-		return nil, bodyError(err, CodeInvalidJSON, "invalid JSON: unterminated array")
+		return nil, bodyError(err, CodeInvalidJSON, "некорректный JSON: массив не закрыт")
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		if err != nil {
-			return nil, bodyError(err, CodeInvalidJSON, "invalid JSON after the array")
+			return nil, bodyError(err, CodeInvalidJSON, "некорректный JSON после массива")
 		}
-		return nil, badRequest(CodeInvalidJSON, "unexpected data after the array")
+		return nil, badRequest(CodeInvalidJSON, "после массива есть лишние данные")
 	}
 	return out, nil
 }
@@ -396,12 +403,12 @@ func readNDJSON(body io.Reader, lim recordLimits) ([][]byte, *requestError) {
 		if len(out) >= lim.maxRecords {
 			return nil, tooManyRecords(lim.maxRecords)
 		}
-		where := fmt.Sprintf("line %d", line)
+		where := fmt.Sprintf("строка %d", line)
 		if rerr := lim.checkRecord(len(text), where); rerr != nil {
 			return nil, rerr
 		}
 		if !json.Valid(text) {
-			return nil, badRequest(CodeInvalidJSON, where+": invalid JSON")
+			return nil, badRequest(CodeInvalidJSON, where+": некорректный JSON")
 		}
 		p, rerr := pointPayload(text, where)
 		if rerr != nil {
@@ -411,9 +418,9 @@ func readNDJSON(body io.Reader, lim recordLimits) ([][]byte, *requestError) {
 	}
 	if err := sc.Err(); err != nil {
 		if errors.Is(err, bufio.ErrTooLong) {
-			return nil, &requestError{status: http.StatusRequestEntityTooLarge, code: CodePayloadTooLarge, message: fmt.Sprintf("line %d exceeds %d bytes", line+1, maxLineBytes)}
+			return nil, &requestError{status: http.StatusRequestEntityTooLarge, code: CodePayloadTooLarge, message: fmt.Sprintf("строка %d больше %d байт", line+1, maxLineBytes)}
 		}
-		return nil, bodyError(err, CodeInvalidJSON, "failed to read NDJSON body")
+		return nil, bodyError(err, CodeInvalidJSON, "не удалось прочитать тело NDJSON")
 	}
 	return out, nil
 }
@@ -433,10 +440,10 @@ func readCtrlCSV(body io.Reader, lim recordLimits) ([][]byte, *requestError) {
 	cr := csv.NewReader(br)
 	header, err := cr.Read()
 	if errors.Is(err, io.EOF) {
-		return nil, badRequest(CodeEmptyBatch, "CSV body is empty")
+		return nil, badRequest(CodeEmptyBatch, "тело CSV пустое")
 	}
 	if err != nil {
-		return nil, bodyError(err, CodeInvalidCSV, "CSV header: "+err.Error())
+		return nil, bodyError(err, CodeInvalidCSV, "заголовок CSV: "+err.Error())
 	}
 	present := make(map[string]bool, len(header))
 	for i, h := range header {
@@ -450,7 +457,7 @@ func readCtrlCSV(body io.Reader, lim recordLimits) ([][]byte, *requestError) {
 		}
 	}
 	if len(missing) > 0 {
-		return nil, badRequest(CodeMissingColumn, "CSV header lacks columns: "+strings.Join(missing, ", "))
+		return nil, badRequest(CodeMissingColumn, "в заголовке CSV нет колонок: "+strings.Join(missing, ", "))
 	}
 	headerLine := encodeCSVRecord(header)
 	var out [][]byte
@@ -466,7 +473,7 @@ func readCtrlCSV(body io.Reader, lim recordLimits) ([][]byte, *requestError) {
 			return nil, tooManyRecords(lim.maxRecords)
 		}
 		row := encodeCSVRecord(rec)
-		if rerr := lim.checkRecord(len(row), fmt.Sprintf("row %d", len(out)+1)); rerr != nil {
+		if rerr := lim.checkRecord(len(row), fmt.Sprintf("строка CSV %d", len(out)+1)); rerr != nil {
 			return nil, rerr
 		}
 		payload := make([]byte, 0, len(headerLine)+len(row))

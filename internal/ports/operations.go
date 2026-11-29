@@ -27,8 +27,37 @@ var (
 	ErrNoDecision = errors.New("ports: trip has no manual decision")
 )
 
+// Ошибки операций волны 5. API переводит их в ответы: ErrRevisionChanged -
+// 409 REVISION_CHANGED с номером текущей ревизии; ErrIdempotencyConflict -
+// 422 IDEMPOTENCY_KEY_REUSED; ErrRecomputeWindowClosed - 403
+// RECOMPUTE_WINDOW_CLOSED; ErrReasonRequired - 400 REASON_REQUIRED;
+// ErrPolicyConflict - отказ запуска (не ответ API).
+var (
+	// ErrRevisionChanged - последняя ревизия рейса не равна ожидаемой
+	// (expected_revision ручного решения): рейс изменился, пока диспетчер
+	// смотрел карточку; решение не принято и автоматически не повторяется.
+	ErrRevisionChanged = errors.New("ports: trip revision changed")
+	// ErrIdempotencyConflict - ключ Idempotency-Key уже использован тем же
+	// ключом доступа для запроса с другим содержанием.
+	ErrIdempotencyConflict = errors.New("ports: idempotency key reused with another request")
+	// ErrRecomputeWindowClosed - роль исполнителя не может запустить
+	// пересчёт рейса на этом этапе (domain.RecomputeStage): после горизонта
+	// исправлений пересчёт запускает только инженер, пересчёт интервала -
+	// всегда только инженер.
+	ErrRecomputeWindowClosed = errors.New("ports: recompute window is closed for this role")
+	// ErrReasonRequired - действие требует причины: пересчёт после
+	// горизонта исправлений, переоценка по новой политике, назначение ТС.
+	ErrReasonRequired = errors.New("ports: reason is required")
+	// ErrPolicyConflict - в реестре политик та же пара (PolicyID, Version)
+	// записана с другим содержанием (Policy.ContentSHA256): процесс не
+	// запускается, чтобы перезапуск с другими настройками под той же
+	// версией не переписал окончательные вердикты (stream-05).
+	ErrPolicyConflict = errors.New("ports: policy version registered with other content")
+)
+
 // Actor - исполнитель действия: идентификатор ключа доступа (имя ключа или
-// отпечаток его значения, но не само значение) и роль ключа.
+// отпечаток его значения, но не само значение) и роль ключа. Role - имя
+// роли, которое передаёт API: dispatcher, manager, engineer или ingest.
 type Actor struct {
 	ID   string `json:"id"`
 	Role string `json:"role"`
@@ -48,6 +77,19 @@ const (
 	AuditRecomputeRange = "recompute.range"
 	AuditHistoryReload  = "history.reload"
 	AuditAccessDenied   = "access.denied"
+)
+
+// Действия журнала аудита волны 5: назначение ТС рейсу или выходу
+// (Detail - ТС и источник назначения), привязка устройства к ТС, переоценка
+// окончательных вердиктов по новой политике или алгоритму (From и To -
+// границы дат, Revised - рейсы с новой ревизией) и её пробный прогон без
+// записи, подтверждение оповещения диспетчером или инженером.
+const (
+	AuditAssignmentSet     = "assignment.set"
+	AuditBindingSet        = "binding.set"
+	AuditReEvaluate        = "reevaluate.run"
+	AuditReEvaluateDryRun  = "reevaluate.dry_run"
+	AuditAlertAcknowledged = "alert.ack"
 )
 
 // AuditRecord - запись журнала аудита: кто (Actor, Role), что (Action) и
@@ -192,7 +234,10 @@ type BeaconStore interface {
 	// ничего не меняет и возвращает false.
 	AddVisit(ctx context.Context, v domain.StopBeaconVisit) (bool, error)
 	// Visits возвращает посещения устройства арендатора с EventTime в
-	// [from, to] по возрастанию (EventTime, BeaconID, SourceID).
+	// [from, to] по возрастанию (EventTime, BeaconID, SourceID) с номером
+	// сохранения IngestOffset: он растёт в порядке записи, поэтому
+	// посещение, сохранённое после чтения, получает номер больше любого
+	// прочитанного.
 	Visits(ctx context.Context, tenantID, deviceID string, from, to time.Time) ([]domain.StopBeaconVisit, error)
 }
 
@@ -208,6 +253,13 @@ type RecomputeResult struct {
 // зачтено (FAIL), без итога (UNKNOWN, в том числе ещё не начатые),
 // запланировано без ревизий, предварительных и окончательных решений,
 // подтверждённых сходов с маршрута и действующих ручных решений.
+//
+// Счётчики волны 5 (в JSON отсутствуют, если равны нулю): число рейсов в
+// каждой корзине SummaryBucket (CreditedAuto ... NotStarted; сумма по
+// корзинам равна Trips), рейсов с данными, ждущими пересчёта человеком
+// (PendingData), и рейсов, где нужно повторное решение (NeedsDecision).
+// Сходы (Deviations) в волне 5 считают подтверждённые OFF_ROUTE,
+// SECTION_SKIPPED и ODOMETER_DETOUR.
 type SummaryCounts struct {
 	Trips           int `json:"trips"`
 	Passed          int `json:"passed"`
@@ -218,6 +270,19 @@ type SummaryCounts struct {
 	Final           int `json:"final"`
 	Deviations      int `json:"deviations"`
 	ManualDecisions int `json:"manual_decisions"`
+
+	CreditedAuto   int `json:"credited_auto,omitempty"`
+	CreditedManual int `json:"credited_manual,omitempty"`
+	FailedProven   int `json:"failed_proven,omitempty"`
+	FailedData     int `json:"failed_data,omitempty"`
+	FailedConfig   int `json:"failed_config,omitempty"`
+	FailedManual   int `json:"failed_manual,omitempty"`
+	Cancelled      int `json:"cancelled,omitempty"`
+	InProgress     int `json:"in_progress,omitempty"`
+	NoShow         int `json:"no_show,omitempty"`
+	NotStarted     int `json:"not_started,omitempty"`
+	PendingData    int `json:"pending_data,omitempty"`
+	NeedsDecision  int `json:"needs_decision,omitempty"`
 }
 
 // RouteSummary - сводка рейсов одного маршрута (номер маршрута плана).

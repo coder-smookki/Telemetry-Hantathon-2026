@@ -11,14 +11,17 @@ import (
 // StopInput - входные данные сопоставления остановок одного рейса.
 // Stops - вхождения остановок варианта в порядке следования, Planned -
 // плановое время прибытия (для начальной остановки - отправления) по каждому
-// вхождению в UTC или nil. Obs упорядочены по времени измерения.
-// CoverageKnown сообщает, что покрытие рейса наблюдениями достаточно, чтобы
-// непосещённую остановку без планового времени считать пропущенной, а не
-// неизвестной. Line - линия направления; точки дальше 5000 м от неё не
-// считаются наблюдением положения. Line может быть nil. Beacons - посещения
-// остановок по Bluetooth-маякам устройства рейса; Zones - зоны помех
-// ГЛОНАСС/GPS, спутниковые точки в которых не являются наблюдением
-// положения.
+// вхождению в UTC или nil. Obs упорядочены по времени измерения. Line -
+// линия направления; точки дальше 5000 м от неё не считаются наблюдением
+// положения. Line может быть nil. Beacons - посещения остановок по
+// Bluetooth-маякам устройства рейса; Zones - зоны помех ГЛОНАСС/GPS,
+// спутниковые точки в которых не являются наблюдением положения. Trace -
+// результат DetectTrace того же рейса (нужен прибытием, привязкой точек
+// вдоль трассы и исключёнными точками); nil - MatchStops сам выполняет
+// контроль трассы по этим же данным, если Line задана. CoverageKnown с
+// волны 5 не используется: пропуск остановки без планового времени
+// доказывается так же, как с ним (поле оставлено для совместимости
+// вызывающих).
 type StopInput struct {
 	Line          *geo.Polyline
 	Stops         []domain.StopOccurrence
@@ -31,6 +34,7 @@ type StopInput struct {
 	CoverageKnown bool
 	Beacons       []domain.StopBeaconVisit
 	Zones         []domain.InterferenceZone
+	Trace         *TraceResult
 }
 
 // MatchStops сопоставляет вхождения остановок с наблюдениями только по
@@ -39,17 +43,37 @@ type StopInput struct {
 // наблюдения, засчитанного предыдущему вхождению, поэтому одна точка не
 // засчитывается двум остановкам. Для начальной остановки фактическим
 // временем считается отправление (последняя точка первого пребывания в
-// радиусе), для остальных - прибытие. Отклонение от плана в окне
-// [-EarlyToleranceS, +LateToleranceS] включительно даёт ON_TIME, иначе EARLY
-// или LATE; сравнение выполняется по точной разности времён, включая доли
-// секунды. DeltaS - отклонение в целых секундах с округлением от нуля, так
-// что целое значение никогда не попадает в окно, если точное вне окна.
-// Непосещённое вхождение на завершённом рейсе получает MISSED,
-// только если всё допустимое окно посещения покрыто наблюдениями без
-// разрывов длиннее ObservationGapS (доказано, что автобус был в другом
-// месте) и в нём нет точки альтернативного источника, которая с учётом
-// точности могла быть в радиусе; иначе UNKNOWN. На незавершённом рейсе -
-// PENDING.
+// радиусе), для остальных - прибытие (решение заказчика 6: одно время на
+// остановку). Отклонение от плана в окне [-EarlyToleranceS,
+// +LateToleranceS] включительно даёт ON_TIME, иначе EARLY или LATE;
+// сравнение выполняется по точной разности времён, включая доли секунды.
+// DeltaS - отклонение в целых секундах с округлением от нуля, так что целое
+// значение никогда не попадает в окно, если точное вне окна.
+//
+// Доказательства (бэклог 15): используются только точки, которые контроль
+// трассы оставил доказательством (без выбросов отлёта, грубых ошибок,
+// заморозки, повтора буфера, телепорта, точек зон помех), и только до конца
+// рейса: при прибытии на конечную - до точки прибытия и следующих за ней
+// точек первого пребывания в радиусе конечной остановки; поездка в парк по
+// той же улице посещений не даёт. Если линия проходит мимо остановки
+// несколько раз (петли, развороты, встречная сторона улицы), точка в
+// радиусе засчитывается вхождению, только если её привязка вдоль трассы с
+// учётом прогресса лежит не дальше StopRadiusM + 100 м от положения
+// вхождения на линии по порядку следования (stopAlongs).
+//
+// Непосещённое вхождение на завершённом рейсе получает MISSED, только если
+// отсутствие доказано на всём окне допуска (у остановки без планового
+// времени - на всём окне рейса до его конца), см. stopMatcher.absence:
+// ни одна точка окна не лежит в радиусе (даже занятая соседним вхождением),
+// ни одна альтернативная точка с учётом точности не могла быть в радиусе, и
+// на каждом интервале между соседними точками ТС не могло побывать в
+// радиусе - при шаге не длиннее ObservationGapS прямая между точками
+// проходит дальше радиуса с запасом на шум положения, при более длинном
+// шаге радиус недостижим со скоростью VehicleMaxKmh. Способ доказательства
+// записывается в MissProof. Если ТС могло пройти радиус между двумя
+// соседними точками на трассе по обе стороны положения остановки, статус -
+// PASSED_UNOBSERVED с интервалом PassBounds; иначе UNKNOWN. На
+// незавершённом рейсе - PENDING.
 //
 // Альтернативные доказательства: точка счисления пути или Wi-Fi засчитывает
 // посещение, только если весь круг её погрешности лежит в радиусе
@@ -69,28 +93,11 @@ type StopInput struct {
 // оставляется следующим вхождениям. О сходах между остановками маяк ничего
 // не доказывает.
 func MatchStops(in StopInput) []domain.StopVisit {
-	filter := newEvidenceFilter(in.Policy, in.Zones)
-	var pts []domain.Observation
-	for _, o := range in.Obs {
-		if !o.UsableForGeometry() || o.EventTime.Before(in.WindowStart) || o.EventTime.After(in.WindowEnd) {
-			continue
-		}
-		if filter.zoneReason(o) != "" || filter.imprecise(o) {
-			continue
-		}
-		if in.Line != nil && in.Line.Locate(*o.Pos).DistanceM > defaultGrossErrorM {
-			continue
-		}
-		pts = append(pts, o)
-	}
-	radius := in.Policy.StopRadiusM + distEpsM
-	inside := func(o domain.Observation, s domain.StopOccurrence) (float64, bool) {
-		d := geo.DistanceM(*o.Pos, s.Pos)
-		return d, d+accuracyMargin(o) <= radius
-	}
+	m := newStopMatcher(in)
 	beacons := newBeaconMatcher(in)
 	out := make([]domain.StopVisit, 0, len(in.Stops))
 	next := 0
+	pts := m.pts
 	for k, s := range in.Stops {
 		v := domain.StopVisit{Seq: s.Seq, StopID: s.StopID, Name: s.Name, IsCheckpoint: s.IsCheckpoint}
 		if k < len(in.Planned) && !in.Planned[k].IsZero() {
@@ -100,7 +107,7 @@ func MatchStops(in StopInput) []domain.StopVisit {
 		hit := -1
 		minD := 0.0
 		for i := next; i < len(pts); i++ {
-			if d, ok := inside(pts[i], s); ok {
+			if d, ok := m.inside(i, k); ok {
 				hit, minD = i, d
 				break
 			}
@@ -116,34 +123,24 @@ func MatchStops(in StopInput) []domain.StopVisit {
 			continue
 		}
 		if hit < 0 {
-			gapS := float64(in.Policy.ObservationGapS)
 			switch {
 			case !in.Finished:
 				v.Status = domain.VisitPending
-			case v.PlannedTime != nil:
-				from := v.PlannedTime.Add(-time.Duration(in.Policy.EarlyToleranceS) * time.Second)
-				to := v.PlannedTime.Add(time.Duration(in.Policy.LateToleranceS) * time.Second)
-				if from.Before(in.WindowStart) {
-					from = in.WindowStart
-				}
-				if to.After(in.WindowEnd) {
-					to = in.WindowEnd
-				}
-				v.Status = domain.VisitUnknown
-				if to.After(from) && covered(pts, from, to, gapS) && !maybeInside(pts, s, from, to, radius) {
-					v.Status = domain.VisitMissed
-				}
-			case in.CoverageKnown:
-				v.Status = domain.VisitMissed
 			default:
-				v.Status = domain.VisitUnknown
+				from, to := in.WindowStart, m.endAt
+				if v.PlannedTime != nil {
+					from = v.PlannedTime.Add(-time.Duration(in.Policy.EarlyToleranceS) * time.Second)
+					to = v.PlannedTime.Add(time.Duration(in.Policy.LateToleranceS) * time.Second)
+				}
+				a := m.absence(k, from, to)
+				v.Status, v.MissProof, v.PassBounds = a.status, a.proof, a.pass
 			}
 			out = append(out, v)
 			continue
 		}
 		at := hit
 		for i := hit + 1; i < len(pts); i++ {
-			d, ok := inside(pts[i], s)
+			d, ok := m.inside(i, k)
 			if !ok {
 				break
 			}
@@ -192,21 +189,6 @@ func setVisitStatus(v *domain.StopVisit, t time.Time, pol domain.Policy) {
 	}
 }
 
-// maybeInside сообщает, что в интервале [from, to] есть точка
-// альтернативного источника, которая с учётом точности могла быть в радиусе
-// остановки: тогда пропуск не доказан.
-func maybeInside(pts []domain.Observation, s domain.StopOccurrence, from, to time.Time, radius float64) bool {
-	for _, p := range pts {
-		if !p.AlternativePosition() || p.EventTime.Before(from) || p.EventTime.After(to) {
-			continue
-		}
-		if geo.DistanceM(*p.Pos, s.Pos)-accuracyMargin(p) <= radius {
-			return true
-		}
-	}
-	return false
-}
-
 // roundAwayFromZero переводит длительность в целые секунды с округлением от
 // нуля: -600,2 с -> -601, 900,4 с -> 901, ровно 900 с -> 900.
 func roundAwayFromZero(d time.Duration) int {
@@ -215,24 +197,4 @@ func roundAwayFromZero(d time.Duration) int {
 		return int(math.Floor(s))
 	}
 	return int(math.Ceil(s))
-}
-
-// covered сообщает, что интервал [from, to] покрыт наблюдениями pts без
-// разрывов длиннее gapS секунд.
-func covered(pts []domain.Observation, from, to time.Time, gapS float64) bool {
-	prev := from
-	for _, p := range pts {
-		t := p.EventTime
-		if t.Before(from) {
-			continue
-		}
-		if t.Sub(prev).Seconds() > gapS {
-			return false
-		}
-		if !t.Before(to) {
-			return true
-		}
-		prev = t
-	}
-	return to.Sub(prev).Seconds() <= gapS
 }

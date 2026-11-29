@@ -87,6 +87,40 @@ const (
 // за SpoofWindowS секунд (60 с), каждое дальше SpoofMinOffRouteM от своей
 // трассы (1000 м).
 //
+// Настройки волны 5 (решения заказчика 28.11.2026; у политик, собранных
+// не через DefaultPolicy, нулевые числовые значения заменяются значениями
+// по умолчанию, указанными в скобках):
+//   - CorrectionHorizonDays - горизонт исправлений в сутках после конца даты
+//     суточного наряда, настройка региона от 1 до 31 (7), см.
+//     NewRecomputeWindow;
+//   - RouteMovementMinS и RouteMovementMinM - «движение вдоль трассы»
+//     (решение заказчика 5): непрерывная серия пригодных точек в коридоре
+//     (расстояние не больше TraceThresholdM) с наблюдённой длительностью не
+//     меньше RouteMovementMinS (60 с) и приростом прогресса не меньше
+//     RouteMovementMinM (300 м). Сход возможен только после первого такого
+//     движения; точки вне трассы до него - PRE_DEPARTURE, а завершённый
+//     рейс без такого движения получает C UNKNOWN с причиной
+//     NO_ROUTE_MOVEMENT;
+//   - TraceGapServiceKmh - скорость прироста прогресса через разрыв, выше
+//     которой участок считается ненаблюдённым (SECTION_UNOBSERVED, C
+//     UNKNOWN), а выше VehicleMaxKmh - пропущенным (SECTION_SKIPPED, C
+//     FAIL) (40 км/ч, route-03);
+//   - NoShowAfterS - через сколько секунд после планового начала рейс без
+//     пригодных точек назначенного ТС считается не начатым (оповещение
+//     TRIP_NOT_STARTED, корзина сводки no_show) (300 с, product-07);
+//   - StopPassedUnobservedCounts - засчитывать ли проезд остановки между
+//     точками (PASSED_UNOBSERVED) как посещение (выключено, stops-06);
+//   - AltAutoPassKinds - виды альтернативных доказательств, по которым
+//     рейс может получить автоматический «Зачёт» без спутниковых
+//     доказательств: "beacon", "dead_reckoning", "wifi" (пусто - ни по
+//     каким; решение заказчика 7, настройка по источнику, по умолчанию
+//     выключена); без настройки такой рейс идёт на ручной зачёт;
+//   - AssignSuggestMinScore и AssignSuggestMinMargin - предложение ТС для
+//     рейса без наряда по совпадению трека: оценка не ниже 0,8 и отрыв от
+//     следующего кандидата не меньше 0,2 (stops-03);
+//   - AssignAutoAccept - принимать такое предложение без диспетчера
+//     (выключено: решение заказчика 4 - без наряда только предложение).
+//
 // Единицы: расстояния в метрах, интервалы в секундах, скорости в км/ч,
 // доли в процентах.
 type Policy struct {
@@ -127,7 +161,28 @@ type Policy struct {
 	SpoofRadiusM             float64            `json:"spoof_radius_m"`
 	SpoofWindowS             int                `json:"spoof_window_s"`
 	SpoofMinOffRouteM        float64            `json:"spoof_min_off_route_m"`
+
+	CorrectionHorizonDays      int      `json:"correction_horizon_days"`
+	RouteMovementMinS          int      `json:"route_movement_min_s"`
+	RouteMovementMinM          float64  `json:"route_movement_min_m"`
+	TraceGapServiceKmh         float64  `json:"trace_gap_service_kmh"`
+	NoShowAfterS               int      `json:"no_show_after_s"`
+	StopPassedUnobservedCounts bool     `json:"stop_passed_unobserved_counts"`
+	AltAutoPassKinds           []string `json:"alt_auto_pass_kinds,omitempty"`
+	AssignSuggestMinScore      float64  `json:"assign_suggest_min_score"`
+	AssignSuggestMinMargin     float64  `json:"assign_suggest_min_margin"`
+	AssignAutoAccept           bool     `json:"assign_auto_accept"`
 }
+
+// Значения по умолчанию настроек волны 5 (см. Policy).
+const (
+	DefaultRouteMovementMinS      = 60
+	DefaultRouteMovementMinM      = 300.0
+	DefaultTraceGapServiceKmh     = 40.0
+	DefaultNoShowAfterS           = 300
+	DefaultAssignSuggestMinScore  = 0.8
+	DefaultAssignSuggestMinMargin = 0.2
+)
 
 // DefaultPolicy возвращает политику с подтверждёнными заказчиком параметрами и
 // стартовыми инженерными настройками. traceThresholdM - порог схода в метрах.
@@ -170,5 +225,15 @@ func DefaultPolicy(policyID string, traceThresholdM float64) Policy {
 		SpoofRadiusM:             100,
 		SpoofWindowS:             60,
 		SpoofMinOffRouteM:        1000,
+
+		CorrectionHorizonDays:      DefaultCorrectionHorizonDays,
+		RouteMovementMinS:          DefaultRouteMovementMinS,
+		RouteMovementMinM:          DefaultRouteMovementMinM,
+		TraceGapServiceKmh:         DefaultTraceGapServiceKmh,
+		NoShowAfterS:               DefaultNoShowAfterS,
+		StopPassedUnobservedCounts: false,
+		AssignSuggestMinScore:      DefaultAssignSuggestMinScore,
+		AssignSuggestMinMargin:     DefaultAssignSuggestMinMargin,
+		AssignAutoAccept:           false,
 	}
 }

@@ -147,6 +147,36 @@ func TestRules(t *testing.T) {
 	}
 }
 
+// TestVendoredThirdParty проверяет исключение файлов сторонних выпусков в
+// каталогах third_party: тире, стрелки и «пароль в присваивании» в них не
+// нарушения, закрытый ключ - нарушение; в других каталогах и в файле с
+// похожим именем правила действуют.
+func TestVendoredThirdParty(t *testing.T) {
+	arrow := "a \u2192 b; password=\"abc\"\n"
+	got := checkTree(t, map[string]string{
+		"README.md":                      "# x\n",
+		"api/third_party/lib/bundle.js":  arrow,
+		"api/third_party/lib/key.pem.js": "-----BEGIN " + "PRIVATE KEY-----\n",
+		"api/thirdparty/lib/bundle.js":   arrow,
+		"third_party.js":                 arrow,
+	})
+	for _, f := range got {
+		if f.Path == "api/third_party/lib/bundle.js" {
+			t.Errorf("vendored file reported: %v", f)
+		}
+	}
+	for _, want := range []struct{ rule, path string }{
+		{ruleSecret, "api/third_party/lib/key.pem.js"},
+		{ruleDash, "api/thirdparty/lib/bundle.js"},
+		{ruleSecret, "api/thirdparty/lib/bundle.js"},
+		{ruleDash, "third_party.js"},
+	} {
+		if !hasFinding(got, want.rule, want.path) {
+			t.Errorf("no %s finding for %s in %v", want.rule, want.path, got)
+		}
+	}
+}
+
 func TestCustomerDataDir(t *testing.T) {
 	got := checkTree(t, map[string]string{
 		"README.md":               "# Проект\n",

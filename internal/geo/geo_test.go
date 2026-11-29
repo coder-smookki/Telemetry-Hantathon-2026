@@ -150,3 +150,27 @@ func TestPolylineCandidates(t *testing.T) {
 		t.Fatalf("turnaround tip must merge into one place: %+v", cands)
 	}
 }
+
+// TestPolylineSide проверяет сторону точки относительно направления
+// Г-образной ломаной (на восток, затем на север): к северу от первого
+// сегмента - слева (+), к югу - справа (-), к западу от второго - слева, к
+// востоку - справа; модуль - расстояние до прямой сегмента; неизвестный
+// сегмент - 0.
+func TestPolylineSide(t *testing.T) {
+	l := lShape(t)
+	ref := NewLocalProjection(domain.LatLon{Lat: 61.0, Lon: 69.0})
+	cases := []struct {
+		x, y, want float64
+	}{
+		{500, 150, 150}, {500, -120, -120}, {900, 600, 100}, {1200, 600, -200}, {300, 0, 0},
+	}
+	for _, c := range cases {
+		pt := ref.Inverse(c.x, c.y)
+		if got := l.Side(pt, l.Locate(pt)); math.Abs(got-c.want) > 0.5 {
+			t.Errorf("Side(%v, %v) = %.2f, want %.2f", c.x, c.y, got, c.want)
+		}
+	}
+	if got := l.Side(ref.Inverse(500, 150), Location{Segment: 7}); got != 0 {
+		t.Errorf("unknown segment: %.2f", got)
+	}
+}

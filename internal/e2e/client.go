@@ -53,14 +53,18 @@ func (e *StatusError) Error() string {
 
 // Client - клиент HTTP API Transit Lab: базовый адрес сервиса, ключ доступа
 // (заголовок X-API-Key), ключ приёма телематики IngestKey (роль ingest или
-// engineer; пусто - Key) и HTTP-клиент. Роль диспетчера не передаёт
-// телематику, поэтому сценарий с приёмом и завершением рейсов задаёт оба
-// ключа.
+// engineer; пусто - Key), ключ операций инженера EngineerKey (пересчёт;
+// пусто - IngestKey, без него Key) и HTTP-клиент. Роль диспетчера не
+// передаёт телематику, поэтому сценарий с приёмом и завершением рейсов
+// задаёт оба ключа. Телематика ключа инженера - загрузка истории (канал
+// HISTORY: не двигает live-позицию и не закрывает потерю связи), поэтому
+// живой поток передаётся ключом ingest.
 type Client struct {
-	BaseURL   string
-	Key       string
-	IngestKey string
-	HTTP      *http.Client
+	BaseURL     string
+	Key         string
+	IngestKey   string
+	EngineerKey string
+	HTTP        *http.Client
 }
 
 // NewClient возвращает клиент сервиса baseURL с ключом key и HTTP-клиентом
@@ -170,17 +174,20 @@ func (c *Client) RevokeDecision(ctx context.Context, tripID string) (api.TripVie
 }
 
 // RecomputeTrip пересчитывает рейс tripID по сохранённой истории (ключ
-// инженера IngestKey или Key).
+// инженера, см. engineerKey).
 func (c *Client) RecomputeTrip(ctx context.Context, tripID string) (api.TripRecomputeResult, error) {
 	var res api.TripRecomputeResult
 	err := c.doKey(ctx, c.engineerKey(), http.MethodPost, "/api/v1/trips/"+url.PathEscape(tripID)+"/recompute", "", nil, &res)
 	return res, err
 }
 
-// RecomputeRange пересчитывает рейсы, окна которых пересекают [from, to]
-// (ключ инженера IngestKey или Key).
-func (c *Client) RecomputeRange(ctx context.Context, from, to time.Time) (api.RangeRecomputeResult, error) {
-	body, err := json.Marshal(api.RecomputeRequest{From: from, To: to})
+// RecomputeRange пересчитывает рейсы, окна которых пересекают [from, to],
+// с причиной reason (пусто - без причины; рейсы после горизонта
+// исправлений пересчитываются только с ней) ключом инженера (см.
+// engineerKey). Пересчёт человеком применяет ожидающие данные (решение
+// заказчика 2).
+func (c *Client) RecomputeRange(ctx context.Context, from, to time.Time, reason string) (api.RangeRecomputeResult, error) {
+	body, err := json.Marshal(api.RecomputeRequest{From: from, To: to, Reason: reason})
 	if err != nil {
 		return api.RangeRecomputeResult{}, err
 	}
@@ -203,9 +210,12 @@ func (c *Client) Summary(ctx context.Context, date string) (ports.DaySummary, er
 	return sum, err
 }
 
-// engineerKey возвращает ключ для операций инженера: IngestKey, если он
-// задан, иначе Key.
+// engineerKey возвращает ключ для операций инженера: EngineerKey, если он
+// задан, иначе IngestKey, иначе Key.
 func (c *Client) engineerKey() string {
+	if c.EngineerKey != "" {
+		return c.EngineerKey
+	}
 	if c.IngestKey != "" {
 		return c.IngestKey
 	}

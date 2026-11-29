@@ -94,7 +94,7 @@ func newWorker(cfg config, logger *slog.Logger, st *postgres.Store, js jetstream
 	if err != nil {
 		return nil, err
 	}
-	pol, err := buildPolicy(cfg.PolicyID, cfg.ThresholdM, cfg.HoldS, cfg.FinalizeGraceS)
+	pol, err := buildPolicy(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -109,7 +109,7 @@ func newWorker(cfg config, logger *slog.Logger, st *postgres.Store, js jetstream
 	eng, err := engine.New(engine.Config{
 		TenantID: cfg.TenantID, Plan: plan, Policy: pol, Sources: sources, DevicePatterns: devices,
 		Ledger: batchLedger{st}, Observations: batchObservations{st}, Revisions: st,
-		Zones: st, Audit: st, Beacons: st,
+		Zones: st, Audit: st, Beacons: st, Assignments: st,
 	})
 	if err != nil {
 		return nil, err
@@ -293,7 +293,9 @@ type item struct {
 // уходят в мёртвые письма; посещения маяков обрабатывает processBeacons;
 // точки пишутся одной транзакцией RecordBatch
 // (сырьё, журнал, новые наблюдения и работа пачки), затем ядро получает их
-// группами с одинаковым временем приёма, работа пачки удаляется и каждое
+// одним вызовом IngestTimed со временем приёма каждого сообщения (каждый
+// затронутый рейс пересчитывается один раз на пачку, бэклог 19), работа
+// пачки удаляется и каждое
 // сообщение подтверждается. Временная ошибка записи даёт NAK с задержкой,
 // постоянная - отдельную обработку каждого сообщения (isolated), в которой
 // сбойное сообщение уходит в мёртвые письма. Ошибка пересчёта после
@@ -350,25 +352,12 @@ func (w *worker) process(ctx context.Context, lane bus.Lane, msgs []jetstream.Ms
 	pre := newPrerecorded(ledgerItems, results)
 	pctx := withPrerecorded(bctx, pre)
 	ingStart := time.Now()
-	var accepted, dups, conflicts, rejected int
-	var ingestErr error
-	for start := 0; start < len(items); {
-		end := start + 1
-		for end < len(items) && items[end].d.ReceivedAt.Equal(items[start].d.ReceivedAt) {
-			end++
-		}
-		raw := make([]ports.RawMessage, 0, end-start)
-		for _, it := range items[start:end] {
-			raw = append(raw, it.d.Message)
-		}
-		res, err := w.eng.Ingest(pctx, raw, items[start].d.ReceivedAt)
-		accepted, dups, conflicts, rejected = accepted+res.Accepted, dups+res.Duplicates, conflicts+res.Conflicts, rejected+res.Rejected
-		if err != nil {
-			ingestErr = err
-			break
-		}
-		start = end
+	timed := make([]engine.TimedMessage, len(items))
+	for i, it := range items {
+		timed[i] = engine.TimedMessage{Message: it.d.Message, ReceivedAt: it.d.ReceivedAt}
 	}
+	res, ingestErr := w.eng.IngestTimed(pctx, timed)
+	accepted, dups, conflicts, rejected := res.Accepted, res.Duplicates, res.Conflicts, res.Rejected
 	ingDur := time.Since(ingStart)
 	if err := w.fault(w.hooks.afterIngest, info, &w.ingests, w.cfg.FaultExitAfterIngest); err != nil {
 		return err
@@ -704,16 +693,15 @@ func (w *worker) drainOnce(ctx context.Context) {
 }
 
 // relayOnce публикует неопубликованные сообщения outbox в поток событий
-// страницами relayPage, пока очередь не опустеет.
+// страницами relayPage, пока очередь не опустеет (stream-20): строки
+// берутся в аренду на имя экземпляра, публикация идёт вне транзакции со
+// сроком cfg.RelayTimeout, сообщение, отклонённое брокером навсегда
+// (bus.ErrRejected), становится мёртвым письмом outbox, а временная ошибка
+// откладывает сообщение с паузой повтора и завершает этот проход.
 func (w *worker) relayOnce(ctx context.Context) {
+	opt := postgres.RelayOptions{Owner: w.instance, PublishTimeout: w.cfg.RelayTimeout}
 	for ctx.Err() == nil {
-		n, err := w.st.RelayOutbox(ctx, relayPage, w.clock(), func(ctx context.Context, msgs []postgres.OutboxMessage) error {
-			payloads := make([][]byte, len(msgs))
-			for i, m := range msgs {
-				payloads[i] = m.Payload
-			}
-			return bus.PublishNotifications(ctx, w.js, payloads)
-		})
+		res, err := w.st.RelayOutbox(ctx, relayPage, w.clock(), opt, w.publishOutbox)
 		if err != nil {
 			if ctx.Err() == nil {
 				w.stats.add(&w.stats.RelayErrs, 1)
@@ -721,11 +709,37 @@ func (w *worker) relayOnce(ctx context.Context) {
 			}
 			return
 		}
-		w.stats.add(&w.stats.Relayed, n)
-		if n < relayPage {
+		w.stats.add(&w.stats.Relayed, res.Published)
+		if res.Dead > 0 {
+			w.stats.add(&w.stats.RelayDead, res.Dead)
+			w.log.Error("outbox messages rejected by the broker became dead letters", "count", res.Dead, "errors", res.Errors)
+		}
+		if res.Retried > 0 {
+			w.stats.add(&w.stats.RelayErrs, res.Retried)
+			w.log.Warn("outbox messages not acknowledged; retry scheduled", "count", res.Retried, "errors", res.Errors)
+			return
+		}
+		if res.Claimed < relayPage {
 			return
 		}
 	}
+}
+
+// publishOutbox публикует сообщения outbox msgs в поток событий и
+// возвращает результат каждого: отказ брокера, который не исчезнет при
+// повторе, помечается postgres.ErrPoisonMessage.
+func (w *worker) publishOutbox(ctx context.Context, msgs []postgres.OutboxMessage) []error {
+	payloads := make([][]byte, len(msgs))
+	for i, m := range msgs {
+		payloads[i] = m.Payload
+	}
+	errs := bus.PublishNotificationsEach(ctx, w.js, payloads)
+	for i, err := range errs {
+		if errors.Is(err, bus.ErrRejected) {
+			errs[i] = fmt.Errorf("%w: %w", postgres.ErrPoisonMessage, err)
+		}
+	}
+	return errs
 }
 
 // statsOnce пишет отчёт в cfg.StatsOut (если задан) и строку журнала.
@@ -740,10 +754,19 @@ func (w *worker) statsOnce(ctx context.Context) {
 	} else if ctx.Err() == nil {
 		w.log.Warn("work backlog query failed", "error", err)
 	}
+	if pending, oldest, dead, err := w.st.OutboxBacklog(ctx); err == nil {
+		sum.OutboxPending, sum.OutboxDead = pending, dead
+		if !oldest.IsZero() {
+			sum.OutboxOldestS = round(now.Sub(oldest).Seconds())
+		}
+	} else if ctx.Err() == nil {
+		w.log.Warn("outbox backlog query failed", "error", err)
+	}
 	live, late := sum.Lanes[bus.LaneLive], sum.Lanes[bus.LaneLate]
 	w.log.Info("ingest progress", "live", live.Messages, "late", late.Messages, "accepted", live.Accepted+late.Accepted,
 		"duplicates", live.Duplicates+late.Duplicates, "dead", live.Dead+late.Dead, "relayed", sum.Relayed,
-		"work_backlog", sum.Backlog, "work_backlog_oldest_s", sum.BacklogOldestS)
+		"work_backlog", sum.Backlog, "work_backlog_oldest_s", sum.BacklogOldestS,
+		"outbox_pending", sum.OutboxPending, "outbox_oldest_s", sum.OutboxOldestS, "outbox_dead", sum.OutboxDead)
 	if w.cfg.StatsOut == "" {
 		return
 	}

@@ -79,12 +79,13 @@ func plannedStopTimes(trip domain.TripInstance, pat domain.RoutePattern) []time.
 	return out
 }
 
-// detect выполняет базовый контроль трассы (routecontrol.DetectTrace) и
-// сопоставление остановок (routecontrol.MatchStops, рейс завершён) для
-// каждого рейса плана по наблюдениям его ТС. Окно рейса - плановое время с
-// допусками, разделённое с соседними рейсами ТС посередине планового
-// перерыва, как в transitlab-eval. Ошибка возвращается при вырожденной
-// геометрии или неизвестном варианте маршрута.
+// detect выполняет базовый контроль завершённого рейса
+// (routecontrol.ControlTrip: контроль трассы с движением вдоль трассы,
+// концом рейса и сопоставлением остановок, как в transitlab-eval и в ядре)
+// для каждого рейса плана по наблюдениям его ТС. Окно рейса - плановое
+// время с допусками, разделённое с соседними рейсами ТС посередине
+// планового перерыва, как в transitlab-eval. Ошибка возвращается при
+// вырожденной геометрии или неизвестном варианте маршрута.
 func detect(plan domain.Plan, rows []sim.ObservedRow, pol domain.Policy) (detectionDoc, error) {
 	doc := detectionDoc{Algorithm: routecontrol.AlgorithmVersion, Policy: pol}
 	lines := map[string]*geo.Polyline{}
@@ -127,13 +128,19 @@ func detect(plan domain.Plan, rows []sim.ObservedRow, pol domain.Policy) (detect
 			if i+1 < len(trips) {
 				we = t.PlannedEnd.Add(trips[i+1].PlannedStart.Sub(t.PlannedEnd) / 2)
 			}
-			tr := routecontrol.DetectTrace(routecontrol.TraceInput{TripID: t.TripID, Line: line, Obs: obs[vid], Policy: pol,
-				WindowStart: ws, WindowEnd: we, PlannedStart: t.PlannedStart})
-			tr.Distances = nil
 			pat := patterns[t.PatternID]
-			stops := routecontrol.MatchStops(routecontrol.StopInput{Line: line, Stops: pat.Stops, Planned: plannedStopTimes(t, pat), Obs: obs[vid],
-				Policy: pol, WindowStart: ws, WindowEnd: we, Finished: true, CoverageKnown: tr.Trace != domain.TriUnknown})
-			doc.Trips = append(doc.Trips, tripTrace{TripID: t.TripID, VehicleID: vid, WindowStart: ws, WindowEnd: we, Trace: tr, Stops: stops})
+			var endAlong float64
+			if pat.EndAlongM != nil {
+				endAlong = *pat.EndAlongM
+			}
+			ctl := routecontrol.ControlTrip(routecontrol.TripInput{
+				Trace: routecontrol.TraceInput{TripID: t.TripID, Line: line, Obs: obs[vid], Policy: pol,
+					WindowStart: ws, WindowEnd: we, PlannedStart: t.PlannedStart, Finished: true, EndAlongM: endAlong},
+				Stops: pat.Stops, Planned: plannedStopTimes(t, pat),
+			})
+			tr := ctl.Trace
+			tr.Distances = nil
+			doc.Trips = append(doc.Trips, tripTrace{TripID: t.TripID, VehicleID: vid, WindowStart: ws, WindowEnd: we, Trace: tr, Stops: ctl.Stops})
 		}
 	}
 	return doc, nil

@@ -49,6 +49,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     if [ -n "$unformatted" ]; then echo "gofmt: $unformatted"; exit 1; fi; \
     go vet ./...; \
     go vet -tags postgres ./...; \
+    go vet -tags integration ./...; \
     go vet -tags postgres,integration ./...; \
     go build -tags postgres ./...; \
     go test -count=1 -race ./...; \

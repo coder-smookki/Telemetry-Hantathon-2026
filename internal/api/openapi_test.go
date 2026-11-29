@@ -32,6 +32,10 @@ type openAPIDoc struct {
 	} `yaml:"components"`
 }
 
+// docsRoutes - маршруты самого контракта и страницы Swagger UI: это не
+// операции API, и в openapi.yaml они не описываются.
+var docsRoutes = map[string]bool{"/api/openapi.yaml": true, "/api/docs": true, "/api/docs/*": true}
+
 // pathParam заменяет имена параметров пути на {} для сравнения маршрутов.
 var pathParam = regexp.MustCompile(`\{[^}]+\}`)
 
@@ -63,6 +67,9 @@ func TestOpenAPICoversRoutes(t *testing.T) {
 	routes := map[string]bool{}
 	h := newServer(newFakeEngine(), Options{}).routes()
 	err = chi.Walk(h.(chi.Routes), func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+		if docsRoutes[route] {
+			return nil
+		}
 		routes[method+" "+pathParam.ReplaceAllString(strings.TrimSuffix(route, "/"), "{}")] = true
 		return nil
 	})
@@ -87,7 +94,8 @@ func TestOpenAPICoversRoutes(t *testing.T) {
 		CodeTripNotEvaluated, CodeDecisionNotFound, CodeZoneNotFound, CodeVehicleNotFound, CodeMethodNotAllowed, CodeInvalidJSON, CodeInvalidCSV, CodeMissingColumn,
 		CodeEmptyBatch, CodeMissingSource, CodeInvalidParameter, CodeInvalidCursor, CodePayloadTooLarge,
 		CodeTooManyRecords, CodeRecordTooLarge, CodeUnsupportedMedia, CodeTimeout, CodeIngestUnavailable, CodeStreamUnavailable, CodeNotSupported,
-		CodeNotReady, CodeInternal,
+		CodeNotReady, CodeInternal, CodeRevisionChanged, CodeIdempotencyReused, CodeRecomputeWindowClose, CodeReasonRequired,
+		CodePatternNotFound, CodeAlertNotFound, CodeBlockNotFound, CodeSuggestionNotFound,
 	}
 	enum := doc.Components.Schemas["Error"].Properties["code"].Enum
 	slices.Sort(codes)
@@ -102,6 +110,8 @@ func TestOpenAPICoversRoutes(t *testing.T) {
 		domain.EventObservationGap, domain.EventLinkOutage, domain.EventPositionSpike, domain.EventSpeedInvalid,
 		domain.EventSpeedSuspect, domain.EventGrossPosition, domain.EventCoordInvalid, domain.EventLongDwell,
 		domain.EventGNSSInterference, domain.EventLowAccuracy, domain.EventOdometerDetour, domain.EventRouteIncomplete,
+		domain.EventSectionSkipped, domain.EventPreDeparture, domain.EventFrozenPosition, domain.EventBufferReplay,
+		domain.EventTeleportRun, domain.EventAxisSwapped, domain.EventWarmup, domain.EventClockSkew, domain.EventSpeedUnitsSuspect,
 	} {
 		events = append(events, string(e))
 	}

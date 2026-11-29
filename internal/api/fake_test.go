@@ -17,7 +17,10 @@ import (
 )
 
 // Ключи доступа тестов. keyViewer - ключ с прежним именем роли viewer
-// (руководитель), keyManager - с основным именем manager.
+// (руководитель), keyManager - с основным именем manager; keyIngestA и
+// keyIngestB - ключи живого потока источников src-a и src-b арендаторов t1 и
+// t2 (приём ключом инженера - загрузка истории, которая live-положения не
+// двигает).
 const (
 	keyViewer     = "viewer-key-0000000001"
 	keyViewerB    = "viewer-key-tenant-b-01"
@@ -27,6 +30,8 @@ const (
 	keyEngineer   = "engineer-key-00000001"
 	keyEngineerB  = "engineer-key-tenant-b-1"
 	keyIngestSrc  = "ingest-key-bound-src1"
+	keyIngestA    = "ingest-key-tenant-a-src-a"
+	keyIngestB    = "ingest-key-tenant-b-src-b"
 	keyShort      = "short"
 )
 
@@ -59,6 +64,8 @@ type fakeEngine struct {
 	zones       []domain.InterferenceZone
 	suggestions []ports.ZoneSuggestion
 	audit       []ports.AuditRecord
+
+	w5 *fake5
 }
 
 // newFakeEngine возвращает пустое ядро.
@@ -245,6 +252,8 @@ func testKeys() map[string]Key {
 		keyEngineer:   {Role: RoleEngineer, TenantID: "t1", Name: "eng-1"},
 		keyEngineerB:  {Role: RoleEngineer, TenantID: "t2"},
 		keyIngestSrc:  {Role: RoleIngest, TenantID: "t1", SourceID: "src-1", Devices: []string{"D1", "D2"}},
+		keyIngestA:    {Role: RoleIngest, TenantID: "t1", SourceID: "src-a", Devices: []string{"BUS1"}},
+		keyIngestB:    {Role: RoleIngest, TenantID: "t2", SourceID: "src-b", Devices: []string{"BUS1"}},
 		keyShort:      {Role: RoleDispatcher, TenantID: "t1"},
 	}
 }
@@ -293,11 +302,17 @@ func (f *fakeEngine) latestOf(tenantID, tripID string) (domain.Verdict, error) {
 	return vs[len(vs)-1], nil
 }
 
-// Decide добавляет ревизию с ручным решением поверх последней ревизии.
+// Decide добавляет ревизию с ручным решением поверх последней ревизии по
+// контракту волны 5: сначала ключ идемпотентности (тот же ключ и то же
+// содержание - прежняя ревизия без новой, другое содержание -
+// ErrIdempotencyConflict), затем ожидаемая ревизия (другая последняя -
+// ErrRevisionChanged) и вид решения (снятие - только с итогом FAIL).
 func (f *fakeEngine) Decide(_ context.Context, d domain.ManualDecision, a ports.Actor) (domain.Verdict, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.actors = append(f.actors, a)
+	st := f.state5()
+	st.decideCalls++
 	if f.opErr != nil {
 		return domain.Verdict{}, f.opErr
 	}
@@ -305,10 +320,32 @@ func (f *fakeEngine) Decide(_ context.Context, d domain.ManualDecision, a ports.
 	if err != nil {
 		return v, err
 	}
+	if d.IdempotencyKey != "" {
+		if prev, ok := st.decisions[d.TenantID+"/"+d.IdempotencyKey]; ok {
+			if prev.content != decisionKey(d) {
+				return domain.Verdict{}, ports.ErrIdempotencyConflict
+			}
+			for _, old := range f.verdicts[d.TripID] {
+				if old.Revision == prev.revision {
+					return old, nil
+				}
+			}
+		}
+	}
+	if d.BaseRevision > 0 && d.BaseRevision != v.Revision {
+		return domain.Verdict{}, ports.ErrRevisionChanged
+	}
+	if d.Kind == domain.DecisionCancel && d.Result != domain.TriFail {
+		return domain.Verdict{}, fmt.Errorf("%w: cancellation needs FAIL", ports.ErrInvalid)
+	}
 	d.DecidedBy = a.ID
+	d.BaseAutoResult = v.Result
 	v.AutoResult, v.Result, v.Manual = v.Result, d.Result, &d
 	v.Revision++
 	f.verdicts[d.TripID] = append(f.verdicts[d.TripID], v)
+	if d.IdempotencyKey != "" {
+		st.decisions[d.TenantID+"/"+d.IdempotencyKey] = decided{content: decisionKey(d), revision: v.Revision}
+	}
 	return v, nil
 }
 

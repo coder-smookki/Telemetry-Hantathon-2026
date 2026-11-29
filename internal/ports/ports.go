@@ -27,14 +27,31 @@ var ErrNotSupported = errors.New("ports: operation not supported in this mode")
 // той же пачки не поможет, поэтому API отвечает 413, а не 503.
 var ErrRecordTooLarge = errors.New("ports: record exceeds the transport limit")
 
+// ErrStaleInput возвращается RevisionStore.Commit (волна 5, stream-09), если
+// v.InputMaxOffset меньше InputMaxOffset последней ревизии цепочки:
+// оценка построена по более старому набору наблюдений, чем уже записанная.
+// Ядро при этой ошибке повторяет весь шаг (чтение истории, оценку,
+// сравнение), а не запись того же вердикта.
+var ErrStaleInput = errors.New("ports: verdict built from older input than the latest revision")
+
+// ErrLifecycleRegression возвращается RevisionStore.Commit (волна 5,
+// stream-08), если последняя ревизия цепочки окончательная (FINAL), а
+// новая - предварительная: рейс не возвращается из FINAL ни в одном
+// процессе. Поздние данные после FINAL дают новую FINAL ревизию.
+var ErrLifecycleRegression = errors.New("ports: provisional revision after a final one")
+
 // LedgerOutcome - результат записи в журнал дедупликации.
 type LedgerOutcome string
 
-// Результаты записи в журнал дедупликации.
+// Результаты записи в журнал дедупликации. LedgerCrossSource (волна 5,
+// telemetry-08) - то же измерение (арендатор, устройство, время до 1 с,
+// координаты до 1e-5 градуса) уже принято от другого источника: сырьё и
+// запись журнала сохраняются, история наблюдений не пополняется.
 const (
-	LedgerNew       LedgerOutcome = "NEW"
-	LedgerDuplicate LedgerOutcome = "DUPLICATE"
-	LedgerConflict  LedgerOutcome = "CONFLICT"
+	LedgerNew         LedgerOutcome = "NEW"
+	LedgerDuplicate   LedgerOutcome = "DUPLICATE"
+	LedgerConflict    LedgerOutcome = "CONFLICT"
+	LedgerCrossSource LedgerOutcome = "DUPLICATE_CROSS_SOURCE"
 )
 
 // LedgerEntry - запись журнала дедупликации по ключу (TenantID, SourceID,
@@ -94,16 +111,33 @@ type RevisionStore interface {
 // "point-json" (объект формата точки vehicle_id, timestamp, latitude,
 // longitude, speed_kmh, course и необязательные event_id, source_seq) или
 // "ctrl-csv-row" (строка CSV профиля CTRL-RZV с заголовком источника).
+// Channel (волна 5, telemetry-05) - канал приёма: ChannelLive (пусто -
+// живой поток) или ChannelHistory (загрузка истории инженером): история
+// пишется в историю наблюдений и пересчитывает рейсы по правилам окон
+// пересчёта, но не двигает live-позицию, не закрывает потерю связи и не
+// снимает признак Stale.
 type RawMessage struct {
 	TenantID string `json:"tenant_id"`
 	SourceID string `json:"source_id"`
 	Format   string `json:"format"`
 	Payload  []byte `json:"payload"`
+	Channel  string `json:"channel,omitempty"`
 }
+
+// Каналы приёма RawMessage.Channel.
+const (
+	ChannelLive    = "LIVE"
+	ChannelHistory = "HISTORY"
+)
 
 // IngestResult - итог приёма пачки сообщений. LiveAdvanced - устройства, у
 // которых продвинулась live-позиция; Revised - рейсы, получившие новую
-// ревизию вердикта.
+// ревизию вердикта. Счётчики волны 5 (отсутствуют, если равны нулю):
+// CrossSourceDuplicates - измерения, уже принятые от другого источника
+// (LedgerCrossSource); IDReused - точки, принятые под производным
+// идентификатором из-за повтора event_id (FlagIDReused); Pending - рейсы,
+// получившие данные после окна автоматического пересчёта (их данные
+// сохранены и ждут пересчёта человеком, PendingData).
 type IngestResult struct {
 	Accepted     int      `json:"accepted"`
 	Duplicates   int      `json:"duplicates"`
@@ -111,6 +145,10 @@ type IngestResult struct {
 	Rejected     int      `json:"rejected"`
 	LiveAdvanced []string `json:"live_advanced"`
 	Revised      []string `json:"revised"`
+
+	CrossSourceDuplicates int      `json:"cross_source_duplicates,omitempty"`
+	IDReused              int      `json:"id_reused,omitempty"`
+	Pending               []string `json:"pending,omitempty"`
 }
 
 // LivePosition - актуальное положение ТС в live-проекции. Version - версия
@@ -118,6 +156,10 @@ type IngestResult struct {
 // более новым валидным временем измерения) и при каждой смене признака
 // Stale. Stale - данных нет дольше StaleAfterS по времени приёма; переход в
 // Stale публикуется при Engine.Advance, возврат - при следующем приёме.
+// Suspect (волна 5, telemetry-13) - последняя принятая точка
+// неправдоподобна (переход быстрее ImpliedSpeedMaxKmh или дальше 5 км от
+// линии рейса): маркер остаётся на прежней позиции до двух согласованных
+// точек, а уведомление о точке несёт этот признак.
 type LivePosition struct {
 	TenantID   string        `json:"tenant_id"`
 	DeviceID   string        `json:"device_id"`
@@ -129,10 +171,20 @@ type LivePosition struct {
 	BearingDeg *float64      `json:"bearing_deg,omitempty"`
 	Version    int64         `json:"version"`
 	Stale      bool          `json:"stale"`
+	Suspect    bool          `json:"suspect,omitempty"`
 }
 
 // TripSummary - сводка рейса для списков и мониторинга. TenantID - арендатор
 // рейса: API отдаёт сводку только ключам этого арендатора.
+//
+// Поля волны 5 (отсутствуют в JSON, пока не заполнены): ServiceDate - дата
+// обслуживания (суточного наряда), Timezone - пояс плана (IANA), BlockID -
+// выход; Bucket - корзина сводки, отделяющая доказанный «Незачёт» от
+// ожидающего данных (SummaryBucket); Pending - данные после окна
+// автоматического пересчёта, ждущие пересчёта человеком (живое
+// состояние); NeedsDecision - при действующем ручном решении нужно
+// повторное решение; Window - окна пересчёта рейса (кто и до какого
+// момента может пересчитать).
 type TripSummary struct {
 	TripID       string               `json:"trip_id"`
 	TenantID     string               `json:"tenant_id"`
@@ -145,6 +197,83 @@ type TripSummary struct {
 	Result       domain.Tri           `json:"result"`
 	Revision     int                  `json:"revision"`
 	ReasonCodes  []string             `json:"reason_codes"`
+
+	ServiceDate   string                 `json:"service_date,omitempty"`
+	Timezone      string                 `json:"timezone,omitempty"`
+	BlockID       string                 `json:"block_id,omitempty"`
+	Bucket        SummaryBucket          `json:"bucket,omitempty"`
+	Pending       domain.PendingData     `json:"pending,omitzero"`
+	NeedsDecision bool                   `json:"needs_decision,omitempty"`
+	Window        domain.RecomputeWindow `json:"recompute_window,omitzero"`
+}
+
+// SummaryBucket - корзина рейса в сводке руководителя и списках (волна 5,
+// product-06, product-07): одна на рейс, по последней ревизии.
+type SummaryBucket string
+
+// Корзины сводки в порядке приоритета: первая подходящая. BucketCancelled
+// - рейс снят (ручное решение DecisionCancel). BucketCreditedManual и
+// BucketFailedManual - действует ручное решение «Зачёт» или «Незачёт».
+// Для завершённого рейса: BucketCreditedAuto - автоматический «Зачёт»;
+// BucketFailedProven - «Незачёт», который решили доказанные критерии:
+// объединение A и B или критерий C - FAIL (сход, пропуск участка, КП или
+// остановки); BucketFailedConfig - иначе с причиной класса
+// domain.ReasonClassConfig (ошибка плана или настройки); BucketFailedData -
+// иначе («Незачёт: недостаточно данных», итог из неизвестного, может
+// измениться после досылки). Для
+// незавершённого: BucketInProgress - рейс в пути (есть ревизия);
+// BucketNoShow - ревизии нет, а с планового начала прошло больше
+// Policy.NoShowAfterS (оповещение TRIP_NOT_STARTED); BucketNotStarted -
+// ревизии нет и срок ещё не прошёл.
+const (
+	BucketCancelled      SummaryBucket = "cancelled"
+	BucketCreditedManual SummaryBucket = "credited_manual"
+	BucketFailedManual   SummaryBucket = "failed_manual"
+	BucketCreditedAuto   SummaryBucket = "credited_auto"
+	BucketFailedProven   SummaryBucket = "failed_proven"
+	BucketFailedConfig   SummaryBucket = "failed_config"
+	BucketFailedData     SummaryBucket = "failed_data"
+	BucketInProgress     SummaryBucket = "in_progress"
+	BucketNoShow         SummaryBucket = "no_show"
+	BucketNotStarted     SummaryBucket = "not_started"
+)
+
+// BucketOf возвращает корзину рейса с ревизией v по порядку SummaryBucket
+// (одно правило для сводки ядра, карточки и дельт потока API): снятый
+// рейс, ручное решение, незавершённый рейс (не FINAL и не FINISHED - в пути),
+// автоматический «Зачёт», затем то, что решило «Незачёт» (product-06):
+// доказанный - объединение критериев A и B или критерий C в состоянии FAIL
+// (итог = объединение AND C, поэтому только FAIL одного из них доказывает
+// невыполнение); иначе итог получен из неизвестного (INSUFFICIENT_EVIDENCE
+// или ASSIGNMENT_UNRESOLVED), и доказанные причины критериев, которые итог
+// не решили (A FAIL при B PASS под OR, B FAIL при неизвестном A), его не
+// делают доказанным: корзина - ошибка настройки при причине класса
+// domain.ReasonClassConfig, иначе недостаточно данных. У нулевой ревизии
+// (Revision 0 - рейс ещё не оценён) корзины нет: её даёт сводка ядра по
+// плановому началу (BucketNoShow, BucketNotStarted).
+func BucketOf(v domain.Verdict) SummaryBucket {
+	switch {
+	case v.Revision == 0:
+		return ""
+	case v.Manual != nil && v.Manual.EffectiveKind() == domain.DecisionCancel:
+		return BucketCancelled
+	case v.Manual != nil && v.Result == domain.TriPass:
+		return BucketCreditedManual
+	case v.Manual != nil:
+		return BucketFailedManual
+	case v.Status != domain.StatusFinal && v.Lifecycle != domain.LifecycleFinished:
+		return BucketInProgress
+	case v.Result == domain.TriPass:
+		return BucketCreditedAuto
+	case v.Combined == domain.TriFail || (v.C.Enabled && v.C.State == domain.TriFail):
+		return BucketFailedProven
+	}
+	for _, r := range v.ReasonCodes {
+		if domain.ReasonClassOf(r) == domain.ReasonClassConfig {
+			return BucketFailedConfig
+		}
+	}
+	return BucketFailedData
 }
 
 // Notification - событие для подписчиков (WebSocket): Kind = "position.delta"
@@ -158,6 +287,14 @@ type TripSummary struct {
 // своего арендатора и должен заново получить состояние (снимок). Поток
 // одного арендатора не сдвигает номера и не вызывает пропусков у другого.
 // Seq = 0 - номер не задан.
+//
+// Волна 5: Significance у "trip.revised" - SignificanceMajor (смена итога,
+// статуса, критериев, причин или набора нарушений; баннер и озвучка в
+// клиенте) или SignificanceMinor (прогресс по остановкам, уточнение
+// границ; без баннера), пусто - не задано (stream-01, product-08). Новые
+// виды: NotifyTripPending (Payload - TripSummary рейса с Pending; данные
+// после окна автоматического пересчёта) и NotifyAlert (Payload - Alert;
+// оповещение создано или сменило состояние).
 type Notification struct {
 	Kind     string `json:"kind"`
 	TenantID string `json:"tenant_id,omitempty"`
@@ -166,7 +303,21 @@ type Notification struct {
 	TripID   string `json:"trip_id,omitempty"`
 	Version  int64  `json:"version"`
 	Payload  any    `json:"payload"`
+
+	Significance string `json:"significance,omitempty"`
 }
+
+// Значимость уведомления "trip.revised" (Notification.Significance).
+const (
+	SignificanceMajor = "MAJOR"
+	SignificanceMinor = "MINOR"
+)
+
+// Виды уведомлений волны 5 (Notification.Kind).
+const (
+	NotifyTripPending = "trip.pending"
+	NotifyAlert       = "alert"
+)
 
 // Исходы назначения наблюдения в ReviewItem.Outcome.
 const (
@@ -177,7 +328,10 @@ const (
 // ReviewItem - наблюдение, которое не назначено ни одному рейсу
 // (ReviewUnassigned) или назначено неоднозначно (ReviewAmbiguous,
 // Candidates - рейсы-кандидаты). Наблюдение сохранено в истории и ждёт
-// разбора; Reason - причина для человека.
+// разбора; Reason - причина для человека. Code (волна 5) - машинный код
+// причины, если он есть: PLAN_MISSING (нет плана на дату), TZ_SUSPECT,
+// GPS_WEEK_ROLLOVER, TIME_IMPLAUSIBLE, AXIS_SWAPPED и подобные коды
+// признаков и причин domain; пусто - только текст Reason.
 type ReviewItem struct {
 	TenantID   string    `json:"tenant_id"`
 	SourceID   string    `json:"source_id"`
@@ -188,9 +342,18 @@ type ReviewItem struct {
 	Outcome    string    `json:"outcome"`
 	Candidates []string  `json:"candidates,omitempty"`
 	Reason     string    `json:"reason"`
+	Code       string    `json:"code,omitempty"`
 }
 
 // Engine - бизнес-ядро, используемое API и адаптерами источников.
+//
+// Возможности волны 5 не добавляются в этот интерфейс (иначе перестали бы
+// собираться все его реализации): ядро реализует отдельные интерфейсы
+// MapReader, Assigner, TripRecomputer, ReEvaluator, AlertSource и
+// ClockOffsetReader, а API проверяет их приведением типа (eng.(Assigner))
+// и отвечает 409 NOT_SUPPORTED, если реализация возможность не даёт.
+// Обёртки ядра (режим шины в cmd/transitlab-api) должны пробрасывать эти
+// интерфейсы.
 type Engine interface {
 	// Ingest нормализует, проверяет и дедуплицирует сообщения, обновляет
 	// live- и историческую проекции и пересчитывает затронутые рейсы.
@@ -228,7 +391,13 @@ type Engine interface {
 	// AutoResult, решение - в Manual. Решение действует при последующих
 	// автоматических пересчётах до RevokeDecision. Повтор того же решения
 	// новой ревизии не создаёт. Ошибки: ErrNotFound, ErrInvalid,
-	// ErrNotEvaluated.
+	// ErrNotEvaluated. Волна 5: d.BaseRevision > 0 - ожидаемая последняя
+	// ревизия (expected_revision запроса), при другой последней ревизии -
+	// ErrRevisionChanged; d.Scope - охват решения, событие не из
+	// нарушений ревизии BaseRevision - ErrInvalid; d.IdempotencyKey -
+	// повтор с тем же ключом и тем же содержанием возвращает прежнюю
+	// ревизию, с другим содержанием - ErrIdempotencyConflict; d.Kind =
+	// DecisionCancel требует Result FAIL.
 	Decide(ctx context.Context, d domain.ManualDecision, actor Actor) (domain.Verdict, error)
 	// RevokeDecision снимает ручное решение рейса и возвращает новую
 	// ревизию с автоматическим итогом. Ошибки: ErrNotFound, ErrNoDecision.

@@ -41,6 +41,11 @@ INSERT INTO ledger_conflicts (tenant_id, source_id, event_id, payload_sha256, or
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 ON CONFLICT (tenant_id, source_id, event_id, payload_sha256) DO NOTHING`
 
+const selectSameSecondSQL = `
+SELECT event_time, ST_Y(geom), ST_X(geom)
+FROM observations
+WHERE tenant_id = $1 AND device_id = $2 AND event_time >= $3 AND event_time < $4 AND source_id <> $5 AND geom IS NOT NULL`
+
 const selectOpenConflictsSQL = `
 SELECT id, tenant_id, source_id, event_id, payload_sha256, original_payload_sha256, raw_id,
     received_at, ingest_offset, status, detected_at
@@ -95,6 +100,16 @@ type LedgerResult struct {
 // ключ и хеш) и возвращается ports.LedgerConflict с исходной записью; ни
 // исходная запись, ни наблюдение не заменяются. Конкурентные вызовы с одним
 // ключом дают ровно один ports.LedgerNew.
+//
+// Новый ключ, чьё измерение (domain.MeasurementKey: арендатор, устройство, время
+// до целой секунды, координаты до 1e-5 градуса) уже есть в истории от
+// другого источника, даёт ports.LedgerCrossSource (telemetry-08): сырьё и
+// запись журнала сохраняются (повторная доставка - LedgerDuplicate), а
+// история наблюдений не пополняется. Измерения того же источника с другим
+// event_id остаются отдельными наблюдениями. Проверка видит наблюдения,
+// зафиксированные до начала оператора, и наблюдения той же транзакции
+// (RecordBatch); две конкурентные транзакции разных источников с одним
+// измерением могут обе получить LedgerNew.
 //
 // obs.IngestOffset <= 0 заменяется следующим значением последовательности
 // ingest_offset_seq; итоговая позиция возвращается в записи журнала.
@@ -208,6 +223,13 @@ func recordOne(ctx context.Context, tx pgx.Tx, obs domain.Observation, payloadSH
 	))
 	switch {
 	case err == nil:
+		cross, err := crossSourceDuplicate(ctx, tx, obs)
+		if err != nil {
+			return LedgerResult{}, err
+		}
+		if cross {
+			return LedgerResult{Outcome: ports.LedgerCrossSource, Entry: inserted}, nil
+		}
 		obs.IngestOffset = offset
 		if _, err := tx.Exec(ctx, insertObservationSQL, observationArgs(obs)...); err != nil {
 			return LedgerResult{}, fmt.Errorf("insert observation: %w", err)
@@ -229,6 +251,38 @@ func recordOne(ctx context.Context, tx pgx.Tx, obs domain.Observation, payloadSH
 		return LedgerResult{}, fmt.Errorf("insert conflict: %w", err)
 	}
 	return LedgerResult{Outcome: ports.LedgerConflict, Entry: existing}, nil
+}
+
+// crossSourceDuplicate сообщает, есть ли в истории (в том числе в
+// транзакции tx) наблюдение другого источника с тем же ключом измерения,
+// что у obs. Кандидаты той же секунды отбираются индексом устройства и
+// времени, совпадение ключа проверяется domain.MeasurementOf.
+func crossSourceDuplicate(ctx context.Context, tx pgx.Tx, obs domain.Observation) (bool, error) {
+	key, ok := domain.MeasurementOf(obs)
+	if !ok {
+		return false, nil
+	}
+	from := time.Unix(key.UnixS, 0).UTC()
+	rows, err := tx.Query(ctx, selectSameSecondSQL, obs.TenantID, obs.DeviceID, from, from.Add(time.Second), obs.SourceID)
+	if err != nil {
+		return false, fmt.Errorf("cross-source lookup: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var other domain.Observation
+		var lat, lon float64
+		if err := rows.Scan(&other.EventTime, &lat, &lon); err != nil {
+			return false, fmt.Errorf("cross-source lookup: %w", err)
+		}
+		other.TenantID, other.DeviceID, other.Pos = obs.TenantID, obs.DeviceID, &domain.LatLon{Lat: lat, Lon: lon}
+		if k, ok := domain.MeasurementOf(other); ok && k == key {
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("cross-source lookup: %w", err)
+	}
+	return false, nil
 }
 
 // OpenConflicts возвращает до limit неразобранных конфликтов журнала в

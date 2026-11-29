@@ -5,14 +5,23 @@
 // Хранилища подключаются через контракты ports; по умолчанию используются
 // хранилища memstore. Время задаётся явно (receivedAt, asOf, Config.Clock),
 // поэтому одинаковая история даёт одинаковый итог.
+//
+// Кроме ports.Engine ядро реализует возможности волны 5: ports.TripRecomputer
+// (пересчёт рейса человеком по окнам пересчёта), ports.ReEvaluator
+// (переоценка окончательных вердиктов по новым правилам), ports.AlertSource
+// (оповещения), ports.MapReader (вариант маршрута и трек рейса),
+// ports.Assigner (наряд и привязки устройств) и ports.DecisionRevoker
+// (отмена ручного решения с проверкой ревизии).
 package engine
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"transitlab/internal/assign"
@@ -30,8 +39,14 @@ import (
 // фильтр работает по истории устройства с запасом вокруг окна рейса,
 // вердикт несёт арендатора, ТС и доказательные события. Версия 3: ручное
 // решение диспетчера накладывается на автоматический расчёт, зоны помех
-// ГЛОНАСС/GPS и посещения Bluetooth-маяков входят в расчёт рейса.
-const Version = "engine-3"
+// ГЛОНАСС/GPS и посещения Bluetooth-маяков входят в расчёт рейса. Версия 4:
+// окна пересчёта по дате суточного наряда (решение заказчика 2), хеш
+// политики в вердикте и неизменность окончательных вердиктов при смене
+// правил без команды переоценки (бэклог 1), ключ решения без границ
+// открытых разрывов и сходов (бэклог 19), охват ручного решения и
+// состояние «нужно повторное решение» (решение заказчика 3), отпечаток
+// входа и хеш-цепочка ревизий (бэклог 22), наряд ТС (решение заказчика 4).
+const Version = "engine-4"
 
 // Виды уведомлений подписчикам.
 const (
@@ -98,7 +113,10 @@ type SourceConfig struct {
 // ReviewLimit - наибольшее число наблюдений в очереди разбора одного
 // арендатора (0 - 10000). Zones, Audit и Beacons - хранилища зон помех,
 // журнала аудита и посещений Bluetooth-маяков (nil - memstore); ручные
-// решения диспетчера хранятся в цепочке ревизий (Revisions).
+// решения диспетчера хранятся в цепочке ревизий (Revisions). Assignments -
+// наряд и привязки устройств (nil - memstore). AlertLimit - наибольшее
+// число оповещений одного арендатора в памяти (0 - 10000; вытесняются
+// самые старые разрешённые, затем самые старые).
 type Config struct {
 	TenantID         string
 	Plan             domain.Plan
@@ -111,46 +129,17 @@ type Config struct {
 	Zones            ports.ZoneStore
 	Audit            ports.AuditLog
 	Beacons          ports.BeaconStore
+	Assignments      ports.AssignmentStore
 	Clock            func() time.Time
 	MaxBurstS        float64
 	KinematicMarginS float64
 	NotifyBuffer     int
 	ReviewLimit      int
+	AlertLimit       int
 }
 
 type deviceKey struct {
 	tenant, device string
-}
-
-// dirtyMark - причины пересчёта рейса: data - новое наблюдение рейса, late
-// - наблюдение старше уже виденного водяного знака рейса, finish -
-// завершение по плановому времени, context - наблюдение того же
-// устройства в запасе окна рейса (контекст кинематического фильтра),
-// requested - пересчёт по запросу инженера, zone - изменение зон помех.
-type dirtyMark struct {
-	data, late, finish, context, requested, zone bool
-}
-
-// merge возвращает объединение причин m и o.
-func (m dirtyMark) merge(o dirtyMark) dirtyMark {
-	return dirtyMark{
-		data: m.data || o.data, late: m.late || o.late, finish: m.finish || o.finish, context: m.context || o.context,
-		requested: m.requested || o.requested, zone: m.zone || o.zone,
-	}
-}
-
-// contextOnly сообщает, что рейс отмечен только наблюдением в запасе окна:
-// такая отметка не создаёт первую ревизию рейса, потому что без своих
-// наблюдений контекст фильтра на решение не влияет.
-func (m dirtyMark) contextOnly() bool {
-	return m.context && !m.data && !m.late && !m.finish && !m.requested && !m.zone
-}
-
-// withoutOwnData сообщает, что рейс отмечен без новых данных и без
-// завершения (пересчёт по запросу, зона помех, контекст): такая отметка не
-// создаёт первую ревизию рейса без собственных наблюдений.
-func (m dirtyMark) withoutOwnData() bool {
-	return !m.data && !m.late && !m.finish
 }
 
 // Engine - реализация ports.Engine. Методы безопасны для конкурентного
@@ -164,11 +153,18 @@ type Engine struct {
 	maxBurstS float64
 	margin    time.Duration
 	notifyBuf int
-	assigner  *assign.Assigner
 	patterns  map[string]domain.RoutePattern
 	lines     map[string]*geo.Polyline
 	trips     map[string]domain.TripInstance
 	order     []string
+	polSHA    string
+	algorithm string
+	grace     time.Duration
+	noShow    time.Duration
+	windows   map[string]domain.RecomputeWindow
+	dates     map[string]string
+	planDates map[string]bool
+	blocks    map[string][]string
 
 	ledger  ports.Ledger
 	store   ports.ObservationStore
@@ -178,6 +174,12 @@ type Engine struct {
 	beacons ports.BeaconStore
 	loc     *time.Location
 	stopOf  map[string]string
+
+	asgCfg  assign.Config
+	asg     ports.AssignmentStore
+	asgMu   sync.Mutex
+	seeded  bool
+	current atomic.Pointer[assignState]
 
 	mu        sync.Mutex
 	live      map[deviceKey]ports.LivePosition
@@ -190,6 +192,13 @@ type Engine struct {
 	watermark map[string]time.Time
 	outageSeq map[deviceKey]int
 	tripLocks map[string]*sync.Mutex
+	pending   map[string]domain.PendingData
+	started   map[string]bool
+	checked   map[string]bool
+	failed    map[string]string
+	applied   map[string]string
+	liveCand  map[deviceKey]domain.Observation
+	clocks    map[deviceKey]domain.ClockOffsetEstimate
 
 	zoneCache  []domain.InterferenceZone
 	zoneLoaded bool
@@ -203,6 +212,8 @@ type Engine struct {
 	review      map[string]*reviewQueue
 	reviewLimit int
 
+	alerts *alertBook
+
 	subMu   sync.Mutex
 	subs    map[int]subscription
 	nextSub int
@@ -210,13 +221,25 @@ type Engine struct {
 	dropped int64
 }
 
-var _ ports.Engine = (*Engine)(nil)
+var (
+	_ ports.Engine            = (*Engine)(nil)
+	_ ports.TripRecomputer    = (*Engine)(nil)
+	_ ports.RangeRecomputer   = (*Engine)(nil)
+	_ ports.ReEvaluator       = (*Engine)(nil)
+	_ ports.AlertSource       = (*Engine)(nil)
+	_ ports.MapReader         = (*Engine)(nil)
+	_ ports.Assigner          = (*Engine)(nil)
+	_ ports.ClockOffsetReader = (*Engine)(nil)
+	_ ports.DecisionRevoker   = (*Engine)(nil)
+)
 
 // New проверяет конфигурацию и создаёт ядро. Ошибка ErrConfig возвращается,
 // если геометрия варианта некорректна, рейс ссылается на неизвестный вариант,
-// идентификаторы рейсов повторяются или политика недопустима (оба критерия
-// выключены, неверные параметры). Отсутствие КП при включённом критерии A не
-// ошибка ядра: вердикты получают причину NO_CHECKPOINTS_CONFIGURED.
+// идентификаторы рейсов повторяются, политика недопустима (оба критерия
+// выключены, неверные параметры, горизонт исправлений вне 1..31 суток,
+// содержание не кодируется для хеша) или начало суток обслуживания плана вне
+// [0, 86400) с. Отсутствие КП при включённом критерии A не ошибка ядра:
+// вердикты получают причину NO_CHECKPOINTS_CONFIGURED.
 func New(cfg Config) (*Engine, error) {
 	e := &Engine{
 		tenant:      cfg.TenantID,
@@ -229,12 +252,17 @@ func New(cfg Config) (*Engine, error) {
 		patterns:    map[string]domain.RoutePattern{},
 		lines:       map[string]*geo.Polyline{},
 		trips:       map[string]domain.TripInstance{},
+		windows:     map[string]domain.RecomputeWindow{},
+		dates:       map[string]string{},
+		planDates:   map[string]bool{},
+		blocks:      map[string][]string{},
 		ledger:      cfg.Ledger,
 		store:       cfg.Observations,
 		revs:        cfg.Revisions,
 		zones:       cfg.Zones,
 		audit:       cfg.Audit,
 		beacons:     cfg.Beacons,
+		asg:         cfg.Assignments,
 		loc:         planLocation(cfg.Plan.Timezone),
 		stopOf:      map[string]string{},
 		live:        map[deviceKey]ports.LivePosition{},
@@ -248,6 +276,14 @@ func New(cfg Config) (*Engine, error) {
 		review:      map[string]*reviewQueue{},
 		reviewLimit: cfg.ReviewLimit,
 		tripLocks:   map[string]*sync.Mutex{},
+		pending:     map[string]domain.PendingData{},
+		started:     map[string]bool{},
+		checked:     map[string]bool{},
+		failed:      map[string]string{},
+		applied:     map[string]string{},
+		liveCand:    map[deviceKey]domain.Observation{},
+		clocks:      map[deviceKey]domain.ClockOffsetEstimate{},
+		alerts:      newAlertBook(cfg.AlertLimit),
 		subs:        map[int]subscription{},
 		seqs:        map[string]uint64{},
 	}
@@ -294,6 +330,12 @@ func New(cfg Config) (*Engine, error) {
 	if e.beacons == nil {
 		e.beacons = memstore.NewBeacons()
 	}
+	if e.asg == nil {
+		e.asg = memstore.NewAssignments(e.clock)
+	}
+	if err := e.initRules(); err != nil {
+		return nil, err
+	}
 	for _, p := range cfg.Plan.Patterns {
 		line, err := geo.NewPolyline(p.Shape)
 		if err != nil {
@@ -319,6 +361,12 @@ func New(cfg Config) (*Engine, error) {
 		}
 		e.trips[t.TripID] = t
 		e.order = append(e.order, t.TripID)
+		if t.BlockID != "" {
+			e.blocks[t.BlockID] = append(e.blocks[t.BlockID], t.TripID)
+		}
+	}
+	if err := e.initWindows(); err != nil {
+		return nil, err
 	}
 	sort.Slice(e.order, func(i, j int) bool {
 		a, b := e.trips[e.order[i]], e.trips[e.order[j]]
@@ -327,11 +375,12 @@ func New(cfg Config) (*Engine, error) {
 		}
 		return a.TripID < b.TripID
 	})
-	e.assigner = assign.New(cfg.Plan, assign.Config{
+	e.asgCfg = assign.Config{
 		EarlyToleranceS: cfg.Policy.EarlyToleranceS,
 		LateToleranceS:  cfg.Policy.LateToleranceS,
 		DevicePatterns:  cfg.DevicePatterns,
-	})
+	}
+	e.current.Store(e.planState())
 	return e, nil
 }
 
@@ -339,30 +388,67 @@ func New(cfg Config) (*Engine, error) {
 // разбор и нормализация, запись в журнал, добавление новых наблюдений в
 // историю, продвижение live-позиции только более новым пригодным временем
 // измерения, учёт потерь связи по receivedAt, возврат ТС из Stale и
-// отметка затронутых рейсов. Затем пересчитываются все отмеченные рейсы.
-// Возврат без ошибки означает, что каждый рейс, отмеченный этой пачкой,
-// пересчитан с её данными и решение сохранено: если отметку забрал
-// конкурентный вызов, Ingest ждёт окончания его пересчёта (settle), поэтому
-// вызывающий может удалить долговременную работу пачки и подтвердить её
-// брокеру. Revised содержит рейсы плана, только если в пачке есть сообщения
-// арендатора плана: пачка другого арендатора не узнаёт рейсы плана,
-// пересчитанные по чужим данным. Неразобранные сообщения считаются
+// отметка затронутых рейсов. Сообщения канала ports.ChannelHistory
+// (загрузка истории, telemetry-05) пишутся в историю и пересчитывают рейсы,
+// но не двигают live-позицию, не закрывают потерю связи и не снимают Stale.
+// Наблюдение рейса, принятое после конца окна автоматического пересчёта
+// (дата суточного наряда закончилась, решение заказчика 2), сохраняется и
+// становится ожидающими данными рейса (PendingData, IngestResult.Pending,
+// уведомление trip.pending и оповещение) без новой ревизии: пересчёт
+// запускает человек. Затем пересчитываются все отмеченные рейсы, каждый
+// один раз на вызов. Возврат без ошибки означает, что каждый рейс,
+// отмеченный этой пачкой, пересчитан с её данными и решение сохранено: если
+// отметку забрал конкурентный вызов, Ingest ждёт окончания его пересчёта
+// (settle), поэтому вызывающий может удалить долговременную работу пачки и
+// подтвердить её брокеру. Revised содержит рейсы плана, только если в пачке
+// есть сообщения арендатора плана: пачка другого арендатора не узнаёт рейсы
+// плана, пересчитанные по чужим данным. Неразобранные сообщения считаются
 // Rejected. Ошибка хранилища прерывает пачку: уже принятые сообщения
 // остаются принятыми, их рейсы остаются отмеченными для следующего
 // пересчёта.
 func (e *Engine) Ingest(ctx context.Context, msgs []ports.RawMessage, receivedAt time.Time) (ports.IngestResult, error) {
+	return e.ingest(ctx, msgs, func(int) time.Time { return receivedAt })
+}
+
+// TimedMessage - сообщение источника со своим временем приёма для
+// IngestTimed.
+type TimedMessage struct {
+	Message    ports.RawMessage
+	ReceivedAt time.Time
+}
+
+// IngestTimed принимает пачку сообщений с разными временами приёма (пачка
+// брокера, в которой каждое сообщение несёт время приёма API) по правилам
+// Ingest, но пересчитывает каждый затронутый рейс один раз на весь вызов, а
+// не на каждую группу сообщений с одинаковым временем приёма (бэклог 19:
+// одна ревизия рейса на вызов). Окно пересчёта, потеря связи и ожидающие
+// данные определяются по времени приёма каждого сообщения.
+func (e *Engine) IngestTimed(ctx context.Context, msgs []TimedMessage) (ports.IngestResult, error) {
+	raw := make([]ports.RawMessage, len(msgs))
+	for i, m := range msgs {
+		raw[i] = m.Message
+	}
+	return e.ingest(ctx, raw, func(i int) time.Time { return msgs[i].ReceivedAt })
+}
+
+// ingest - общая часть Ingest и IngestTimed: receivedAt(i) - время приёма
+// сообщения msgs[i].
+func (e *Engine) ingest(ctx context.Context, msgs []ports.RawMessage, receivedAt func(int) time.Time) (ports.IngestResult, error) {
 	res := ports.IngestResult{LiveAdvanced: []string{}, Revised: []string{}}
 	var notes []ports.Notification
 	advanced := map[string]bool{}
 	marked := map[string]bool{}
+	pending := map[string]bool{}
 	planTenant := false
 	defer func() { e.publish(notes) }()
-	for _, m := range msgs {
+	for i, m := range msgs {
 		if err := ctx.Err(); err != nil {
 			return res, err
 		}
+		receivedAt := receivedAt(i)
+		history := m.Channel == ports.ChannelHistory
 		if m.Format == telemetry.FormatBeaconJSON {
-			outcome, ids, err := e.ingestBeacon(ctx, m, receivedAt)
+			outcome, mk, err := e.ingestBeacon(ctx, m, receivedAt)
 			switch {
 			case errors.Is(err, errRejected):
 				res.Rejected++
@@ -372,9 +458,8 @@ func (e *Engine) Ingest(ctx context.Context, msgs []ports.RawMessage, receivedAt
 				res.Duplicates++
 			default:
 				res.Accepted++
-				for _, id := range ids {
-					marked[id], planTenant = true, true
-				}
+				planTenant = planTenant || len(mk.marked) > 0 || len(mk.pending) > 0
+				mk.addTo(marked, pending, &notes)
 			}
 			continue
 		}
@@ -391,12 +476,16 @@ func (e *Engine) Ingest(ctx context.Context, msgs []ports.RawMessage, receivedAt
 		if err != nil {
 			return res, fmt.Errorf("engine: ledger: %w", err)
 		}
-		e.noteLink(obs.TenantID, obs.DeviceID, receivedAt)
+		if !history {
+			e.noteLink(obs.TenantID, obs.DeviceID, receivedAt)
+		}
 		switch outcome {
 		case ports.LedgerDuplicate:
 			res.Duplicates++
 		case ports.LedgerConflict:
 			res.Conflicts++
+		case ports.LedgerCrossSource:
+			res.CrossSourceDuplicates++
 		case ports.LedgerNew:
 			obs.IngestOffset = entry.IngestOffset
 			obs.ReceivedAt = entry.FirstReceivedAt
@@ -404,19 +493,24 @@ func (e *Engine) Ingest(ctx context.Context, msgs []ports.RawMessage, receivedAt
 				return res, fmt.Errorf("engine: history: %w", err)
 			}
 			res.Accepted++
-			if n, ok := e.advanceLive(obs); ok {
-				notes = append(notes, n)
-				if !advanced[obs.DeviceID] {
-					advanced[obs.DeviceID] = true
-					res.LiveAdvanced = append(res.LiveAdvanced, obs.DeviceID)
+			if obs.HasFlag(domain.FlagIDReused) {
+				res.IDReused++
+			}
+			if !history {
+				if n, moved, ok := e.advanceLive(obs); ok {
+					notes = append(notes, n)
+					if moved && !advanced[obs.DeviceID] {
+						advanced[obs.DeviceID] = true
+						res.LiveAdvanced = append(res.LiveAdvanced, obs.DeviceID)
+					}
 				}
 			}
-			for _, id := range e.markObservation(obs) {
-				marked[id] = true
-			}
+			e.markObservation(obs).addTo(marked, pending, &notes)
 		}
-		if n, ok := e.freshen(deviceKey{obs.TenantID, obs.DeviceID}); ok {
-			notes = append(notes, n)
+		if !history {
+			if n, ok := e.freshen(deviceKey{obs.TenantID, obs.DeviceID}); ok {
+				notes = append(notes, n)
+			}
 		}
 	}
 	revised, revNotes, err := e.recomputeDirty(ctx)
@@ -428,6 +522,11 @@ func (e *Engine) Ingest(ctx context.Context, msgs []ports.RawMessage, receivedAt
 		res.Revised = append(res.Revised, revised...)
 	}
 	notes = append(notes, revNotes...)
+	if len(pending) > 0 {
+		ids := sortedKeys(pending)
+		res.Pending = ids
+		notes = append(notes, e.pendingNotes(ctx, ids)...)
+	}
 	return res, err
 }
 
@@ -435,18 +534,30 @@ func (e *Engine) Ingest(ctx context.Context, msgs []ports.RawMessage, receivedAt
 // пересчитывается другим вызовом и не отмечен для пересчёта. Отметку
 // пачки может забрать конкурентный вызов (Ingest, Advance, Recompute
 // другой горутины): тогда settle ждёт окончания его пересчёта, а рейс,
-// снова отмеченный после сбоя чужого пересчёта, пересчитывает сам.
-// Возвращает рейсы с новой ревизией и уведомления собственных пересчётов.
+// снова отмеченный после сбоя чужого пересчёта, пересчитывает сам. Отмена
+// ctx прерывает ожидание (stream-13): settle возвращает ошибку контекста,
+// а не висит на чужом пересчёте. Возвращает рейсы с новой ревизией и
+// уведомления собственных пересчётов.
 func (e *Engine) settle(ctx context.Context, ids map[string]bool) ([]string, []ports.Notification, error) {
 	var revised []string
 	var notes []ports.Notification
-	for len(ids) > 0 {
-		if err := ctx.Err(); err != nil {
-			return revised, notes, err
-		}
+	if len(ids) == 0 {
+		return nil, nil, nil
+	}
+	stop := context.AfterFunc(ctx, func() {
 		e.mu.Lock()
-		for e.busy(ids) {
+		e.idle.Broadcast()
+		e.mu.Unlock()
+	})
+	defer stop()
+	for {
+		e.mu.Lock()
+		for e.busy(ids) && ctx.Err() == nil {
 			e.idle.Wait()
+		}
+		if err := ctx.Err(); err != nil {
+			e.mu.Unlock()
+			return revised, notes, err
 		}
 		pending := false
 		for id := range ids {
@@ -465,7 +576,6 @@ func (e *Engine) settle(ctx context.Context, ids map[string]bool) ([]string, []p
 			return revised, notes, err
 		}
 	}
-	return revised, notes, nil
 }
 
 // busy сообщает, пересчитывается ли сейчас хотя бы один рейс из ids.
@@ -481,26 +591,41 @@ func (e *Engine) busy(ids map[string]bool) bool {
 
 // Advance реализует ports.Engine: рейсы, у которых asOf не раньше
 // PlannedEnd + FinalizeGraceS, переводятся в FINISHED (fallback по плановому
-// окончанию) и пересчитываются вместе с остальными отмеченными рейсами;
+// окончанию) и пересчитываются вместе с остальными отмеченными рейсами.
+// Рейс, последняя ревизия которого уже окончательная (FINAL, например
+// после перезапуска процесса или завершённый другим процессом), получает
+// FINISHED из хранилища без пересчёта (бэклог 1, stream-08): перезапуск не
+// завершает прошлые рейсы заново. Рейс без пригодных точек через
+// NoShowAfterS после планового начала получает оповещение TRIP_NOT_STARTED.
 // ТС без приёма дольше StaleAfterS на момент asOf получают Stale и
 // уведомление position.delta. Возвращает рейсы с новой ревизией по
 // возрастанию идентификатора.
 func (e *Engine) Advance(ctx context.Context, asOf time.Time) ([]string, error) {
-	grace := time.Duration(e.pol.FinalizeGraceS) * time.Second
+	if err := e.ensureAssignments(ctx); err != nil {
+		return []string{}, err
+	}
 	e.mu.Lock()
+	var due, quiet []string
 	for _, id := range e.order {
-		if e.finished[id] {
-			continue
-		}
-		if t := e.trips[id]; !asOf.Before(t.PlannedEnd.Add(grace)) {
-			e.finished[id] = true
-			m := e.dirty[id]
-			m.finish = true
-			e.dirty[id] = m
+		t := e.trips[id]
+		switch {
+		case !e.finished[id] && !asOf.Before(t.PlannedEnd.Add(e.grace)):
+			due = append(due, id)
+		case !e.started[id] && !e.checked[id] && !asOf.Before(t.PlannedStart.Add(e.noShow)):
+			quiet = append(quiet, id)
 		}
 	}
 	e.mu.Unlock()
-	notes := e.markStale(asOf)
+	notes, err := e.finishDue(ctx, due, asOf)
+	if err != nil {
+		return []string{}, err
+	}
+	more, err := e.noShowAlerts(ctx, quiet, asOf)
+	if err != nil {
+		return []string{}, err
+	}
+	notes = append(notes, more...)
+	notes = append(notes, e.markStale(asOf)...)
 	revised, revNotes, err := e.recomputeDirty(ctx)
 	e.publish(append(notes, revNotes...))
 	if revised == nil {
@@ -509,11 +634,66 @@ func (e *Engine) Advance(ctx context.Context, asOf time.Time) ([]string, error) 
 	return revised, err
 }
 
+// finishDue переводит рейсы due в FINISHED на момент asOf. Рейс с
+// окончательной последней ревизией получает FINISHED без отметки пересчёта,
+// а ядро восстанавливает его ожидающие данные (restorePending): точки и
+// посещения маяков, принятые после окна автоматического пересчёта и не
+// учтённые ревизией, и подмену ТС, записанную после окончания рейса и не
+// применённую человеком. Остальные рейсы отмечаются для пересчёта с поводом
+// завершения. Возвращает уведомления о восстановленных ожидающих данных
+// (trip.pending и оповещения).
+func (e *Engine) finishDue(ctx context.Context, due []string, asOf time.Time) ([]ports.Notification, error) {
+	var restored []string
+	var list []domain.VehicleAssignment
+	if len(due) > 0 && e.current.Load().any {
+		got, err := e.asg.Assignments(ctx, e.tenant, ports.AssignmentQuery{})
+		if err != nil {
+			return nil, err
+		}
+		list = got
+	}
+	for _, id := range due {
+		latest, had, err := e.revs.Latest(ctx, e.tenant, id)
+		if err != nil {
+			return nil, err
+		}
+		final := had && latest.Status == domain.StatusFinal
+		if final {
+			ok, err := e.restorePending(ctx, id, latest, asOf, list)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				restored = append(restored, id)
+			}
+		}
+		e.mu.Lock()
+		e.finished[id] = true
+		if had {
+			e.started[id] = true
+		}
+		if !final {
+			m := e.dirty[id]
+			m.finish = true
+			e.dirty[id] = m
+		}
+		e.mu.Unlock()
+	}
+	if len(restored) == 0 {
+		return nil, nil
+	}
+	return e.pendingNotes(ctx, restored), nil
+}
+
 // Recompute отмечает для пересчёта рейсы tripIDs (все рейсы плана, если
 // список пуст) и пересчитывает их по истории из хранилища; используется
-// после перезапуска процесса над теми же хранилищами и для повторного
-// воспроизведения. Неизвестные идентификаторы пропускаются. Возвращает
-// рейсы с новой ревизией по возрастанию идентификатора.
+// после перезапуска процесса над теми же хранилищами, при восстановлении
+// долговременной работы и для повторного воспроизведения. Это
+// автоматический пересчёт: он учитывает только данные, принятые в окне
+// автоматического пересчёта или уже применённые человеком, и не меняет
+// окончательный вердикт, посчитанный по другим правилам, без новых данных.
+// Неизвестные идентификаторы пропускаются. Возвращает рейсы с новой
+// ревизией по возрастанию идентификатора.
 func (e *Engine) Recompute(ctx context.Context, tripIDs ...string) ([]string, error) {
 	if len(tripIDs) == 0 {
 		tripIDs = e.order
@@ -536,34 +716,52 @@ func (e *Engine) Recompute(ctx context.Context, tripIDs ...string) ([]string, er
 // Trips реализует ports.Engine: сводки всех рейсов плана по плановому началу.
 // Все рейсы плана принадлежат арендатору плана. Рейс без ревизий имеет
 // Lifecycle SCHEDULED (или FINISHED после Advance), Result UNKNOWN и
-// Revision 0.
+// Revision 0. Сводка несёт дату обслуживания, пояс плана, выход, корзину
+// сводки, живое состояние ожидающих данных, признак «нужно повторное
+// решение» и окна пересчёта рейса.
 func (e *Engine) Trips(ctx context.Context) ([]ports.TripSummary, error) {
+	now := e.clock().UTC()
 	out := make([]ports.TripSummary, 0, len(e.order))
 	for _, id := range e.order {
-		t := e.trips[id]
-		s := ports.TripSummary{
-			TripID: id, TenantID: e.tenant, PatternID: t.PatternID, VehicleID: e.vehicleOf(t),
-			PlannedStart: t.PlannedStart, PlannedEnd: t.PlannedEnd,
-			Lifecycle: domain.LifecycleScheduled, Status: domain.StatusProvisional,
-			Result: domain.TriUnknown, ReasonCodes: []string{},
-		}
-		v, ok, err := e.revs.Latest(ctx, e.tenant, id)
+		s, err := e.tripSummary(ctx, id, now)
 		if err != nil {
 			return nil, err
-		}
-		if ok {
-			s.Lifecycle, s.Status, s.Result, s.Revision = v.Lifecycle, v.Status, v.Result, v.Revision
-			s.ReasonCodes = append(s.ReasonCodes, v.ReasonCodes...)
-		} else {
-			e.mu.Lock()
-			if e.finished[id] {
-				s.Lifecycle = domain.LifecycleFinished
-			}
-			e.mu.Unlock()
 		}
 		out = append(out, s)
 	}
 	return out, nil
+}
+
+// tripSummary возвращает сводку рейса id на момент now.
+func (e *Engine) tripSummary(ctx context.Context, id string, now time.Time) (ports.TripSummary, error) {
+	t := e.trips[id]
+	s := ports.TripSummary{
+		TripID: id, TenantID: e.tenant, PatternID: t.PatternID, VehicleID: e.vehicleOf(t),
+		PlannedStart: t.PlannedStart, PlannedEnd: t.PlannedEnd,
+		Lifecycle: domain.LifecycleScheduled, Status: domain.StatusProvisional,
+		Result: domain.TriUnknown, ReasonCodes: []string{},
+		ServiceDate: e.dates[id], Timezone: e.plan.Timezone, BlockID: t.BlockID, Window: e.windows[id],
+	}
+	v, had, err := e.revs.Latest(ctx, e.tenant, id)
+	if err != nil {
+		return ports.TripSummary{}, err
+	}
+	e.mu.Lock()
+	finished := e.finished[id]
+	e.mu.Unlock()
+	if had {
+		s.Lifecycle, s.Status, s.Result, s.Revision = v.Lifecycle, v.Status, v.Result, v.Revision
+		s.ReasonCodes = append(s.ReasonCodes, v.ReasonCodes...)
+		s.NeedsDecision = !v.NeedsDecision.Since.IsZero()
+		if v.VehicleID != "" {
+			s.VehicleID = v.VehicleID
+		}
+	} else if finished {
+		s.Lifecycle = domain.LifecycleFinished
+	}
+	s.Pending = e.livePending(id, now)
+	s.Bucket = e.bucket(t, v, had, now)
+	return s, nil
 }
 
 // Trip реализует ports.Engine: последняя ревизия вердикта рейса
@@ -716,8 +914,9 @@ func (q *reviewQueue) snapshot() []ports.ReviewItem {
 // TripWindow возвращает окно назначения рейса и устройство, наблюдения
 // которого ему назначаются (пусто, если устройства нет или их несколько).
 func (e *Engine) TripWindow(tripID string) (assign.Window, string, bool) {
-	w, ok := e.assigner.Window(tripID)
-	d, _ := e.assigner.Device(tripID)
+	a := e.table()
+	w, ok := a.Window(tripID)
+	d, _ := a.Device(tripID)
 	return w, d, ok
 }
 
@@ -792,21 +991,53 @@ func (e *Engine) noteLink(tenantID, deviceID string, receivedAt time.Time) {
 	}
 }
 
+// Ворота live-позиции (telemetry-13): переход длиннее liveJumpM быстрее
+// ImpliedSpeedMaxKmh или точка дальше liveFarM от линии рейса, которому
+// она назначена, маркер не двигают; маркер переходит к новому положению
+// после двух согласованных между собой точек, разнесённых не меньше чем на
+// liveConfirm.
+const (
+	liveJumpM   = 30.0
+	liveFarM    = 5000.0
+	liveConfirm = 20 * time.Second
+)
+
 // advanceLive продвигает live-позицию устройства наблюдением obs, если оно
-// пригодно как доказательство положения и строго новее текущей позиции по
-// времени измерения. Новая запись свежая (Stale = false). Возвращает
-// уведомление position.delta и true при продвижении.
-func (e *Engine) advanceLive(obs domain.Observation) (ports.Notification, bool) {
+// пригодно как доказательство положения, строго новее текущей позиции по
+// времени измерения и правдоподобно (ворота live-позиции): новая запись
+// свежая (Stale = false). Неправдоподобная точка маркер не двигает: запись
+// получает Suspect = true и новую версию, а точка запоминается кандидатом;
+// следующая точка, согласованная с кандидатом и позже него на liveConfirm
+// и больше, переносит маркер. Первая точка устройства принимается всегда
+// (Suspect - если она дальше liveFarM от линии своего рейса). Возвращает
+// уведомление position.delta, признак переноса маркера и признак
+// уведомления.
+func (e *Engine) advanceLive(obs domain.Observation) (ports.Notification, bool, bool) {
 	if !obs.UsableForGeometry() {
-		return ports.Notification{}, false
+		return ports.Notification{}, false, false
 	}
+	far := e.farFromTrip(obs)
 	k := deviceKey{obs.TenantID, obs.DeviceID}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	cur, ok := e.live[k]
 	if ok && !obs.EventTime.After(cur.EventTime) {
-		return ports.Notification{}, false
+		return ports.Notification{}, false, false
 	}
+	if ok && (far || e.implausible(cur.Pos, cur.EventTime, *obs.Pos, obs.EventTime)) {
+		cand, has := e.liveCand[k]
+		confirmed := has && obs.EventTime.Sub(cand.EventTime) >= liveConfirm && !e.implausible(*cand.Pos, cand.EventTime, *obs.Pos, obs.EventTime)
+		if !confirmed {
+			if !has || e.implausible(*cand.Pos, cand.EventTime, *obs.Pos, obs.EventTime) {
+				e.liveCand[k] = obs
+			}
+			cur.Suspect = true
+			cur.Version++
+			e.live[k] = cur
+			return positionNote(cur), false, true
+		}
+	}
+	delete(e.liveCand, k)
 	p := ports.LivePosition{
 		TenantID:   obs.TenantID,
 		DeviceID:   obs.DeviceID,
@@ -817,9 +1048,36 @@ func (e *Engine) advanceLive(obs domain.Observation) (ports.Notification, bool) 
 		SpeedMps:   cloneFloat(obs.SpeedMps),
 		BearingDeg: cloneFloat(obs.BearingDeg),
 		Version:    cur.Version + 1,
+		Suspect:    !ok && far,
 	}
 	e.live[k] = p
-	return positionNote(p), true
+	return positionNote(p), true, true
+}
+
+// implausible сообщает, что переход из a (момент ta) в b (момент tb)
+// длиннее liveJumpM и быстрее ImpliedSpeedMaxKmh (ImpliedSpeedMaxKmh <= 0
+// выключает проверку скорости).
+func (e *Engine) implausible(a domain.LatLon, ta time.Time, b domain.LatLon, tb time.Time) bool {
+	d := geo.DistanceM(a, b)
+	if d <= liveJumpM || e.pol.ImpliedSpeedMaxKmh <= 0 {
+		return false
+	}
+	dt := tb.Sub(ta).Seconds()
+	return dt <= 0 || d/dt*3.6 > e.pol.ImpliedSpeedMaxKmh
+}
+
+// farFromTrip сообщает, что точка obs назначена рейсу плана и лежит дальше
+// liveFarM от линии его варианта.
+func (e *Engine) farFromTrip(obs domain.Observation) bool {
+	if obs.TenantID != e.tenant {
+		return false
+	}
+	a := e.table().Assign(obs.DeviceID, obs.EventTime)
+	if a.Outcome != assign.Assigned {
+		return false
+	}
+	line := e.lines[e.trips[a.TripID].PatternID]
+	return line != nil && line.Locate(*obs.Pos).DistanceM > liveFarM
 }
 
 // freshen снимает признак Stale с live-записи устройства k после приёма
@@ -886,12 +1144,40 @@ func (e *Engine) isStale(k deviceKey, p ports.LivePosition, now time.Time) bool 
 	return now.Sub(last) > time.Duration(e.pol.StaleAfterS)*time.Second
 }
 
+// marks - итог назначения нового наблюдения или посещения маяка: рейсы,
+// отмеченные для пересчёта, рейсы, получившие ожидающие данные (окно
+// автоматического пересчёта закрыто), и уведомления об оповещениях.
+type marks struct {
+	marked  []string
+	pending []string
+	notes   []ports.Notification
+}
+
+// addTo добавляет итог назначения в множества пачки и её уведомления.
+func (m marks) addTo(marked, pending map[string]bool, notes *[]ports.Notification) {
+	for _, id := range m.marked {
+		marked[id] = true
+	}
+	for _, id := range m.pending {
+		pending[id] = true
+	}
+	*notes = append(*notes, m.notes...)
+}
+
 // markObservation назначает новое наблюдение рейсу и отмечает для пересчёта
 // этот рейс и рейсы того же устройства, в окрестность окна которых
 // (KinematicMarginS) попадает наблюдение: оно входит в контекст их
-// кинематического фильтра. Наблюдение без рейса или с неоднозначным рейсом
-// попадает в список разбора.
-func (e *Engine) markObservation(obs domain.Observation) []string {
+// кинематического фильтра. Рейс, окно автоматического пересчёта которого на
+// момент приёма закрыто, не отмечается: его собственное наблюдение
+// становится ожидающими данными (решение заказчика 2), а наблюдение в
+// запасе окна ничего не меняет. Пригодная точка рейса закрывает оповещение
+// TRIP_NOT_STARTED. Наблюдение без рейса или с неоднозначным рейсом
+// попадает в список разбора; неоднозначное наблюдение рейса без ТС,
+// заявленного несколькими устройствами, отмечает этот рейс, чтобы в пути
+// он получил ревизию с ASSIGNMENT_PENDING (бэклог 3), хотя само
+// наблюдение рейсу не назначено.
+func (e *Engine) markObservation(obs domain.Observation) marks {
+	table := e.table()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	item := ports.ReviewItem{TenantID: obs.TenantID, SourceID: obs.SourceID, DeviceID: obs.DeviceID, EventID: obs.EventID, EventTime: obs.EventTime, ReceivedAt: obs.ReceivedAt}
@@ -899,28 +1185,57 @@ func (e *Engine) markObservation(obs domain.Observation) []string {
 	case obs.EventTime.IsZero():
 		item.Outcome, item.Reason = ports.ReviewUnassigned, "no confirmed event time"
 		e.addReview(item)
-		return nil
+		return marks{}
 	case obs.TenantID != e.tenant:
 		item.Outcome, item.Reason = ports.ReviewUnassigned, "tenant without plan"
 		e.addReview(item)
-		return nil
+		return marks{}
 	}
-	var marked []string
-	for _, id := range e.assigner.Near(obs.DeviceID, obs.EventTime, e.margin) {
+	var out marks
+	for _, id := range table.Near(obs.DeviceID, obs.EventTime, e.margin) {
+		if e.stageAt(id, obs.ReceivedAt) != domain.RecomputeAuto {
+			continue
+		}
 		m := e.dirty[id]
 		m.context = true
 		e.dirty[id] = m
-		marked = append(marked, id)
+		out.marked = append(out.marked, id)
 	}
-	a := e.assigner.Assign(obs.DeviceID, obs.EventTime)
+	a := table.Assign(obs.DeviceID, obs.EventTime)
 	if a.Outcome != assign.Assigned {
 		item.Outcome, item.Candidates = ports.ReviewUnassigned, a.Candidates
 		item.Reason = "outside planned trip windows"
 		if a.Outcome == assign.Ambiguous {
 			item.Outcome, item.Reason = ports.ReviewAmbiguous, "several candidate trips"
 		}
+		if date := domain.ServiceDateOf(obs.EventTime, e.loc, e.plan.ServiceDayStartS); a.Outcome == assign.Unassigned && !e.planDates[date] {
+			item.Code, item.Reason = domain.ReasonPlanMissing, "нет опубликованного плана на дату обслуживания "+date
+			if n, created := e.alerts.raiseOnce(e.planMissingAlert(date, obs.ReceivedAt)); created {
+				out.notes = append(out.notes, alertNote(n))
+			}
+		}
+		for _, id := range a.Candidates {
+			if _, single := table.Device(id); single || e.stageAt(id, obs.ReceivedAt) != domain.RecomputeAuto {
+				continue
+			}
+			m := e.dirty[id]
+			m.data = true
+			e.dirty[id] = m
+			out.marked = append(out.marked, id)
+		}
 		e.addReview(item)
-		return marked
+		return out
+	}
+	if obs.UsableForGeometry() {
+		e.started[a.TripID] = true
+		if n, ok := e.alerts.resolve(e.tenant, alertID(ports.AlertTripNotStarted, a.TripID), obs.ReceivedAt); ok {
+			out.notes = append(out.notes, alertNote(n))
+		}
+	}
+	if stage := e.stageAt(a.TripID, obs.ReceivedAt); stage != domain.RecomputeAuto {
+		e.addPending(a.TripID, obs.ReceivedAt, obs.EventTime, 1, stage)
+		out.pending = append(out.pending, a.TripID)
+		return out
 	}
 	m := e.dirty[a.TripID]
 	m.data = true
@@ -931,7 +1246,8 @@ func (e *Engine) markObservation(obs domain.Observation) []string {
 	if wm := e.watermark[a.TripID]; obs.EventTime.After(wm) {
 		e.watermark[a.TripID] = obs.EventTime
 	}
-	return append(marked, a.TripID)
+	out.marked = append(out.marked, a.TripID)
+	return out
 }
 
 // withStale возвращает копию позиции p с признаком Stale на момент now:
@@ -941,16 +1257,6 @@ func (e *Engine) withStale(k deviceKey, p ports.LivePosition, now time.Time) por
 	p.SpeedMps, p.BearingDeg = cloneFloat(p.SpeedMps), cloneFloat(p.BearingDeg)
 	p.Stale = p.Stale || e.isStale(k, p, now)
 	return p
-}
-
-// vehicleOf возвращает ТС рейса t: VehicleID плана или единственное
-// устройство, обслуживающее рейс по DevicePatterns; пусто, если его нет.
-func (e *Engine) vehicleOf(t domain.TripInstance) string {
-	if t.VehicleID != "" {
-		return t.VehicleID
-	}
-	d, _ := e.assigner.Device(t.TripID)
-	return d
 }
 
 // stamp заполняет у ревизии v пустые TenantID и VehicleID арендатором плана
@@ -978,6 +1284,20 @@ func (e *Engine) tripLock(tripID string) *sync.Mutex {
 	return l
 }
 
+// FailedTrips возвращает рейсы, пересчёт которых завершился паникой
+// (stream-13), с текстом паники, по возрастанию идентификатора: такой рейс
+// не висит и не блокирует пересчёт других рейсов, а снова пересчитывается
+// при следующих данных или запросе; признак снимается успешным пересчётом.
+func (e *Engine) FailedTrips() map[string]string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make(map[string]string, len(e.failed))
+	for k, v := range e.failed {
+		out[k] = v
+	}
+	return out
+}
+
 // positionNote возвращает уведомление position.delta с копией записи p.
 func positionNote(p ports.LivePosition) ports.Notification {
 	payload := p
@@ -991,4 +1311,13 @@ func cloneFloat(p *float64) *float64 {
 	}
 	v := *p
 	return &v
+}
+
+// sortedKeys возвращает ключи множества m по возрастанию.
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return slices.Sorted(slices.Values(out))
 }

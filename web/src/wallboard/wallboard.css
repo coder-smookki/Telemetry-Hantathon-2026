@@ -1,0 +1,1088 @@
+/*
+ * Табло диспетчерской: тёмная схема высокой контрастности для больших
+ * телевизоров, повешенных горизонтально и вертикально. Все размеры заданы
+ * в единице --u - сотой доле длинной стороны кадра 16:9, вписанного в
+ * окно, - поэтому раскладка одинакова на 1280x720, 1920x1080, 2560x1440 и
+ * 3840x2160, а на вертикальных 1080x1920 и 2160x3840 шрифт тот же, что на
+ * горизонтальном экране того же разрешения; шрифт ограничен clamp().
+ * Сетка - auto-fill столбцов (четыре на горизонтальном экране, два на
+ * вертикальном) и ряды высотой в четверть или восьмую часть экрана,
+ * поэтому набор по умолчанию (16 клеток) помещается без прокрутки. Цвета графиков проверены на поверхности #1f1f1f:
+ * зачёт #00AE98, незачёт #ED1C24, не определено #FBAB18 (различимы при
+ * нарушениях цветового зрения), рейсы по часам - одна синяя шкала.
+ */
+.wb {
+  --u: min(1vw, 1.7778vh);
+  --wb-pad: calc(var(--u) * 1.5);
+  --wb-gap: calc(var(--u) * 1);
+  --wb-head: calc(var(--u) * 3.4);
+  --wb-rows: 4;
+  --wb-radius: calc(var(--u) * 1.4);
+  --wb-bg: #121212;
+  --wb-surface: #1f1f1f;
+  --wb-surface-2: #2b2b2b;
+  --wb-line: #333333;
+  --wb-axis: #555555;
+  --wb-text: #ffffff;
+  --wb-text-2: #b3b3b3;
+  --wb-pass: #00ae98;
+  --wb-fail: #ed1c24;
+  --wb-fail-fill: #c4232f;
+  --wb-unknown: #fbab18;
+  --wb-nodata: #8c8c8c;
+  --wb-done: #9dc8f7;
+  --wb-live: #338ced;
+  --wb-plan: #1757ac;
+  min-height: 100vh;
+  padding: var(--wb-pad);
+  display: flex;
+  flex-direction: column;
+  gap: var(--wb-gap);
+  background: var(--wb-bg);
+  color: var(--wb-text);
+  font-size: clamp(12px, var(--u), 64px);
+  line-height: 1.3;
+  color-scheme: dark;
+}
+
+@media (orientation: portrait) {
+  .wb {
+    --u: min(1vh, 1.7778vw);
+    --wb-rows: 8;
+  }
+}
+
+html[data-contrast='high'] .wb {
+  --wb-text-2: #e6e6e6;
+  --wb-line: #555555;
+  --wb-axis: #8c8c8c;
+}
+
+.wb :focus-visible {
+  outline: 3px solid #ffffff;
+  outline-offset: 2px;
+}
+
+.wb .icon {
+  width: 1.25em !important;
+  height: 1.25em !important;
+}
+
+/* Верхняя полоса: логотип, метка демо-данных, задержка до сервера и действия */
+.wb-head {
+  flex: none;
+  height: var(--wb-head);
+  display: flex;
+  align-items: center;
+  gap: calc(var(--u) * 1.1);
+  min-width: 0;
+}
+
+.wb-head .logo {
+  flex: none;
+  gap: 0.4em;
+  font-size: 1.45em;
+}
+
+.wb-head .logo img {
+  width: 0.8em;
+  height: 1em;
+}
+
+.wb-head__spacer {
+  flex: 1;
+}
+
+.wb-head__actions {
+  flex: none;
+  display: flex;
+  gap: 0.4em;
+  opacity: 0.45;
+  transition: opacity 0.2s;
+}
+
+.wb-head__actions:hover,
+.wb-head__actions:focus-within {
+  opacity: 1;
+}
+
+.wb-head__title {
+  flex: none;
+  font-size: 1.5em;
+  line-height: 1.2;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.wb-head__note {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.9em;
+  color: var(--wb-text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-head__note--warn {
+  color: var(--wb-unknown);
+}
+
+.wb-demo {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4em;
+  padding: 0.35em 0.8em;
+  border: 1px dashed rgb(255 255 255 / 55%);
+  border-radius: 999px;
+  font-size: 0.9em;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.wb-fresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5em;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0.45em 0.9em;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 10%);
+  font-size: 1.05em;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.wb-fresh--stale,
+.wb-fresh--offline,
+.wb-fresh--denied {
+  background: var(--wb-fail-fill);
+}
+
+.wb-head .conn--dark .conn__pill {
+  min-height: max(32px, 2.3em);
+  padding: 0 0.9em;
+  gap: 0.5em;
+  font-size: 1.05em;
+  font-weight: 600;
+}
+
+/* Панель «Связь с сервером» открывается вправо от индикатора: он стоит у левого края полосы */
+.wb-head .conn__popover {
+  right: auto;
+  left: 0;
+}
+
+.wb-fresh__dot {
+  flex: none;
+  width: 0.55em;
+  height: 0.55em;
+  margin: 0 0.15em;
+  border-radius: 50%;
+  background: var(--wb-text-2);
+}
+
+.wb-fresh--live .wb-fresh__dot,
+.wb-fresh__dot--live {
+  background: #00ae98;
+  box-shadow: 0 0 0 0.28em rgb(0 174 152 / 35%);
+}
+
+.wb-fresh__detail {
+  min-width: 0;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45em;
+  height: max(32px, 2.3em);
+  padding: 0 1em;
+  border: 1px solid rgb(255 255 255 / 35%);
+  border-radius: 999px;
+  background: transparent;
+  color: #ffffff;
+  font-size: 0.95em;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.wb-btn:hover {
+  background: rgb(255 255 255 / 10%);
+}
+
+.wb-btn--primary {
+  border-color: #ffffff;
+  background: #ffffff;
+  color: #121212;
+}
+
+.wb-btn--primary:hover {
+  background: #e0e0e0;
+}
+
+.wb-select {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5em;
+  font-size: 0.95em;
+  color: var(--wb-text-2);
+}
+
+.wb-select select {
+  height: max(32px, 2.4em);
+  padding: 0 0.8em;
+  border: 1px solid rgb(255 255 255 / 35%);
+  border-radius: 999px;
+  background: var(--wb-surface);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+/* Сетка виджетов */
+.wb-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(max(220px, calc(var(--u) * 21)), 1fr));
+  grid-auto-rows: max(140px, calc((100vh - 2 * var(--wb-pad) - var(--wb-head) - var(--wb-rows) * var(--wb-gap) - 2px) / var(--wb-rows)));
+  grid-auto-flow: row dense;
+  gap: var(--wb-gap);
+}
+
+.wb--stale .wb-grid {
+  opacity: 0.6;
+}
+
+.wb-cell {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  border-radius: var(--wb-radius);
+}
+
+.wb-cell--1x1 {
+  grid-column: span 1;
+  grid-row: span 1;
+}
+
+.wb-cell--2x1 {
+  grid-column: span 2;
+  grid-row: span 1;
+}
+
+.wb-cell--2x2 {
+  grid-column: span 2;
+  grid-row: span 2;
+}
+
+.wb-cell__body {
+  flex: 1;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+
+.wb-w {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--u) * 0.6);
+  min-width: 0;
+  min-height: 0;
+  padding: calc(var(--u) * 1.1) calc(var(--u) * 1.2);
+  border-radius: var(--wb-radius);
+  background: var(--wb-surface);
+  overflow: hidden;
+}
+
+.wb-w__head {
+  flex: none;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.6em;
+  min-width: 0;
+}
+
+.wb-w__title {
+  min-width: 0;
+  font-size: 1.2em;
+  line-height: 1.25;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-w__aside {
+  flex: none;
+  font-size: 0.95em;
+  color: var(--wb-text-2);
+  white-space: nowrap;
+}
+
+.wb-empty {
+  padding: calc(var(--u) * 4) 0;
+  text-align: center;
+  color: var(--wb-text-2);
+}
+
+/* Показатели */
+.wb-kpi {
+  justify-content: space-between;
+  gap: calc(var(--u) * 0.35);
+}
+
+.wb-kpi > *,
+.wb-clock > * {
+  flex-shrink: 0;
+}
+
+.wb-kpi__label {
+  font-size: 1.3em;
+  line-height: 1.25;
+  font-weight: 500;
+  color: var(--wb-text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-kpi__value {
+  font-size: 3.6em;
+  line-height: 1;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+
+.wb-kpi__note {
+  display: -webkit-box;
+  font-size: 0.95em;
+  line-height: 1.25;
+  color: var(--wb-text-2);
+  overflow: hidden;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.wb-cell--2x1 .wb-kpi__value {
+  font-size: 4.6em;
+}
+
+.wb-cell--2x2 .wb-kpi__value {
+  font-size: 9em;
+}
+
+.wb-cell--2x2 .wb-kpi__label {
+  font-size: 1.8em;
+}
+
+.wb-cell--2x2 .wb-kpi__note {
+  font-size: 1.3em;
+}
+
+.wb-kpi--alert {
+  background: var(--wb-fail-fill);
+}
+
+.wb-kpi--alert .wb-kpi__label,
+.wb-kpi--alert .wb-kpi__note {
+  color: #ffffff;
+}
+
+.wb-kpi--warn {
+  background: var(--wb-unknown);
+  color: #222222;
+}
+
+.wb-kpi--warn .wb-kpi__label,
+.wb-kpi--warn .wb-kpi__note {
+  color: #222222;
+}
+
+/* Графики */
+.wb-plot {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  font-size: 0.95em;
+}
+
+.wb-plot--bar {
+  flex: 1 1 auto;
+  min-height: 1.6em;
+  max-height: 2.6em;
+}
+
+.wb-svg {
+  position: absolute;
+  inset: 0;
+  display: block;
+  overflow: visible;
+}
+
+.wb-svg text {
+  fill: var(--wb-text-2);
+  font-family: var(--font);
+}
+
+.wb-svg .wb-tick {
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-svg .wb-tick--now {
+  fill: var(--wb-text);
+  font-weight: 700;
+}
+
+.wb-svg .wb-row-label {
+  fill: var(--wb-text);
+}
+
+.wb-svg .wb-value {
+  fill: var(--wb-text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-svg .wb-gridline {
+  stroke: var(--wb-line);
+  stroke-width: 1;
+  shape-rendering: crispEdges;
+}
+
+.wb-svg .wb-axis {
+  stroke: var(--wb-axis);
+  stroke-width: 1;
+  shape-rendering: crispEdges;
+}
+
+.wb-svg .wb-hit {
+  fill: transparent;
+}
+
+.wb-svg .wb-now {
+  fill: rgb(255 255 255 / 7%);
+}
+
+.wb-svg .wb-track {
+  fill: var(--wb-surface-2);
+}
+
+.wb-mark--done,
+.wb-swatch--done {
+  fill: var(--wb-done);
+  background: var(--wb-done);
+}
+
+.wb-mark--live,
+.wb-swatch--live {
+  fill: var(--wb-live);
+  background: var(--wb-live);
+}
+
+.wb-mark--plan,
+.wb-swatch--plan {
+  fill: var(--wb-plan);
+  background: var(--wb-plan);
+}
+
+.wb-mark--pass,
+.wb-mark--online,
+.wb-swatch--pass,
+.wb-swatch--online {
+  fill: var(--wb-pass);
+  background: var(--wb-pass);
+}
+
+.wb-mark--fail,
+.wb-mark--dev,
+.wb-mark--late,
+.wb-swatch--fail,
+.wb-swatch--dev,
+.wb-swatch--late {
+  fill: var(--wb-fail);
+  background: var(--wb-fail);
+}
+
+.wb-mark--unknown,
+.wb-mark--stale,
+.wb-mark--early,
+.wb-swatch--unknown,
+.wb-swatch--stale,
+.wb-swatch--early {
+  fill: var(--wb-unknown);
+  background: var(--wb-unknown);
+}
+
+.wb-mark--nodata,
+.wb-mark--pending,
+.wb-swatch--nodata,
+.wb-swatch--pending {
+  fill: var(--wb-nodata);
+  background: var(--wb-nodata);
+}
+
+.wb-legend {
+  flex: none;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25em 1.1em;
+  font-size: 0.95em;
+  color: var(--wb-text-2);
+}
+
+.wb-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45em;
+  white-space: nowrap;
+}
+
+.wb-legend strong {
+  color: var(--wb-text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-legend__note {
+  white-space: normal;
+}
+
+.wb-swatch {
+  flex: none;
+  width: 0.9em;
+  height: 0.9em;
+  border-radius: 0.2em;
+}
+
+.wb-caption {
+  flex: none;
+  font-size: 0.85em;
+  color: var(--wb-text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-state {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35em;
+  text-align: center;
+  color: var(--wb-text-2);
+  overflow: hidden;
+}
+
+.wb-state__title {
+  font-size: 1.15em;
+  font-weight: 600;
+  color: var(--wb-text);
+}
+
+.wb-state__text {
+  max-width: 32em;
+  font-size: 0.95em;
+}
+
+/* Списки */
+.wb-list {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.wb-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5em;
+}
+
+.wb-row {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 0.7em;
+  height: 3.1em;
+  min-width: 0;
+  padding: 0 0.7em 0 0.9em;
+  border-radius: 0.7em;
+  background: var(--wb-surface-2);
+  box-shadow: inset 0.3em 0 0 var(--wb-nodata);
+}
+
+.wb-row--fail {
+  box-shadow: inset 0.3em 0 0 var(--wb-fail);
+}
+
+.wb-row--warn {
+  box-shadow: inset 0.3em 0 0 var(--wb-unknown);
+}
+
+.wb-row__icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2em;
+  height: 2em;
+  border-radius: 50%;
+  background: rgb(255 255 255 / 12%);
+  color: #ffffff;
+}
+
+.wb-row__icon--fail {
+  background: var(--wb-fail-fill);
+}
+
+.wb-row__icon--warn {
+  background: var(--wb-unknown);
+  color: #222222;
+}
+
+.wb-row__body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.wb-row__title {
+  font-size: 1.1em;
+  line-height: 1.3;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-row__meta {
+  font-size: 0.9em;
+  line-height: 1.3;
+  color: var(--wb-text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Карта сети */
+.wb-map__canvas {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  border-radius: 0.8em;
+  overflow: hidden;
+}
+
+.wb-map__canvas .map-wrap {
+  position: absolute;
+  inset: 0;
+  border-radius: 0;
+}
+
+.wb .map-marker {
+  height: 1.7em;
+  padding: 0 0.6em;
+  font-size: max(12px, calc(var(--u) * 0.8));
+}
+
+.wb-swatch--marker,
+.wb-swatch--marker-alert,
+.wb-swatch--marker-lost,
+.wb-swatch--marker-stale {
+  width: 1.4em;
+  border-radius: 999px;
+}
+
+.wb-swatch--marker {
+  background: #222222;
+  box-shadow: 0 0 0 1.5px #ffffff;
+}
+
+.wb-swatch--marker-alert {
+  background: var(--accent);
+}
+
+.wb-swatch--marker-lost {
+  background: #ffffff;
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.wb-swatch--marker-stale {
+  background: var(--stale-bg);
+  box-shadow: inset 0 0 0 1.5px var(--input-border);
+}
+
+.wb-swatch--route {
+  height: 0.3em;
+  background: #175cd3;
+}
+
+.wb-swatch--zone {
+  background: rgb(237 28 36 / 30%);
+  box-shadow: inset 0 0 0 1.5px var(--wb-fail);
+}
+
+.wb-cell--1x1 .wb-legend--map,
+.wb-cell--1x1 .wb-link__note {
+  display: none;
+}
+
+/* Часы и свежесть данных */
+.wb-clock {
+  justify-content: center;
+  gap: 0.4em;
+}
+
+.wb-clock__time {
+  font-size: 4em;
+  line-height: 1;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.wb-clock__sec {
+  margin-left: 0.25em;
+  font-size: 0.4em;
+  color: var(--wb-text-2);
+}
+
+.wb-clock__date {
+  font-size: 1.1em;
+  color: var(--wb-text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-clock .wb-fresh {
+  align-self: flex-start;
+}
+
+.wb-clock__detail {
+  display: flex;
+  align-items: center;
+  gap: 0.6em;
+  min-width: 0;
+  font-size: 0.95em;
+  color: var(--wb-text-2);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.wb-clock__detail > span:not(.wb-fresh__dot) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-cell--1x1 .wb-clock__extra {
+  display: none;
+}
+
+.wb-cell--2x1 .wb-clock__time {
+  font-size: 4.8em;
+}
+
+.wb-cell--2x2 .wb-clock__time {
+  font-size: 9em;
+}
+
+.wb-cell--2x2 .wb-clock__date {
+  font-size: 1.6em;
+}
+
+/* Режим настройки */
+.wb--edit .wb-cell {
+  outline: 2px dashed rgb(255 255 255 / 40%);
+  outline-offset: 2px;
+  cursor: grab;
+}
+
+.wb--edit .wb-cell__body {
+  opacity: 0.35;
+}
+
+.wb-cell--dragging {
+  opacity: 0.4;
+}
+
+.wb-cell--drop-before::before,
+.wb-cell--drop-after::after {
+  content: '';
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  bottom: 0;
+  width: 0.35em;
+  border-radius: 999px;
+  background: var(--wb-live);
+}
+
+.wb-cell--drop-before::before {
+  left: calc(var(--wb-gap) * -0.5 - 0.175em);
+}
+
+.wb-cell--drop-after::after {
+  right: calc(var(--wb-gap) * -0.5 - 0.175em);
+}
+
+.wb-edit {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.7em;
+  padding: 0.8em;
+  border-radius: var(--wb-radius);
+  background: rgb(18 18 18 / 55%);
+}
+
+.wb-edit__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.2em 0.6em;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.wb-edit__grip {
+  flex: none;
+  width: 0.9em;
+  height: 1.35em;
+  background-image: radial-gradient(circle, rgb(255 255 255 / 85%) 1.6px, transparent 1.8px);
+  background-size: 0.45em 0.45em;
+}
+
+.wb-edit__name {
+  min-width: 0;
+  font-size: 1.2em;
+  line-height: 1.25;
+  font-weight: 600;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.wb-edit__pos {
+  flex: none;
+  color: var(--wb-text-2);
+  white-space: nowrap;
+}
+
+.wb-edit__tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45em;
+}
+
+.wb-edit__sizes {
+  display: inline-flex;
+  gap: 0.2em;
+  padding: 0.2em;
+  border-radius: 999px;
+  background: var(--wb-surface-2);
+}
+
+.wb-chip {
+  min-width: 3em;
+  height: max(28px, 2.1em);
+  padding: 0 0.6em;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: #ffffff;
+  font-size: 0.95em;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.wb-chip:hover {
+  background: rgb(255 255 255 / 12%);
+}
+
+.wb-chip[aria-pressed='true'] {
+  background: #ffffff;
+  color: #121212;
+}
+
+.wb-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: max(28px, 2.3em);
+  height: max(28px, 2.3em);
+  padding: 0;
+  border: 1px solid rgb(255 255 255 / 35%);
+  border-radius: 50%;
+  background: var(--wb-surface-2);
+  color: #ffffff;
+  cursor: pointer;
+}
+
+.wb-icon-btn:hover {
+  background: rgb(255 255 255 / 18%);
+}
+
+.wb-icon-btn[aria-disabled='true'] {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.wb-icon-btn--danger:hover {
+  border-color: var(--wb-fail-fill);
+  background: var(--wb-fail-fill);
+}
+
+/* Каталог виджетов (светлый диалог поверх табло) */
+.dialog:has(.wb-catalog) {
+  width: min(62em, calc(100vw - 32px));
+  font-size: clamp(14px, calc(var(--u) * 0.85), 30px);
+}
+
+.dialog:has(.wb-catalog) .dialog__title {
+  font-size: 1.35em;
+  line-height: 1.3;
+}
+
+.wb-catalog {
+  max-height: calc(100vh - 14em);
+  overflow: auto;
+  line-height: 1.35;
+}
+
+.wb-catalog__title {
+  margin-bottom: 0.5em;
+  font-size: 1em;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.wb-catalog__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 20em), 1fr));
+  gap: 0.6em;
+}
+
+.wb-catalog__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8em;
+  padding: 0.8em 1em;
+  border-radius: 1em;
+  background: var(--subtle);
+}
+
+.wb-catalog__name {
+  font-weight: 600;
+}
+
+.wb-catalog__text {
+  font-size: 0.85em;
+  color: var(--text-2);
+}
+
+.wb-catalog .btn {
+  flex: none;
+  min-height: 2.4em;
+  font-size: 0.85em;
+}
+
+.wb-catalog .btn[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.wb-catalog__foot {
+  padding-top: 0;
+}
+
+/* Вертикальный экран и узкие окна: действия полосы - значки с подписью для диктора */
+@media (orientation: portrait) {
+  .wb-head__actions .wb-btn {
+    width: max(32px, 2.3em);
+    padding: 0;
+  }
+
+  .wb-head__actions .wb-btn__label {
+    display: none;
+  }
+
+  .wb-head--edit {
+    height: auto;
+    min-height: var(--wb-head);
+    flex-wrap: wrap;
+  }
+
+  .wb-head--edit .wb-head__title {
+    font-size: 1.2em;
+  }
+
+  .wb-head--edit .wb-select > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+
+  .wb-head--edit .wb-head__note {
+    order: 1;
+    flex-basis: 100%;
+  }
+}
+
+/* Узкие окна: полоса переносится, широкие виджеты занимают один столбец на телефоне */
+@media (max-width: 900px) {
+  .wb-head {
+    height: auto;
+    min-height: var(--wb-head);
+    flex-wrap: wrap;
+  }
+
+  .wb-head__actions {
+    opacity: 1;
+  }
+}
+
+@media (max-width: 480px) {
+  .wb-cell--2x1,
+  .wb-cell--2x2 {
+    grid-column: span 1;
+  }
+}

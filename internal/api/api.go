@@ -1,9 +1,14 @@
 // Package api предоставляет HTTP- и WebSocket-интерфейс Transit Lab поверх
 // бизнес-ядра ports.Engine: приём телематики, списки, карточки и ревизии
-// вердиктов рейсов, live-положение ТС и поток изменений. Доступ проверяется
-// по ключу в заголовке X-API-Key с ролями dispatcher, manager (прежнее имя
-// viewer), engineer и ingest; всё, что не разрешено роли явно, запрещено. Пакет зависит только от контрактов
-// ports и общих типов domain, а не от конкретной реализации ядра.
+// вердиктов рейсов, live-положение ТС и поток изменений, а также
+// возможности волны 5, которые ядро реализует отдельными интерфейсами
+// ports (карта доказательств, наряд, пересчёт по окнам, переоценка,
+// оповещения): API проверяет их приведением типа и отвечает 409
+// NOT_SUPPORTED, если ядро возможность не даёт. Доступ проверяется по
+// ключу в заголовке X-API-Key с ролями dispatcher, manager (прежнее имя
+// viewer), engineer и ingest; всё, что не разрешено роли явно, запрещено.
+// Пакет зависит только от контрактов ports и общих типов domain, а не от
+// конкретной реализации ядра.
 package api
 
 import (
@@ -31,13 +36,15 @@ type Role string
 
 // Роли ключей доступа (матрица разрешений - rolePermissions): dispatcher -
 // диспетчер (он же контролёр): чтение, ручное решение по рейсу, зоны помех,
-// завершение рейсов по плановому времени, журнал аудита; manager -
+// завершение рейсов по плановому времени, пересчёт одного рейса в окне
+// пересчёта, назначение ТС, оповещения, журнал аудита; manager -
 // руководитель транспортного предприятия и представитель администрации:
 // только сводка и рейсы, без вмешательства; engineer - инженер данных (он же
-// администратор): чтение, загрузка поздней истории через приём, пересчёт,
-// очередь разбора, журнал аудита; ingest - источник телематики: только приём
-// данных своего источника. viewer - прежнее имя роли manager, оставлено
-// для совместимости ключей.
+// администратор): чтение, загрузка поздней истории через приём, пересчёт
+// рейса и интервала, переоценка окончательных вердиктов, назначение ТС и
+// привязка устройств, оповещения, очередь разбора, журнал аудита; ingest -
+// источник телематики: только приём данных своего источника. viewer -
+// прежнее имя роли manager, оставлено для совместимости ключей.
 const (
 	RoleDispatcher Role = "dispatcher"
 	RoleManager    Role = "manager"
@@ -413,8 +420,9 @@ func (o Options) withDefaults() Options {
 // server - состояние обработчика API: ядро, настройки, ключи (SHA-256
 // значения и описание), ограничители частоты запросов ключей и отказов
 // аутентификации, счётчики пачек телематики в обработке и открытых потоков
-// WebSocket, отметки последних записей аудита об отказах в доступе и
-// концентратор уведомлений для WebSocket.
+// WebSocket, отметки последних записей аудита об отказах в доступе,
+// концентратор уведомлений для WebSocket и ответы на запросы с заголовком
+// Idempotency-Key.
 type server struct {
 	engine   ports.Engine
 	opts     Options
@@ -425,6 +433,7 @@ type server struct {
 	streams  *slots
 	denials  *denialLog
 	hub      *hub
+	idem     *idempotencyStore
 	log      *slog.Logger
 }
 
@@ -452,6 +461,7 @@ func newServer(engine ports.Engine, opts Options) *server {
 		ingests:  newSlots(o.MaxIngestPerKey, 0, o.MaxIngest),
 		streams:  newSlots(o.WSMaxPerKey, o.WSMaxPerTenant, o.WSMax),
 		denials:  newDenialLog(time.Now),
+		idem:     newIdempotencyStore(time.Now),
 		log:      o.Logger,
 	}
 	shared := map[[2]string]bool{}
@@ -500,18 +510,26 @@ func NewServer(addr string, h http.Handler) *http.Server {
 // routes собирает маршрутизатор: заголовки безопасности и проверку Origin
 // (CORS) на каждом ответе, проверки здоровья без ключа, группу /api/v1 с
 // аутентификацией, ограничением частоты, сроком обработки и проверкой роли
-// на каждом маршруте, отдельный маршрут WebSocket без срока обработки.
+// на каждом маршруте, отдельный маршрут WebSocket без срока обработки,
+// а также контракт /api/openapi.yaml и страницу Swagger UI /api/docs/ без
+// ключа (docs.go).
+// Маршруты волны 5: карта доказательств (вариант маршрута и трек рейса),
+// наряд (назначения ТС, привязки устройств, предложения по совпадению
+// трека), переоценка окончательных вердиктов и оповещения.
 func (s *server) routes() http.Handler {
 	r := chi.NewRouter()
 	r.Use(s.recoverer, securityHeaders, s.cors)
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
-		writeError(w, http.StatusNotFound, CodeNotFound, "route not found")
+		writeError(w, http.StatusNotFound, CodeNotFound, "такого адреса в API нет")
 	})
 	r.MethodNotAllowed(func(w http.ResponseWriter, _ *http.Request) {
-		writeError(w, http.StatusMethodNotAllowed, CodeMethodNotAllowed, "method not allowed")
+		writeError(w, http.StatusMethodNotAllowed, CodeMethodNotAllowed, "метод не поддерживается для этого адреса")
 	})
 	r.Get("/healthz", s.handleHealthz)
 	r.Get("/readyz", s.handleReadyz)
+	r.Get("/api/openapi.yaml", s.handleOpenAPI)
+	r.Get("/api/docs", s.handleDocsRedirect)
+	r.Get("/api/docs/*", s.handleDocs)
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Group(func(r chi.Router) {
 			r.Use(s.authenticate(false), s.timeout)
@@ -519,6 +537,8 @@ func (s *server) routes() http.Handler {
 			r.With(s.require(permRead)).Get("/trips", s.handleTrips)
 			r.With(s.require(permRead)).Get("/trips/{tripID}", s.handleTrip)
 			r.With(s.require(permRead)).Get("/trips/{tripID}/revisions", s.handleRevisions)
+			r.With(s.require(permRead)).Get("/trips/{tripID}/track", s.handleTrack)
+			r.With(s.require(permRead)).Get("/patterns/{patternID}", s.handlePattern)
 			r.With(s.require(permAdvance)).Post("/lifecycle/advance", s.handleAdvance)
 			r.With(s.require(permRead)).Get("/vehicles", s.handleVehicles)
 			r.With(s.require(permRead)).Get("/vehicles/{deviceID}/live", s.handleLive)
@@ -527,7 +547,14 @@ func (s *server) routes() http.Handler {
 			r.With(s.require(permDecide)).Post("/trips/{tripID}/decision", s.handleDecide)
 			r.With(s.require(permDecide)).Delete("/trips/{tripID}/decision", s.handleRevoke)
 			r.With(s.require(permRecompute)).Post("/trips/{tripID}/recompute", s.handleRecomputeTrip)
-			r.With(s.require(permRecompute)).Post("/recompute", s.handleRecomputeRange)
+			r.With(s.require(permRecomputeRange)).Post("/recompute", s.handleRecomputeRange)
+			r.With(s.require(permReevaluate)).Post("/re-evaluations", s.handleReEvaluate)
+			r.With(s.require(permRead)).Get("/assignments", s.handleAssignments)
+			r.With(s.require(permAssign)).Post("/assignments", s.handleAssign)
+			r.With(s.require(permBind)).Post("/assignments/bindings", s.handleBind)
+			r.With(s.require(permAssign)).Get("/assignments/suggestions", s.handleSuggestions)
+			r.With(s.require(permAlerts)).Get("/alerts", s.handleAlerts)
+			r.With(s.require(permAlerts)).Post("/alerts/{alertID}/ack", s.handleAckAlert)
 			r.With(s.require(permSummary)).Get("/summary", s.handleSummary)
 			r.With(s.require(permZones)).Get("/zones", s.handleZones)
 			r.With(s.require(permZones)).Post("/zones", s.handleAddZone)
@@ -567,7 +594,7 @@ func (s *server) recoverer(next http.Handler) http.Handler {
 				panic(v)
 			}
 			s.log.Error("api: handler panic", "panic", v, "path", r.URL.EscapedPath())
-			writeError(w, http.StatusInternalServerError, CodeInternal, "internal error")
+			writeError(w, http.StatusInternalServerError, CodeInternal, "внутренняя ошибка сервера")
 		}()
 		next.ServeHTTP(w, r)
 	})

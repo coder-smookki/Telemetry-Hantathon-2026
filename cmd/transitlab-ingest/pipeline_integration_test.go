@@ -57,14 +57,15 @@ type sentMsg struct {
 }
 
 type env struct {
-	t        *testing.T
-	dsn      string
-	pool     *pgxpool.Pool
-	st       *postgres.Store
-	fleet    busload.Fleet
-	planPath string
-	topo     bus.Topology
-	sent     []sentMsg
+	dayStartS int
+	t         *testing.T
+	dsn       string
+	pool      *pgxpool.Pool
+	st        *postgres.Store
+	fleet     busload.Fleet
+	planPath  string
+	topo      bus.Topology
+	sent      []sentMsg
 }
 
 type instance struct {
@@ -111,7 +112,8 @@ func newEnv(t *testing.T, fleet busload.Fleet) *env {
 		t.Fatal(err)
 	}
 	e.st = postgres.New(e.pool, postgres.WithDirtyRanges())
-	raw, err := json.Marshal(fleet.Plan())
+	e.dayStartS = awayServiceDayStart(time.Now())
+	raw, err := json.Marshal(e.plan())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +267,7 @@ func (e *env) waitIdle(timeout time.Duration) {
 	deadline := time.Now().Add(timeout)
 	ctx := context.Background()
 	for {
-		busy := e.count("SELECT count(*) FROM dirty_ranges") + e.count("SELECT count(*) FROM outbox WHERE published_at IS NULL")
+		busy := e.count("SELECT count(*) FROM dirty_ranges") + e.count("SELECT count(*) FROM outbox WHERE published_at IS NULL AND dead_at IS NULL")
 		for _, lane := range bus.Lanes {
 			c, err := js.Consumer(ctx, e.topo.RawStream, e.topo.ConsumerName(lane))
 			if err != nil {
@@ -291,7 +293,7 @@ func (e *env) waitIdle(timeout time.Duration) {
 func (e *env) reference(asOf time.Time) map[string]engine.Decision {
 	e.t.Helper()
 	ctx := context.Background()
-	eng, err := engine.New(engine.Config{TenantID: itTenant, Plan: e.fleet.Plan(), Policy: domain.DefaultPolicy("default", 100), Clock: func() time.Time { return asOf }})
+	eng, err := engine.New(engine.Config{TenantID: itTenant, Plan: e.plan(), Policy: domain.DefaultPolicy("default", 100), Clock: func() time.Time { return asOf }})
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -361,6 +363,29 @@ func (e *env) uniquePoints() int {
 		}
 	}
 	return len(ids)
+}
+
+// awayServiceDayStart возвращает начало суток обслуживания плана теста в
+// секундах после полуночи UTC, отстоящее от момента now на 12 часов. Рейсы
+// тестов (pastFleet - 3 часа назад, liveFleet - 30 минут назад) и данные,
+// принятые по ходу теста, попадают в одни сутки обслуживания, и окно
+// автоматического пересчёта (решение заказчика 2: до начала следующих
+// суток обслуживания) не закрывается посреди теста, в какое бы время его ни
+// запустили. С полуночью в начале суток тесты опоздавших данных падали
+// с 00:00 до 03:45 UTC: рейс трёхчасовой давности относился к прошлым
+// суткам, и опоздавшие точки по правилу ждали человека.
+func awayServiceDayStart(now time.Time) int {
+	u := now.UTC()
+	return (u.Hour()*3600 + u.Minute()*60 + u.Second() + 12*3600) % 86400
+}
+
+// plan возвращает план парка теста с началом суток обслуживания, выбранным
+// при создании окружения (awayServiceDayStart): его публикует рабочий
+// процесс, по нему же считает эталон reference и его же дополняют тесты.
+func (e *env) plan() domain.Plan {
+	p := e.fleet.Plan()
+	p.ServiceDayStartS = e.dayStartS
+	return p
 }
 
 func pastFleet(vehicles, detourEvery int) busload.Fleet {
@@ -749,7 +774,7 @@ func TestRelayFanOutDedup(t *testing.T) {
 func TestBeaconVisitReachesTripInBusMode(t *testing.T) {
 	fleet := pastFleet(1, 0)
 	e := newEnv(t, fleet)
-	plan := fleet.Plan()
+	plan := e.plan()
 	plan.Patterns[0].Stops[2].BeaconID = "BCN-IT-3"
 	raw, err := json.Marshal(plan)
 	if err != nil {
@@ -786,5 +811,83 @@ func TestBeaconVisitReachesTripInBusMode(t *testing.T) {
 	}
 	if s := v.Stops[2]; s.Method != domain.VisitByBeacon || s.ActualTime == nil || !s.ActualTime.Equal(at) {
 		t.Fatalf("stop 3 = %+v", s)
+	}
+}
+
+// TestOutboxPoisonDeadLetterStream20 проверяет stream-20 в рабочем
+// процессе: уведомление outbox, которое брокер не может принять (нет
+// рейса), становится мёртвым письмом outbox и не задерживает ретрансляцию
+// остальных уведомлений; ретранслятор не держит транзакцию во время
+// публикации и учитывает мёртвые письма в отчёте.
+func TestOutboxPoisonDeadLetterStream20(t *testing.T) {
+	fleet := pastFleet(1, 0)
+	e := newEnv(t, fleet)
+	if _, err := e.pool.Exec(context.Background(), `INSERT INTO outbox (topic, payload) VALUES ('trip.revised', '{"kind":"trip.revised","tenant_id":"t1","version":1}')`); err != nil {
+		t.Fatal(err)
+	}
+	w := e.start(hooks{}, nil)
+	e.publish(tracks(fleet, []int{0}), time.Now().UTC())
+	e.waitIdle(60 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
+	for e.count("SELECT count(*) FROM outbox WHERE dead_at IS NOT NULL") == 0 && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err := w.stop(t); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.count("SELECT count(*) FROM outbox WHERE dead_at IS NOT NULL AND last_error LIKE '%no trip%'"); n != 1 {
+		t.Fatalf("outbox dead letters = %d, want the message without a trip", n)
+	}
+	if n := e.count("SELECT count(*) FROM outbox WHERE published_at IS NULL AND dead_at IS NULL"); n != 0 {
+		t.Fatalf("outbox rows left unpublished behind the poison message: %d", n)
+	}
+	if n := e.count("SELECT count(*) FROM outbox WHERE published_at IS NOT NULL"); n == 0 {
+		t.Fatal("no revision notification was published")
+	}
+	if got := w.w.stats.snapshot(time.Now(), 0).RelayDead; got != 1 {
+		t.Fatalf("relay dead letters in the report = %d, want 1", got)
+	}
+}
+
+// TestPolicyRegistryRefusesChangedSettingsStream05 проверяет stream-05:
+// рабочий процесс с теми же идентификатором и версией политики, но другим
+// порогом схода, не запускается (errConfig), с новой версией -
+// запускается; срок хранения мёртвых писем следует настройке хранилища.
+func TestPolicyRegistryRefusesChangedSettingsStream05(t *testing.T) {
+	e := newEnv(t, pastFleet(1, 0))
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := defaultConfig()
+	pol, err := buildPolicy(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := registerPolicy(ctx, e.st, pol, logger); err != nil {
+		t.Fatal(err)
+	}
+	if err := registerPolicy(ctx, e.st, pol, logger); err != nil {
+		t.Fatalf("restart with the same settings: %v", err)
+	}
+	cfg.ThresholdM = 150
+	changed, err := buildPolicy(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := registerPolicy(ctx, e.st, changed, logger); !errors.Is(err, errConfig) || !errors.Is(err, ports.ErrPolicyConflict) {
+		t.Fatalf("restart with -threshold 150 under version 1 = %v, want errConfig and ErrPolicyConflict", err)
+	}
+	cfg.PolicyVersion = 2
+	if next, err := buildPolicy(cfg); err != nil || registerPolicy(ctx, e.st, next, logger) != nil {
+		t.Fatalf("restart with -policy-version 2 must start: %v", err)
+	}
+	topo, err := retainedTopology(ctx, cfg, e.st, logger)
+	if err != nil || topo.DeadMaxAge != 365*24*time.Hour {
+		t.Fatalf("default dead letter age = %v, %v", topo.DeadMaxAge, err)
+	}
+	if _, err := e.st.SetRetention(ctx, 0, "engineer"); err != nil {
+		t.Fatal(err)
+	}
+	if topo, err := retainedTopology(ctx, cfg, e.st, logger); err != nil || topo.DeadMaxAge != 0 {
+		t.Fatalf("dead letter age without retention limit = %v, %v", topo.DeadMaxAge, err)
 	}
 }

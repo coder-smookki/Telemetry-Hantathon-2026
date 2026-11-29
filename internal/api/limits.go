@@ -93,14 +93,23 @@ func keySlot(k Key) string {
 	return k.TenantID + "\x00" + k.Name
 }
 
+// scopeLabel возвращает описание предела scope для сообщения: «для этого
+// ключа» или «у этого арендатора».
+func scopeLabel(scope string) string {
+	if scope == scopeTenant {
+		return "у этого арендатора"
+	}
+	return "для этого ключа"
+}
+
 // writeBusy отвечает на запрос сверх предела одновременной работы: предел
 // ключа или арендатора - 429 RATE_LIMITED, предел сервиса - 503 с кодом
 // code; оба ответа с Retry-After.
 func writeBusy(w http.ResponseWriter, scope, code, what string) {
 	w.Header().Set("Retry-After", strconv.Itoa(1))
 	if scope == scopeTotal {
-		writeError(w, http.StatusServiceUnavailable, code, "too many "+what+" in progress on the service, retry later")
+		writeError(w, http.StatusServiceUnavailable, code, "слишком много "+what+" в обработке на сервисе, повторите позже")
 		return
 	}
-	writeError(w, http.StatusTooManyRequests, CodeRateLimited, "too many "+what+" in progress for this "+scope+", retry later")
+	writeError(w, http.StatusTooManyRequests, CodeRateLimited, "слишком много "+what+" в обработке "+scopeLabel(scope)+", повторите позже")
 }

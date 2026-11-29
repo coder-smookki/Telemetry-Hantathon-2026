@@ -43,12 +43,12 @@ func (s *server) handleReview(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	device := q.Get("device_id")
 	if device != "" && !validID(device) {
-		writeError(w, http.StatusBadRequest, CodeInvalidParameter, "device_id must be 1-128 characters of [A-Za-z0-9._:-]")
+		writeError(w, http.StatusBadRequest, CodeInvalidParameter, "device_id: от 1 до 128 символов из [A-Za-z0-9._:-]")
 		return
 	}
 	outcome := strings.TrimSpace(q.Get("outcome"))
 	if outcome != "" && !slices.Contains(reviewOutcomes, outcome) {
-		writeError(w, http.StatusBadRequest, CodeInvalidParameter, "outcome must be one of "+strings.Join(reviewOutcomes, ", "))
+		writeError(w, http.StatusBadRequest, CodeInvalidParameter, "outcome: одно из "+strings.Join(reviewOutcomes, ", "))
 		return
 	}
 	limit, rerr := parseLimit(q.Get("limit"), s.opts.DefaultPageSize, s.opts.MaxPageSize)
@@ -96,14 +96,14 @@ func decodeReviewCursor(raw, device, outcome string) (int, *requestError) {
 	}
 	b, err := base64.RawURLEncoding.DecodeString(raw)
 	if err != nil {
-		return 0, badRequest(CodeInvalidCursor, "cursor is malformed")
+		return 0, badRequest(CodeInvalidCursor, "курсор повреждён")
 	}
 	var c reviewCursor
 	if err := json.Unmarshal(b, &c); err != nil || c.Offset < 0 {
-		return 0, badRequest(CodeInvalidCursor, "cursor is malformed")
+		return 0, badRequest(CodeInvalidCursor, "курсор повреждён")
 	}
 	if c.DeviceID != device || c.Outcome != outcome {
-		return 0, badRequest(CodeInvalidCursor, "cursor was issued for another filter")
+		return 0, badRequest(CodeInvalidCursor, "курсор выдан для другого фильтра")
 	}
 	return c.Offset, nil
 }

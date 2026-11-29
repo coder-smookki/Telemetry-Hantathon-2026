@@ -13,18 +13,18 @@ import (
 const insertObservationSQL = `
 INSERT INTO observations (tenant_id, source_id, device_id, event_id, event_id_kind, source_seq,
     device_time_raw, event_time, received_at, ingest_offset, geom, speed_mps, bearing_deg, altitude_m,
-    accuracy_m, flags, quality_version, raw_ref, source_kind, odometer_m)
+    accuracy_m, flags, quality_version, raw_ref, source_kind, odometer_m, source_event_id)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
     CASE WHEN $10::bigint > 0 THEN $10::bigint ELSE nextval('ingest_offset_seq') END,
     CASE WHEN $11::float8 IS NULL OR $12::float8 IS NULL THEN NULL
          ELSE ST_SetSRID(ST_MakePoint($12::float8, $11::float8), 4326) END,
-    $13, $14, $15, $16, $17, $18, $19, $20, $21)
+    $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
 ON CONFLICT (tenant_id, source_id, event_id) DO NOTHING`
 
 const selectObservationsSQL = `
 SELECT tenant_id, source_id, device_id, event_id, event_id_kind, source_seq, device_time_raw, event_time,
     received_at, ingest_offset, ST_Y(geom), ST_X(geom), speed_mps, bearing_deg, altitude_m, accuracy_m,
-    flags, quality_version, raw_ref, source_kind, odometer_m
+    flags, quality_version, raw_ref, source_kind, odometer_m, source_event_id
 FROM observations
 WHERE tenant_id = $1 AND device_id = $2 AND event_time >= $3 AND event_time <= $4
 ORDER BY event_time, source_seq NULLS LAST, event_id, source_id`
@@ -89,8 +89,9 @@ func (s *Store) Range(ctx context.Context, tenantID, deviceID string, from, to t
 // observationArgs возвращает параметры insertObservationSQL для наблюдения
 // o: необязательные поля (в том числе пробег по одометру) передаются как
 // NULL, координата - как широта и долгота в градусах, признаки качества -
-// как text[] (пустой массив без признаков), вид источника - как есть
-// (пусто - ГЛОНАСС/GPS).
+// как text[] (пустой массив без признаков), вид источника и исходный
+// event_id источника - как есть (пусто - ГЛОНАСС/GPS и идентификатор
+// источника).
 func observationArgs(o domain.Observation) []any {
 	var lat, lon *float64
 	if o.Pos != nil {
@@ -105,7 +106,7 @@ func observationArgs(o domain.Observation) []any {
 		o.TenantID, o.SourceID, o.DeviceID, o.EventID, string(o.EventIDKind), o.SourceSeq,
 		o.DeviceTimeRaw, nullTime(o.EventTime), o.ReceivedAt.UTC(), o.IngestOffset, lat, lon,
 		o.SpeedMps, o.BearingDeg, o.AltitudeM, o.AccuracyM, flags, o.QualityVersion, o.RawRef,
-		o.SourceKind, o.OdometerM,
+		o.SourceKind, o.OdometerM, o.SourceEventID,
 	}
 }
 
@@ -123,7 +124,8 @@ func scanObservation(row pgx.CollectableRow) (domain.Observation, error) {
 	)
 	if err := row.Scan(&o.TenantID, &o.SourceID, &o.DeviceID, &o.EventID, &kind, &o.SourceSeq,
 		&o.DeviceTimeRaw, &eventTime, &receivedAt, &o.IngestOffset, &lat, &lon, &o.SpeedMps,
-		&o.BearingDeg, &o.AltitudeM, &o.AccuracyM, &flags, &o.QualityVersion, &o.RawRef, &o.SourceKind, &o.OdometerM); err != nil {
+		&o.BearingDeg, &o.AltitudeM, &o.AccuracyM, &flags, &o.QualityVersion, &o.RawRef, &o.SourceKind, &o.OdometerM,
+		&o.SourceEventID); err != nil {
 		return domain.Observation{}, err
 	}
 	o.EventIDKind = domain.EventIDKind(kind)

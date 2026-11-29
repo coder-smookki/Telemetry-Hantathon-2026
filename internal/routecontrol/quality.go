@@ -14,12 +14,15 @@ import (
 const excursionMaxS = 120.0
 
 // qualityKind - вид события качества GPS: тип, часть идентификатора,
-// признак наблюдения и пояснение.
+// признак наблюдения, пояснение и признак краткого списка доказательств
+// (sparse: только первое и последнее наблюдение эпизода - для признаков,
+// которые относятся ко всему потоку устройства, например смещения часов).
 type qualityKind struct {
-	typ  domain.EventType
-	slug string
-	has  func(o domain.Observation) bool
-	note string
+	typ    domain.EventType
+	slug   string
+	has    func(o domain.Observation) bool
+	note   string
+	sparse bool
 }
 
 // excursionSpikes возвращает индексы точек отлётов, которые физически
@@ -90,7 +93,10 @@ type qualityMarks struct {
 // возвратом), грубая ошибка положения, невалидные координаты, невалидная и
 // подозрительная скорость, точка в зоне помех или групповой подмены
 // ГЛОНАСС/GPS, альтернативная точка с недостаточной точностью или с кругом
-// погрешности, пересекающим порог схода. Эпизод -
+// погрешности, пересекающим порог схода, и признаки волны 5: заморозка
+// позиции, повтор буфера, участок телепорта, переставленные оси, формат
+// ddmm, смещение часов и подозрительные единицы скорости (у двух последних
+// в доказательствах только первое и последнее наблюдение эпизода). Эпизод -
 // наблюдения с нарушением, между которыми не больше mergeS секунд
 // (чередование выбросов с нормальными точками даёт одно событие);
 // доказательства - только наблюдения с нарушением. Границы события -
@@ -101,19 +107,33 @@ func qualityEvents(tripID string, line *geo.Polyline, window []domain.Observatio
 	kinds := []qualityKind{
 		{domain.EventPositionSpike, "spike", func(o domain.Observation) bool {
 			return o.HasFlag(domain.FlagPositionSpike) || excursion[o.EventID]
-		}, ""},
-		{domain.EventGrossPosition, "gross", func(o domain.Observation) bool { return m.gross[o.EventID] }, "дальше предела грубой ошибки от трассы"},
+		}, "", false},
+		{domain.EventGrossPosition, "gross", func(o domain.Observation) bool { return m.gross[o.EventID] }, "дальше предела грубой ошибки от трассы", false},
 		{domain.EventGNSSInterference, "zone", func(o domain.Observation) bool { return m.zoned[o.EventID] == domain.ReasonGNSSInterference },
-			"точка в зоне помех ГЛОНАСС/GPS не используется как доказательство"},
+			"точка в зоне помех ГЛОНАСС/GPS не используется как доказательство", false},
 		{domain.EventGNSSInterference, "spoof", func(o domain.Observation) bool { return m.zoned[o.EventID] == domain.ReasonGNSSGroupSpoof },
-			"точка в зоне групповой подмены ГЛОНАСС/GPS не используется как доказательство"},
+			"точка в зоне групповой подмены ГЛОНАСС/GPS не используется как доказательство", false},
 		{domain.EventLowAccuracy, "accuracy", func(o domain.Observation) bool { return m.imprecise[o.EventID] },
-			"точность альтернативного источника не передана или хуже предела, точка не используется"},
+			"точность альтернативного источника не передана или хуже предела, точка не используется", false},
 		{domain.EventLowAccuracy, "ambiguous", func(o domain.Observation) bool { return m.ambiguous[o.EventID] },
-			"круг погрешности альтернативной точки пересекает порог схода: точка не доказывает ни сход, ни движение по трассе"},
-		{domain.EventCoordInvalid, "coord", func(o domain.Observation) bool { return o.HasFlag(domain.FlagCoordInvalid) }, "невалидные координаты"},
-		{domain.EventSpeedInvalid, "speed", func(o domain.Observation) bool { return o.HasFlag(domain.FlagSpeedInvalid) }, "невалидная скорость, координаты используются"},
-		{domain.EventSpeedSuspect, "speed-suspect", func(o domain.Observation) bool { return o.HasFlag(domain.FlagSpeedSuspect) }, "скорость выше правдоподобной для автобуса"},
+			"круг погрешности альтернативной точки пересекает порог схода: точка не доказывает ни сход, ни движение по трассе", false},
+		{domain.EventCoordInvalid, "coord", func(o domain.Observation) bool { return o.HasFlag(domain.FlagCoordInvalid) }, "невалидные координаты", false},
+		{domain.EventSpeedInvalid, "speed", func(o domain.Observation) bool { return o.HasFlag(domain.FlagSpeedInvalid) }, "невалидная скорость, координаты используются", false},
+		{domain.EventSpeedSuspect, "speed-suspect", func(o domain.Observation) bool { return o.HasFlag(domain.FlagSpeedSuspect) }, "скорость выше правдоподобной для автобуса", false},
+		{domain.EventFrozenPosition, "frozen", func(o domain.Observation) bool { return o.HasFlag(domain.FlagFrozenPosition) },
+			"позиция заморожена: координаты не менялись, пока ТС двигалось; точки не доказательство, интервал - разрыв наблюдений", false},
+		{domain.EventBufferReplay, "replay", func(o domain.Observation) bool { return o.HasFlag(domain.FlagBufferReplay) },
+			"повтор буфера: координаты совпадают с более ранним участком трека при новых метках времени; точки не доказательство", false},
+		{domain.EventTeleportRun, "teleport", func(o domain.Observation) bool { return o.HasFlag(domain.FlagGNSSSpoofSuspected) },
+			"участок телепорта: вход и выход быстрее физически возможного, похоже на подмену ГЛОНАСС/GPS; точки не доказательство", false},
+		{domain.EventAxisSwapped, "axes", func(o domain.Observation) bool { return o.HasFlag(domain.FlagAxisSwapped) },
+			"широта и долгота источника переставлены: координаты не доказательство до исправления настройки источника", false},
+		{domain.EventCoordInvalid, "coord-format", func(o domain.Observation) bool { return o.HasFlag(domain.FlagCoordFormatSuspect) },
+			"координаты похожи на запись градусов и минут (ddmm.mmmm) вместо градусов: не доказательство до исправления настройки источника", false},
+		{domain.EventClockSkew, "clock", func(o domain.Observation) bool { return o.HasFlag(domain.FlagClockSkew) },
+			"часы устройства смещены относительно времени приёма: точки используются, время измерения - как прислано", true},
+		{domain.EventSpeedUnitsSuspect, "speed-units", func(o domain.Observation) bool { return o.HasFlag(domain.FlagSpeedUnitsSuspect) },
+			"скорость похожа на другие единицы измерения: координаты используются, скорость - нет", true},
 	}
 	var out []domain.Event
 	for _, k := range kinds {
@@ -166,7 +186,13 @@ func qualityEvent(tripID string, line *geo.Polyline, window []domain.Observation
 		if !k.has(o) {
 			continue
 		}
-		ev.Evidence = append(ev.Evidence, o.EventID)
+		if !k.sparse || len(ev.Evidence) == 0 {
+			ev.Evidence = append(ev.Evidence, o.EventID)
+		} else if len(ev.Evidence) == 1 {
+			ev.Evidence = append(ev.Evidence, o.EventID)
+		} else {
+			ev.Evidence[1] = o.EventID
+		}
 		fast = fast || excursion[o.EventID]
 		if o.Pos != nil && (k.typ == domain.EventPositionSpike || k.typ == domain.EventGrossPosition) {
 			ev.MaxDistanceM = math.Max(ev.MaxDistanceM, line.Locate(*o.Pos).DistanceM)

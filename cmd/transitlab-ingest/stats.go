@@ -101,6 +101,7 @@ type stats struct {
 	Drain     workStats `json:"drain"`
 	Relayed   int64     `json:"relayed"`
 	RelayErrs int64     `json:"relay_errors"`
+	RelayDead int64     `json:"relay_dead_letters"`
 	Advanced  int64     `json:"advance_revised"`
 	Errors    int64     `json:"errors"`
 }
@@ -182,10 +183,11 @@ type laneSummary struct {
 	IngestMs     map[string]float64 `json:"ingest_ms"`
 }
 
-// summary - отчёт рейса работы: время, полосы, общие счётчики и
+// summary - отчёт рейса работы: время, полосы, общие счётчики,
 // невыполненная долговременная работа пересчёта (число строк и возраст
-// самой старой в секундах): растущий возраст означает, что пересчёт не
-// успевает или зависает.
+// самой старой в секундах; растущий возраст означает, что пересчёт не
+// успевает или зависает) и очередь outbox (ждущие публикации сообщения,
+// возраст самого старого и мёртвые письма, stream-20).
 type summary struct {
 	StartedAt      time.Time                `json:"started_at"`
 	WrittenAt      time.Time                `json:"written_at"`
@@ -194,6 +196,10 @@ type summary struct {
 	Drain          workStats                `json:"drain"`
 	Relayed        int64                    `json:"relayed"`
 	RelayErrs      int64                    `json:"relay_errors"`
+	RelayDead      int64                    `json:"relay_dead_letters"`
+	OutboxPending  int64                    `json:"outbox_pending"`
+	OutboxOldestS  float64                  `json:"outbox_oldest_s"`
+	OutboxDead     int64                    `json:"outbox_dead_letters"`
 	Advanced       int64                    `json:"advance_revised"`
 	Errors         int64                    `json:"errors"`
 	EngineDrop     int64                    `json:"engine_dropped_notifications"`
@@ -213,7 +219,7 @@ type laneCopy struct {
 func (s *stats) snapshot(now time.Time, engineDrop int64) summary {
 	s.mu.Lock()
 	out := summary{StartedAt: s.started, WrittenAt: now, Lanes: map[bus.Lane]laneSummary{}, Recovery: s.Recovery, Drain: s.Drain,
-		Relayed: s.Relayed, RelayErrs: s.RelayErrs, Advanced: s.Advanced, Errors: s.Errors, EngineDrop: engineDrop}
+		Relayed: s.Relayed, RelayErrs: s.RelayErrs, RelayDead: s.RelayDead, Advanced: s.Advanced, Errors: s.Errors, EngineDrop: engineDrop}
 	copies := map[bus.Lane]laneCopy{}
 	for lane, l := range s.lanes {
 		copies[lane] = laneCopy{

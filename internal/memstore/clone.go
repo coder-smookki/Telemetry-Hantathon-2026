@@ -24,14 +24,16 @@ func CloneObservation(o domain.Observation) domain.Observation {
 
 // CloneVerdict возвращает глубокую копию вердикта, включая причины
 // критериев, посещения остановок, нарушения, доказательные события
-// (разрывы наблюдений, стоянки, события качества ГЛОНАСС/GPS) и ручное
-// решение диспетчера.
+// (разрывы наблюдений, стоянки, события качества ГЛОНАСС/GPS), ручное
+// решение диспетчера с его охватом и события состояния «нужно повторное
+// решение» (карты копируются, а не разделяются).
 func CloneVerdict(v domain.Verdict) domain.Verdict {
 	v.Supersedes = clonePtr(v.Supersedes)
 	if v.Manual != nil {
-		m := *v.Manual
+		m := CloneDecision(*v.Manual)
 		v.Manual = &m
 	}
+	v.NeedsDecision.Events = CloneScope(v.NeedsDecision.Events)
 	v.ReasonCodes = cloneStrings(v.ReasonCodes)
 	v.A.Reasons = cloneStrings(v.A.Reasons)
 	v.B.Reasons = cloneStrings(v.B.Reasons)
@@ -48,6 +50,26 @@ func CloneVerdict(v domain.Verdict) domain.Verdict {
 	v.Dwells = CloneEvents(v.Dwells)
 	v.QualityEvents = CloneEvents(v.QualityEvents)
 	return v
+}
+
+// CloneDecision возвращает копию ручного решения, охват которой не
+// разделяется с исходным значением.
+func CloneDecision(m domain.ManualDecision) domain.ManualDecision {
+	m.Scope = CloneScope(m.Scope)
+	return m
+}
+
+// CloneScope возвращает копию множества событий; nil остаётся nil, пустое
+// множество - пустым.
+func CloneScope(s domain.EventScope) domain.EventScope {
+	if s == nil {
+		return nil
+	}
+	out := make(domain.EventScope, len(s))
+	for k, v := range s {
+		out[k] = v
+	}
+	return out
 }
 
 // CloneEvents возвращает глубокую копию списка событий; nil остаётся nil,

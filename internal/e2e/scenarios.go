@@ -3,6 +3,7 @@ package e2e
 import (
 	"fmt"
 	"sort"
+	"time"
 
 	"transitlab/internal/domain"
 	"transitlab/internal/sim"
@@ -79,4 +80,55 @@ func BuiltinPlan(vehicles, roundTrips int) (domain.Plan, error) {
 	cfg := sim.DefaultScenario().Builtin
 	cfg.Vehicles, cfg.RoundTrips = vehicles, roundTrips
 	return sim.NewBuiltinPlan(cfg)
+}
+
+// RecentPlan возвращает встроенный план cfg, поставленный относительно
+// момента now: последний рейс оканчивается за graceS секунд (допуск
+// завершения политики) и ещё 10 минут до now, все рейсы относятся к одной
+// дате обслуживания, а сутки обслуживания (Plan.ServiceDayStartS) начинаются
+// за час до первого рейса (не раньше полуночи UTC). Так сквозная проверка с
+// часами сервера идёт в окне автоматического пересчёта (решение заказчика 2:
+// после конца суток наряда данные ждут пересчёта человеком), а время
+// измерения точек не старше горизонта исправлений. Ошибка - план не строится.
+func RecentPlan(cfg sim.BuiltinPlan, now time.Time, graceS int) (domain.Plan, error) {
+	probe, err := sim.NewBuiltinPlan(cfg)
+	if err != nil {
+		return domain.Plan{}, err
+	}
+	if len(probe.Trips) == 0 {
+		return probe, nil
+	}
+	first, last := probe.Trips[0].PlannedStart, probe.Trips[0].PlannedEnd
+	for _, t := range probe.Trips {
+		if t.PlannedStart.Before(first) {
+			first = t.PlannedStart
+		}
+		if t.PlannedEnd.After(last) {
+			last = t.PlannedEnd
+		}
+	}
+	end := now.UTC().Add(-time.Duration(graceS)*time.Second - 10*time.Minute).Truncate(time.Minute)
+	cfg.Start = cfg.Start.Add(end.Sub(last))
+	p, err := sim.NewBuiltinPlan(cfg)
+	if err != nil {
+		return domain.Plan{}, err
+	}
+	firstStart := p.Trips[0].PlannedStart
+	for _, t := range p.Trips {
+		if t.PlannedStart.Before(firstStart) {
+			firstStart = t.PlannedStart
+		}
+	}
+	firstStart = firstStart.UTC()
+	midnight := time.Date(firstStart.Year(), firstStart.Month(), firstStart.Day(), 0, 0, 0, 0, time.UTC)
+	dayStart := firstStart.Truncate(time.Hour).Add(-time.Hour)
+	if dayStart.Before(midnight) {
+		dayStart = midnight
+	}
+	p.ServiceDayStartS = int(dayStart.Sub(midnight).Seconds())
+	p.ServiceDate = midnight.Format(time.DateOnly)
+	for i := range p.Trips {
+		p.Trips[i].ServiceDate = p.ServiceDate
+	}
+	return p, nil
 }
