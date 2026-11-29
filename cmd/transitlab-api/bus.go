@@ -104,6 +104,7 @@ var (
 	_ ports.ReEvaluator       = busEngine{}
 	_ ports.AlertSource       = busEngine{}
 	_ ports.ClockOffsetReader = busEngine{}
+	_ ports.DecisionRevoker   = busEngine{}
 )
 
 // Pattern передаёт чтение варианта маршрута ядру чтения (план общий).
@@ -172,6 +173,16 @@ func (b busEngine) Alerts(context.Context, string, ports.AlertQuery) ([]ports.Al
 // AckAlert не выполняется в режиме брокера и возвращает errBusWorkerState.
 func (b busEngine) AckAlert(context.Context, string, string, ports.Actor) (ports.Alert, error) {
 	return ports.Alert{}, errBusWorkerState
+}
+
+// RevokeDecisionAt передаёт отмену ручного решения с проверкой ревизии
+// ядру чтения: решение и его отмена в режиме брокера выполняются, как
+// Decide и RevokeDecision, через compare-and-swap цепочки ревизий.
+func (b busEngine) RevokeDecisionAt(ctx context.Context, tenantID, tripID string, expected int, actor ports.Actor) (domain.Verdict, error) {
+	if r, ok := b.Engine.(ports.DecisionRevoker); ok {
+		return r.RevokeDecisionAt(ctx, tenantID, tripID, expected, actor)
+	}
+	return domain.Verdict{}, errBusCapability
 }
 
 // ClockOffset не выполняется в режиме брокера и возвращает

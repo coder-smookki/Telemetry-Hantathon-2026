@@ -79,6 +79,81 @@ func (e *Engine) ensureAssignments(ctx context.Context) error {
 	return e.rebuildAssignments(ctx)
 }
 
+// seedApplied один раз после запуска процесса восстанавливает по
+// хранилищу ревизий записи наряда, которые применил пересчёт человека
+// (подмена ТС после окончания рейса, решение заказчика 4): для каждого
+// рейса, к которому относится запись из list, назначение последней ревизии
+// (AssignmentID) записывается в e.applied, если его там нет. Без этого
+// таблица назначения после перезапуска снова отдавала бы наблюдения рейса
+// плановому ТС, а поздние данные заменяющего ТС уходили бы в разбор
+// (R5-02). Вызывается под e.asgMu.
+func (e *Engine) seedApplied(ctx context.Context, list []domain.VehicleAssignment) error {
+	if e.seeded {
+		return nil
+	}
+	targets := map[string]bool{}
+	for _, a := range list {
+		if t, ok := e.trips[a.TripID]; ok && appliesTo(a, t, e.dates[t.TripID]) {
+			targets[t.TripID] = true
+		}
+		for _, id := range e.blocks[a.BlockID] {
+			if a.BlockID != "" && appliesTo(a, e.trips[id], e.dates[id]) {
+				targets[id] = true
+			}
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(targets)) {
+		e.mu.Lock()
+		_, known := e.applied[id]
+		e.mu.Unlock()
+		if known {
+			continue
+		}
+		v, had, err := e.revs.Latest(ctx, e.tenant, id)
+		if err != nil {
+			return err
+		}
+		if had && v.AssignmentID != "" {
+			e.mu.Lock()
+			if _, known := e.applied[id]; !known {
+				e.applied[id] = v.AssignmentID
+			}
+			e.mu.Unlock()
+		}
+	}
+	e.seeded = true
+	return nil
+}
+
+// appliesTo сообщает, относится ли запись наряда a к рейсу t с датой
+// обслуживания date: та же дата, запись рейса или его выхода, вступает в
+// силу не позже планового окончания рейса.
+func appliesTo(a domain.VehicleAssignment, t domain.TripInstance, date string) bool {
+	if a.ServiceDate != date || !(a.TripID == t.TripID || (a.BlockID != "" && a.BlockID == t.BlockID)) {
+		return false
+	}
+	return a.EffectiveFrom.IsZero() || !a.EffectiveFrom.After(t.PlannedEnd)
+}
+
+// lateAssignment возвращает последнюю применимую к рейсу t запись наряда из
+// list (по времени записи), если она записана после окончания рейса
+// (PlannedEnd + FinalizeGraceS) и последняя ревизия latest её не применила:
+// такая подмена ждёт пересчёта по действию человека (ASSIGNMENT_AFTER_TRIP,
+// решение заказчика 4); false - такой записи нет.
+func (e *Engine) lateAssignment(t domain.TripInstance, list []domain.VehicleAssignment, latest domain.Verdict) (domain.VehicleAssignment, bool) {
+	date := e.dates[t.TripID]
+	var newest *domain.VehicleAssignment
+	for i := range list {
+		if appliesTo(list[i], t, date) {
+			newest = &list[i]
+		}
+	}
+	if newest == nil || newest.ID == latest.AssignmentID || newest.CreatedAt.Before(t.PlannedEnd.Add(e.grace)) {
+		return domain.VehicleAssignment{}, false
+	}
+	return *newest, true
+}
+
 // rebuildAssignments строит таблицу назначения по плану и наряду: у рейса
 // с назначением ТС (последняя по времени записи применимая запись наряда,
 // записанная до окончания рейса или применённая пересчётом человека)
@@ -100,6 +175,9 @@ func (e *Engine) rebuildAssignments(ctx context.Context) error {
 		st.loaded = true
 		e.current.Store(st)
 		return nil
+	}
+	if err := e.seedApplied(ctx, list); err != nil {
+		return err
 	}
 	st := &assignState{device: map[string]string{}, vehicle: map[string]string{}, assignment: map[string]string{}, loaded: true, any: true}
 	plan := e.plan
@@ -141,10 +219,7 @@ func (e *Engine) pickVehicle(t domain.TripInstance, list []domain.VehicleAssignm
 	var pick *domain.VehicleAssignment
 	for i := range list {
 		a := &list[i]
-		if a.ServiceDate != date || !(a.TripID == t.TripID || (a.BlockID != "" && a.BlockID == t.BlockID)) {
-			continue
-		}
-		if !a.EffectiveFrom.IsZero() && a.EffectiveFrom.After(t.PlannedEnd) {
+		if !appliesTo(*a, t, date) {
 			continue
 		}
 		if full || a.CreatedAt.Before(finishAt) || (had && a.ID == latest.AssignmentID) {

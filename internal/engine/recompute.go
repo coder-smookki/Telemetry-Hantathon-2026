@@ -185,15 +185,23 @@ func retryable(err error) bool {
 // переоценка инженера (бэклог 1); автоматический пересчёт читает только
 // данные, принятые в окне автоматического пересчёта или уже учтённые
 // последней ревизией, а пересчёт человеком (full) - всю историю (решение
-// заказчика 2). Ручное решение последней ревизии накладывается на новый
-// автоматический расчёт (withManual): итог остаётся решением диспетчера,
-// смена автоматического итога видна в AutoResult, а нарушения вне охвата
-// решения или другой автоматический итог поднимают NeedsDecision (решение
-// заказчика 3). Первая ревизия не создаётся по отметке только из запаса
-// окна, а также по отметке без своих данных (пересчёт по запросу, зона
-// помех) у незавершённого рейса без наблюдений. Возвращает последнюю
-// ревизию, признак создания новой и уведомления (trip.revised со
-// значимостью и оповещения).
+// заказчика 2). Автоматический пересчёт (без исполнителя-человека)
+// окончательного вердикта после окна автоматического пересчёта
+// (восстановление при запуске, пересчёт работы рабочего процесса шины)
+// меняет его только по доказательствам окна, которые ревизия ещё не учла
+// (newAutoEvidence: наблюдения и посещения маяков с номером сохранения
+// больше учтённого, запись наряда до окончания рейса): изменения, которые
+// человек внёс после окна и правила этапа к рейсу не применили (зона помех
+// диспетчера после горизонта исправлений, новый план), автоматически в
+// окончательный вердикт не попадают. Ручное решение последней ревизии
+// накладывается на новый автоматический расчёт (withManual): итог остаётся
+// решением диспетчера, смена автоматического итога видна в AutoResult, а
+// нарушения вне охвата решения или другой автоматический итог поднимают
+// NeedsDecision (решение заказчика 3). Первая ревизия не создаётся по
+// отметке только из запаса окна, а также по отметке без своих данных
+// (пересчёт по запросу, зона помех) у незавершённого рейса без
+// наблюдений. Возвращает последнюю ревизию, признак создания новой и
+// уведомления (trip.revised со значимостью и оповещения).
 func (e *Engine) recompute(ctx context.Context, tripID string, mark dirtyMark) (domain.Verdict, bool, []ports.Notification, error) {
 	lk := e.tripLock(tripID)
 	lk.Lock()
@@ -224,8 +232,12 @@ func (e *Engine) recompute(ctx context.Context, tripID string, mark dirtyMark) (
 			e.holdPending(tripID, in.held)
 		}
 		now := e.clock().UTC()
+		if final && !mark.full && mark.person == "" && e.stageAt(tripID, now) != domain.RecomputeAuto && !newAutoEvidence(in, latest) {
+			return latest, false, nil, nil
+		}
 		v := e.evaluate(trip, in, finished, now)
 		v.InputMaxOffset = max(in.maxOffset, latest.InputMaxOffset)
+		v.BeaconMaxOffset = max(in.beaconMax, latest.BeaconMaxOffset)
 		if mark.person != "" {
 			v.Actor = mark.person
 		}
@@ -262,6 +274,16 @@ func (e *Engine) recompute(ctx context.Context, tripID string, mark dirtyMark) (
 		return saved, true, notes, nil
 	}
 	return domain.Verdict{}, false, nil, lastErr
+}
+
+// newAutoEvidence сообщает, что автоматический набор входа in несёт
+// доказательства, которые последняя ревизия latest ещё не учла: наблюдение
+// или посещение маяка с номером сохранения больше учтённого
+// (InputMaxOffset, BeaconMaxOffset) - его приняли в окне автоматического
+// пересчёта, а ревизию по нему не записали (сбой до записи), - или другая
+// запись наряда, выбранная по правилу времени записи (решение заказчика 4).
+func newAutoEvidence(in tripInput, latest domain.Verdict) bool {
+	return in.maxOffset > latest.InputMaxOffset || in.beaconMax > latest.BeaconMaxOffset || in.asgID != latest.AssignmentID
 }
 
 // finishedOrFinal сообщает, завершён ли рейс tripID: по отметке Advance в
@@ -331,7 +353,8 @@ func needsDecision(latest, v domain.Verdict, now time.Time) domain.NeedsDecision
 // помех ГЛОНАСС/GPS, пересекающие окно рейса, отпечаток наблюдений рейса
 // (domain.ObservationDigest по сохранённым копиям до фильтра; пусто, если
 // отпечаток не вычисляется), наибольший IngestOffset прочитанной истории
-// устройства и данные рейса, не учтённые автоматическим пересчётом (held).
+// устройства, наибольший IngestOffset прочитанных посещений маяков
+// (beaconMax) и данные рейса, не учтённые автоматическим пересчётом (held).
 // unassigned - у рейса нет единственного устройства (ТС не назначено по
 // наряду или плану, или рейс заявлен несколькими устройствами по
 // вариантам, бэклог 3): наблюдений нет, критерий C не определяется.
@@ -345,6 +368,7 @@ type tripInput struct {
 	zones      []domain.InterferenceZone
 	digest     string
 	maxOffset  int64
+	beaconMax  int64
 	held       domain.PendingData
 	unassigned bool
 }
@@ -359,7 +383,10 @@ type tripInput struct {
 // читаются только наблюдения, принятые до конца окна автоматического
 // пересчёта или уже учтённые последней ревизией latest (IngestOffset не
 // больше её InputMaxOffset), и посещения маяков, принятые до конца окна или
-// до её оценки; остальные данные рейса возвращаются в held. До
+// уже учтённые ею (IngestOffset посещения не больше её BeaconMaxOffset:
+// ручное решение, его отмена и переоценка копируют этот номер, поэтому они
+// не делают ожидающие посещения учтёнными); остальные данные рейса
+// возвращаются в held. До
 // кинематического фильтра по прочитанной истории оценивается смещение часов
 // устройства (telemetry.EstimateClockOffset, telemetry-01): устойчивое
 // опережение 60-600 с (CLOCK_SKEW) применяется сразу - точки остаются
@@ -419,8 +446,9 @@ func (e *Engine) inputs(ctx context.Context, tripID string, latest domain.Verdic
 			return tripInput{}, err
 		}
 		for _, v := range beacons {
-			if full || v.ReceivedAt.Before(until) || (had && !v.ReceivedAt.After(latest.EvaluatedAt)) {
+			if full || v.ReceivedAt.Before(until) || (had && v.IngestOffset > 0 && v.IngestOffset <= latest.BeaconMaxOffset) {
 				in.beacons = append(in.beacons, v)
+				in.beaconMax = max(in.beaconMax, v.IngestOffset)
 				continue
 			}
 			stage := e.stageAt(tripID, v.ReceivedAt)

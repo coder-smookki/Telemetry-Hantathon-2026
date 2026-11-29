@@ -1159,10 +1159,17 @@ function json(status: number, body: unknown): Response {
   return body === null ? new Response(null, { status: 204 }) : new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 }
 
-/** Функция HTTP-запроса к демо-серверу server. */
+/**
+ * Функция HTTP-запроса к демо-серверу server. Проверки здоровья /healthz и
+ * /readyz, как у transitlab-api, отвечают без ключа доступа: по ним
+ * индикатор связи измеряет задержку демо-сервера внутри браузера.
+ */
 export function demoFetcher(server: DemoServer): Fetcher {
   return (input, init) => {
     const url = new URL(input, 'http://demo.invalid');
+    if (url.pathname === '/healthz' || url.pathname === '/readyz') {
+      return Promise.resolve(json(200, { status: 'ok' }));
+    }
     const headers = new Headers(init?.headers);
     const user = USERS[headers.get('X-API-Key') ?? ''];
     if (!user) {

@@ -1,0 +1,1 @@
+{"role": "dispatcher", "tenant_id": "default", "name": "dispatcher", "permissions": ["advance", "audit", "decide", "read", "self", "summary", "zones"]}

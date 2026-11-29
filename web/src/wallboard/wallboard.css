@@ -68,7 +68,7 @@ html[data-contrast='high'] .wb {
   height: 1.25em !important;
 }
 
-/* Верхняя полоса: логотип, свежесть данных, часы и действия */
+/* Верхняя полоса: логотип, метка демо-данных, задержка до сервера и действия */
 .wb-head {
   flex: none;
   height: var(--wb-head);
@@ -162,36 +162,18 @@ html[data-contrast='high'] .wb {
   background: var(--wb-fail-fill);
 }
 
-.wb-status {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: max(32px, 2.3em);
-  height: max(32px, 2.3em);
-  border-radius: 999px;
-  background: rgb(255 255 255 / 10%);
+.wb-head .conn--dark .conn__pill {
+  min-height: max(32px, 2.3em);
+  padding: 0 0.9em;
+  gap: 0.5em;
+  font-size: 1.05em;
+  font-weight: 600;
 }
 
-.wb-status__dot {
-  width: 0.6em;
-  height: 0.6em;
-  border-radius: 50%;
-}
-
-.wb-status--good .wb-status__dot {
-  background: #00ae98;
-  box-shadow: 0 0 0 0.28em rgb(0 174 152 / 35%);
-}
-
-.wb-status--middling .wb-status__dot {
-  background: var(--wb-unknown);
-  box-shadow: 0 0 0 0.28em rgb(251 171 24 / 35%);
-}
-
-.wb-status--bad .wb-status__dot {
-  background: var(--wb-fail);
-  box-shadow: 0 0 0 0.28em rgb(237 28 36 / 35%);
+/* Панель «Связь с сервером» открывается вправо от индикатора: он стоит у левого края полосы */
+.wb-head .conn__popover {
+  right: auto;
+  left: 0;
 }
 
 .wb-fresh__dot {

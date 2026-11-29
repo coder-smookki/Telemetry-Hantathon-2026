@@ -458,14 +458,6 @@ svg.icon {
   background: var(--text-2);
 }
 
-.freshness__label {
-  font-weight: 600;
-}
-
-.freshness__detail {
-  color: var(--text-2);
-}
-
 .freshness--live .freshness__dot {
   background: #00ae98;
   box-shadow: 0 0 0 4px rgb(0 174 152 / 18%);
@@ -3041,18 +3033,8 @@ a.notice-item:hover {
   }
 
   .search,
-  .pill-btn,
-  .freshness {
+  .pill-btn {
     height: 44px;
-  }
-
-  .freshness__detail,
-  .freshness__label {
-    display: none;
-  }
-
-  .freshness {
-    padding: 0 14px;
   }
 
   .page-head {
@@ -4257,4 +4239,414 @@ html[data-motion='reduce'] *::after {
   animation-iteration-count: 1 !important;
   transition-duration: 0.01ms !important;
   scroll-behavior: auto !important;
+}
+
+/*
+ * Связь с сервером (ConnectionStatus): индикатор задержки в верхней полосе
+ * (на телефоне - точка и задержка) и в тёмной шапке табло, панель с
+ * показателями за час и полосой из 60 минутных столбиков: зелёный -
+ * норма, жёлтый - замедление или сбой, красный - нет связи или ошибки
+ * сервера, серый - нет данных. Под индикатором на компьютере и планшете,
+ * у нижнего края экрана на телефоне.
+ */
+.conn {
+  --conn-ok: #009a87;
+  --conn-warn: #f2a20c;
+  --conn-bad: var(--fail);
+  --conn-empty: #d6d6d2;
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+
+.conn__pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 50px;
+  padding: 0 16px;
+  border: 1px solid rgb(51 51 51 / 10%);
+  border-radius: 25px;
+  background: rgb(255 255 255 / 30%);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+button.conn__pill {
+  cursor: pointer;
+}
+
+button.conn__pill:hover,
+button.conn__pill[aria-expanded='true'] {
+  background: var(--subtle);
+}
+
+.conn__pill--bad,
+button.conn__pill--bad:hover,
+button.conn__pill--bad[aria-expanded='true'] {
+  background: var(--notice-danger);
+  border-color: rgb(196 35 47 / 30%);
+  color: var(--fail);
+}
+
+.conn__text {
+  min-width: 3.4em;
+}
+
+.conn__text--short {
+  display: none;
+}
+
+.conn__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--text-2);
+}
+
+.conn__dot--ok {
+  background: var(--conn-ok);
+  box-shadow: 0 0 0 4px rgb(0 154 135 / 18%);
+}
+
+.conn__dot--warn {
+  background: var(--conn-warn);
+  box-shadow: 0 0 0 4px rgb(242 162 12 / 26%);
+}
+
+.conn__dot--bad {
+  background: var(--conn-bad);
+  box-shadow: 0 0 0 4px rgb(196 35 47 / 16%);
+}
+
+.conn--dark .conn__pill {
+  height: auto;
+  min-height: 52px;
+  padding: 8px 22px;
+  gap: 14px;
+  border: 0;
+  border-radius: var(--pill);
+  background: rgb(255 255 255 / 10%);
+  color: #fff;
+  font-size: clamp(20px, 0.8vw + 12px, 34px);
+  line-height: 1.2;
+}
+
+.conn--dark button.conn__pill:hover,
+.conn--dark button.conn__pill[aria-expanded='true'] {
+  background: rgb(255 255 255 / 18%);
+}
+
+.conn--dark .conn__pill--bad,
+.conn--dark button.conn__pill--bad:hover,
+.conn--dark button.conn__pill--bad[aria-expanded='true'] {
+  background: var(--accent);
+  color: #fff;
+}
+
+.conn--dark .conn__dot {
+  width: 0.5em;
+  height: 0.5em;
+}
+
+.conn--dark .conn__dot--ok {
+  background: #2fc9ad;
+  box-shadow: 0 0 0 0.16em rgb(47 201 173 / 30%);
+}
+
+.conn--dark .conn__dot--warn {
+  box-shadow: 0 0 0 0.16em rgb(242 162 12 / 35%);
+}
+
+.conn--dark .conn__pill--bad .conn__dot {
+  background: #fff;
+  box-shadow: none;
+}
+
+.topbar:has(.conn__popover) {
+  z-index: 35;
+}
+
+.conn__popover {
+  position: absolute;
+  z-index: 45;
+  top: calc(100% + 10px);
+  right: 0;
+  width: min(460px, calc(100vw - 32px));
+  max-height: calc(100dvh - 120px);
+  overflow-y: auto;
+  padding: 20px;
+  background: #fff;
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 28px;
+  box-shadow: 0 16px 48px rgb(0 0 0 / 14%);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 400;
+  white-space: normal;
+}
+
+.conn-sheet {
+  color: var(--text);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.conn-sheet .conn-panel {
+  padding: 18px 20px 20px;
+}
+
+.conn-panel {
+  display: grid;
+  gap: 16px;
+}
+
+.conn-panel__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: -8px -8px -6px 0;
+}
+
+.conn-panel__title {
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 600;
+}
+
+.conn-panel__state {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 500;
+}
+
+.conn-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+.conn-stats > div {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 16px;
+  background: var(--row);
+}
+
+.conn-stats dt {
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+}
+
+.conn-stats dd {
+  margin: 0;
+  font-size: 17px;
+  line-height: 22px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.conn-bars__lane {
+  position: relative;
+  height: 40px;
+}
+
+.conn-bars__hint {
+  position: absolute;
+  left: 0;
+  bottom: 8px;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.conn-bars__list {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 36px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.conn-bar {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--conn-empty);
+}
+
+.conn-bar--ok {
+  background: var(--conn-ok);
+}
+
+.conn-bar--warn {
+  background: var(--conn-warn);
+  box-shadow: inset 0 0 0 1px rgb(122 82 0 / 40%);
+}
+
+.conn-bar--bad {
+  background: var(--conn-bad);
+}
+
+.conn-bar--empty {
+  height: 50%;
+}
+
+.conn-bars__list:hover .conn-bar:not(:hover) {
+  opacity: 0.55;
+}
+
+.conn-bar:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.conn-tip {
+  position: absolute;
+  bottom: 6px;
+  z-index: 2;
+  width: max-content;
+  max-width: 100%;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--dark);
+  color: #fff;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  pointer-events: none;
+}
+
+.conn-bars__axis {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 6px;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.conn-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.conn-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.conn-legend__swatch {
+  width: 8px;
+  height: 14px;
+  border-radius: 2px;
+  background: var(--conn-empty);
+}
+
+.conn-legend__swatch--ok {
+  background: var(--conn-ok);
+}
+
+.conn-legend__swatch--warn {
+  background: var(--conn-warn);
+  box-shadow: inset 0 0 0 1px rgb(122 82 0 / 40%);
+}
+
+.conn-legend__swatch--bad {
+  background: var(--conn-bad);
+}
+
+.conn-legend__swatch--empty {
+  height: 7px;
+}
+
+html[data-contrast='high'] .conn__pill {
+  border-color: currentcolor;
+}
+
+html[data-contrast='high'] .conn-bar,
+html[data-contrast='high'] .conn-legend__swatch {
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 60%);
+}
+
+@media (max-width: 767px) {
+  .conn__pill {
+    height: 44px;
+    padding: 0 6px;
+    gap: 6px;
+    border-color: transparent;
+    background: transparent;
+    font-size: 13px;
+  }
+
+  .conn__pill--bad {
+    padding: 0 10px;
+  }
+
+  .conn__text {
+    min-width: 0;
+  }
+
+  .conn__dot {
+    width: 7px;
+    height: 7px;
+  }
+
+  .conn__text--full {
+    display: none;
+  }
+
+  .conn__text--short {
+    display: inline;
+  }
+
+  .conn-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .conn-bars__list {
+    gap: 1px;
+    height: 40px;
+  }
+}
+
+@media (max-width: 380px) {
+  .conn__pill {
+    padding: 0 4px;
+    gap: 5px;
+    border-width: 0;
+  }
+
+  .conn__pill--bad {
+    padding: 0 8px;
+    border-width: 1px;
+  }
 }

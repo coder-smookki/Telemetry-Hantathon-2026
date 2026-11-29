@@ -93,7 +93,9 @@ type PointDistance struct {
 // точки проверены только по расстоянию до всей линии) и момент MovementAt
 // первой точки серии, в которой наблюдалось первое движение вдоль трассы
 // (нулевой - движения не было). Подготовленные наблюдения окна (prepared)
-// переиспользует сопоставление остановок того же рейса.
+// переиспользует сопоставление остановок того же рейса; unconfirmedAtGap -
+// среди кандидатов есть односторонний кандидат у разрыва наблюдений в
+// unconfirmedMarginM и дальше за порогом (route-12).
 type TraceResult struct {
 	Deviations         []domain.Event  `json:"deviations"`
 	Unconfirmed        []domain.Event  `json:"unconfirmed"`
@@ -111,9 +113,17 @@ type TraceResult struct {
 	ProgressControlled bool            `json:"progress_controlled"`
 	MovementAt         time.Time       `json:"movement_at,omitzero"`
 
-	prepared preparedWindow
+	prepared         preparedWindow
+	unconfirmedAtGap bool
 }
 
+// episode - эпизод точек вне трассы: первая и последняя точки (last
+// включает точки полосы гистерезиса выхода), последняя точка строго дальше
+// порога lastAbove, точка на трассе до эпизода prevOn и после него nextOn
+// (-1 - нет), наибольшее расстояние, участок трассы, доказательства, признаки
+// закрытия разрывом и начала после разрыва, движения вдоль другого участка
+// линии, а также объединённые разрывы внутри эпизода (route-12): их число
+// joined и суммарная длительность joinedS.
 type episode struct {
 	first, last   int
 	lastAbove     int
@@ -125,7 +135,15 @@ type episode struct {
 	nextOn        int
 	afterGapStart bool
 	outOfSequence bool
+	joined        int
+	joinedS       float64
 }
+
+// unconfirmedMarginM - превышение порога схода, начиная с которого
+// неподтверждённый кандидат у разрыва наблюдений делает критерий C
+// неизвестным (UNCONFIRMED_DEVIATION, route-12): точка в 50 м и дальше за
+// порогом - не шум положения у границы коридора.
+const unconfirmedMarginM = 50.0
 
 // DetectTrace выполняет контроль трассы по времени измерения с фактическим
 // шагом между точками. После первой точки на трассе в зоне отправления
@@ -143,7 +161,14 @@ type episode struct {
 // возвратом быстрее VehicleMaxKmh признаётся выбросом положения (событие
 // качества), а не сходом. Разрыв наблюдений длиннее ObservationGapS
 // закрывает сход на последней точке и не продлевает нарушение через
-// неизвестный интервал. Рейс считается завершённым при первом прибытии на
+// неизвестный интервал, кроме схода с разрывом внутри (route-12): точки вне
+// трассы по обе стороны разрыва не длиннее TraceMaxGapS, по одну сторону
+// линии и согласованные по прогрессу - один сход, подтверждённый при двух
+// точках за порогом и времени между ними не меньше TraceHoldS. Кандидат,
+// который стоит у разрыва только с одной стороны (односторонний) и уходит
+// от линии на unconfirmedMarginM и дальше за порог, делает критерий C
+// неизвестным с причиной UNCONFIRMED_DEVIATION: ТС могло оставаться вне
+// трассы весь разрыв. Рейс считается завершённым при первом прибытии на
 // конечную точку линии после прохождения половины длины: последующие
 // манёвры на конечной не оцениваются; при явном EndAlongM прибытие - по
 // прогрессу до этого положения.
@@ -197,8 +222,11 @@ type episode struct {
 // дошедшем до конечной без разрыва наблюдений в конце: событие
 // ROUTE_NOT_COMPLETED); UNKNOWN при разрыве длиннее TraceMaxGapS, покрытии
 // ниже CoverageMinPct от планового начала до прибытия (или конца окна),
-// ненаблюдённом участке или завершённом рейсе без движения вдоль трассы;
-// иначе PASS. События качества и стоянки не влияют на критерий C.
+// ненаблюдённом участке, завершённом рейсе без движения вдоль трассы,
+// одностороннем кандидате у разрыва (UNCONFIRMED_DEVIATION) или трассе,
+// доказанной в основном альтернативными положениями неразрешённых видов
+// (ALT_EVIDENCE_ONLY, altEvidenceOnly); иначе PASS. События качества и
+// стоянки не влияют на критерий C.
 func DetectTrace(in TraceInput) (res TraceResult) {
 	pol := in.Policy
 	filter := newEvidenceFilter(pol, in.Zones)
@@ -411,7 +439,7 @@ func DetectTrace(in TraceInput) (res TraceResult) {
 		res.Gaps = append(res.Gaps, openGap(in.TripID, last.EventTime, spanEnd, last.EventID, joinNotes("открытый разрыв: нет наблюдений от последней точки до конца окна рейса", trailNote), ids))
 		res.Coverage.GapCount++
 	}
-	pre = res.collectEpisodes(in, pts, locs, glob, moveFrom, ids)
+	pre = res.collectEpisodes(in, pts, locs, glob, moveFrom, in.Finished && trail > gapS, ids)
 	res.collectDwells(in, pts, locs, glob, params, ids)
 	incompleteUnknown := false
 	if in.Finished && pol.RouteCompletionRequired && !arrived && moveFrom >= 0 {
@@ -425,8 +453,8 @@ func DetectTrace(in TraceInput) (res TraceResult) {
 	}
 	res.Deviations = sortedEvents(res.Deviations)
 	noMovement := in.Finished && moveFrom < 0
-	altOnly := altEvidenceOnly(pts, pol)
 	spanS := spanEnd.Sub(spanStart).Seconds()
+	altOnly := altEvidenceOnly(pts, spanS, gapS, pol)
 	gapRule := g.maxGapS > maxGapS
 	coverRule := spanS > 0 && 100*res.Coverage.ObservedS/spanS < pol.CoverageMinPct
 	ordinaryRule := g.maxOrdinaryS > maxGapS || (spanS-g.zoneS > 0 && 100*res.Coverage.ObservedS/(spanS-g.zoneS) < pol.CoverageMinPct)
@@ -434,7 +462,7 @@ func DetectTrace(in TraceInput) (res TraceResult) {
 	case len(res.Deviations) > 0:
 		res.Trace = domain.TriFail
 		res.Reasons = deviationReasons(res.Deviations)
-	case gapRule || coverRule || incompleteUnknown || unobserved || noMovement || altOnly:
+	case gapRule || coverRule || incompleteUnknown || unobserved || noMovement || altOnly || res.unconfirmedAtGap:
 		res.Trace = domain.TriUnknown
 		var reasons []string
 		if noMovement {
@@ -442,6 +470,9 @@ func DetectTrace(in TraceInput) (res TraceResult) {
 		}
 		if altOnly {
 			reasons = append(reasons, domain.ReasonAltEvidenceOnly)
+		}
+		if res.unconfirmedAtGap {
+			reasons = append(reasons, domain.ReasonUnconfirmedDeviation)
 		}
 		switch {
 		case coverRule:
@@ -463,28 +494,46 @@ func DetectTrace(in TraceInput) (res TraceResult) {
 	return res
 }
 
-// altEvidenceOnly сообщает, что доказательства трассы pts - только
-// альтернативные положения (счисление пути, Wi-Fi) без единой спутниковой
-// точки, и хотя бы их вид не входит в Policy.AltAutoPassKinds: по решению
-// заказчика 7 спутники вместе с работающей альтернативой - достаточное
-// основание, а автоматический «Зачёт» только по альтернативе - настройка по
-// источнику, по умолчанию выключенная. Такой критерий C не выполняется
-// автоматически (UNKNOWN с причиной ALT_EVIDENCE_ONLY): рейс идёт на ручное
-// решение диспетчера; подтверждённый сход остаётся сходом.
-func altEvidenceOnly(pts []domain.Observation, pol domain.Policy) bool {
-	if len(pts) == 0 {
+// altEvidenceOnly сообщает, что трасса рейса доказана в основном
+// альтернативными положениями (счисление пути, Wi-Fi), вид которых не входит
+// в Policy.AltAutoPassKinds. По решению заказчика 7 спутники вместе с
+// работающей альтернативой - достаточное основание: альтернатива
+// подтверждает участки, где спутники отказали (тоннель, глушение), а
+// автоматический «Зачёт» только по альтернативе - настройка по источнику,
+// по умолчанию выключенная. Правило по покрытию, а не по наличию точки
+// (одна спутниковая точка среди сотен альтернативных не делает трассу
+// спутниковой): доверенные точки - спутниковые и альтернативные разрешённых
+// видов - должны сами покрывать не меньше CoverageMinPct отрезка оценки
+// spanS (наблюдённое время - сумма шагов между соседними доверенными
+// точками не длиннее gapS, как в правиле покрытия критерия C). Иначе, если
+// среди доказательств есть альтернативные точки неразрешённых видов,
+// критерий C не выполняется автоматически (UNKNOWN с причиной
+// ALT_EVIDENCE_ONLY): рейс идёт на ручное решение диспетчера;
+// подтверждённый сход остаётся сходом.
+func altEvidenceOnly(pts []domain.Observation, spanS, gapS float64, pol domain.Policy) bool {
+	blocked := func(o domain.Observation) bool {
+		return o.AlternativePosition() && !slices.Contains(pol.AltAutoPassKinds, o.PositionKind())
+	}
+	if !slices.ContainsFunc(pts, blocked) {
 		return false
 	}
-	blocked := false
-	for _, o := range pts {
-		if !o.AlternativePosition() {
-			return false
+	trusted := 0.0
+	var prev *domain.Observation
+	for i := range pts {
+		if blocked(pts[i]) {
+			continue
 		}
-		if !slices.Contains(pol.AltAutoPassKinds, o.PositionKind()) {
-			blocked = true
+		if prev != nil {
+			if dt := pts[i].EventTime.Sub(prev.EventTime).Seconds(); dt <= gapS {
+				trusted += dt
+			}
 		}
+		prev = &pts[i]
 	}
-	return blocked
+	if spanS <= 0 {
+		return trusted <= 0
+	}
+	return 100*trusted/spanS < pol.CoverageMinPct
 }
 
 // gapTally - накопленные по интервалам без доказательств величины решения
@@ -630,8 +679,14 @@ func joinNotes(notes ...string) string {
 // после первого движения вдоль трассы (точка moveFrom), - сход или кандидат
 // (addEpisode); эпизод до него (или любой эпизод рейса без движения,
 // moveFrom < 0) - подача PRE_DEPARTURE, которая возвращается и на критерий
-// C не влияет (решение заказчика 5).
-func (res *TraceResult) collectEpisodes(in TraceInput, pts []domain.Observation, locs, glob []geo.Location, moveFrom int, ids eventIDs) []domain.Event {
+// C не влияет (решение заказчика 5). Разрыв наблюдений длиннее
+// ObservationGapS закрывает эпизод, кроме случая route-12: если точка сразу
+// после разрыва тоже вне трассы, разрыв не длиннее TraceMaxGapS, обе
+// стороны после первого движения, по одну сторону линии и согласованы по
+// прогрессу (joinable), это один сход с разрывом внутри. openTail - рейс
+// завершён и после последней точки до конца окна оценки разрыв длиннее
+// ObservationGapS: незакрытый к концу окна эпизод тоже стоит у разрыва.
+func (res *TraceResult) collectEpisodes(in TraceInput, pts []domain.Observation, locs, glob []geo.Location, moveFrom int, openTail bool, ids eventIDs) []domain.Event {
 	pol := in.Policy
 	thr := pol.TraceThresholdM
 	exit := thr - pol.TraceExitHysteresisM
@@ -643,16 +698,34 @@ func (res *TraceResult) collectEpisodes(in TraceInput, pts []domain.Observation,
 		if moveFrom < 0 || ep.first < moveFrom {
 			pre = append(pre, preDeparture(episodeEvent(in, pts, ep), ids))
 		} else {
-			res.addEpisode(in, pts, ep, ids)
+			res.addEpisode(in, pts, ep, openTail, ids)
 		}
 		ep = nil
+	}
+	extend := func(i int, d float64) {
+		ep.last, ep.lastAbove = i, i
+		ep.maxD = math.Max(ep.maxD, d)
+		ep.minAl = math.Min(ep.minAl, locs[i].AlongM)
+		ep.maxAl = math.Max(ep.maxAl, locs[i].AlongM)
+		ep.evidence = append(ep.evidence, pts[i].EventID)
+		ep.outOfSequence = ep.outOfSequence || nearOtherPart(d, glob[i], thr)
 	}
 	for i := range pts {
 		d := locs[i].DistanceM
 		acc := accuracyMargin(pts[i])
 		off := d - acc
-		gapBefore := i > 0 && pts[i].EventTime.Sub(pts[i-1].EventTime).Seconds() > gapS
+		dt := 0.0
+		if i > 0 {
+			dt = pts[i].EventTime.Sub(pts[i-1].EventTime).Seconds()
+		}
+		gapBefore := dt > gapS
 		if ep != nil && gapBefore {
+			if off > thr+distEpsM && moveFrom >= 0 && ep.first >= moveFrom && joinable(in, pts, locs, ep.lastAbove, i, dt) {
+				ep.joined++
+				ep.joinedS += dt
+				extend(i, d)
+				continue
+			}
 			ep.closedByGap = true
 			closeEp(i)
 		}
@@ -672,17 +745,30 @@ func (res *TraceResult) collectEpisodes(in TraceInput, pts []domain.Observation,
 		if off <= thr+distEpsM {
 			continue
 		}
-		ep.lastAbove = i
-		ep.maxD = math.Max(ep.maxD, d)
-		ep.minAl = math.Min(ep.minAl, locs[i].AlongM)
-		ep.maxAl = math.Max(ep.maxAl, locs[i].AlongM)
-		ep.evidence = append(ep.evidence, pts[i].EventID)
-		ep.outOfSequence = ep.outOfSequence || nearOtherPart(d, glob[i], thr)
+		extend(i, d)
 	}
 	if ep != nil {
 		closeEp(-1)
 	}
 	return pre
+}
+
+// joinable сообщает, что точка j вне трассы сразу после разрыва
+// длительностью gapS продолжает эпизод, последняя точка которого за порогом -
+// i (route-12): разрыв не длиннее TraceMaxGapS, обе точки по одну сторону
+// линии, а прогресс между ними не отступает больше TraceBacktrackM и не
+// растёт быстрее VehicleMaxKmh сверх TraceSkipToleranceM.
+func joinable(in TraceInput, pts []domain.Observation, locs []geo.Location, i, j int, gapS float64) bool {
+	p := newTrackParams(in.Policy, in.Line.Length(), in.PlannedStart, in.EndAlongM)
+	if gapS > float64(in.Policy.TraceMaxGapS) {
+		return false
+	}
+	if in.Line.Side(*pts[i].Pos, locs[i])*in.Line.Side(*pts[j].Pos, locs[j]) <= 0 {
+		return false
+	}
+	gain := locs[j].AlongM - locs[i].AlongM
+	span := pts[j].EventTime.Sub(pts[i].EventTime).Seconds()
+	return gain >= -p.backM && gain <= p.skipM+p.vmaxMps*span
 }
 
 // openGap строит событие OBSERVATION_GAP завершённого рейса для интервала
@@ -714,8 +800,13 @@ func nearOtherPart(d float64, g geo.Location, thr float64) bool {
 }
 
 // addEpisode оценивает эпизод схода (episodeEvent) и добавляет его в
-// подтверждённые сходы или в кандидаты.
-func (res *TraceResult) addEpisode(in TraceInput, pts []domain.Observation, ep *episode, ids eventIDs) {
+// подтверждённые сходы или в кандидаты. Кандидат у разрыва наблюдений
+// (закрыт разрывом, начался после разрыва или не закрыт к концу окна
+// завершённого рейса при открытом разрыве в конце, openTail) с наибольшим
+// расстоянием не меньше порога плюс unconfirmedMarginM - односторонний: ТС
+// могло оставаться вне трассы весь разрыв, поэтому он отмечает
+// unconfirmedAtGap (критерий C неизвестен, UNCONFIRMED_DEVIATION, route-12).
+func (res *TraceResult) addEpisode(in TraceInput, pts []domain.Observation, ep *episode, openTail bool, ids eventIDs) {
 	ev := episodeEvent(in, pts, ep)
 	if ev.Confirmed {
 		ev.ID = ids.next(in.TripID, "off", ev.Start.Latest)
@@ -724,6 +815,10 @@ func (res *TraceResult) addEpisode(in TraceInput, pts []domain.Observation, ep *
 	}
 	ev.ID = ids.next(in.TripID, "cand", ev.Start.Latest)
 	res.Unconfirmed = append(res.Unconfirmed, ev)
+	atGap := ep.closedByGap || ep.afterGapStart || (ep.nextOn < 0 && openTail)
+	if atGap && ep.maxD >= in.Policy.TraceThresholdM+unconfirmedMarginM-distEpsM {
+		res.unconfirmedAtGap = true
+	}
 }
 
 // episodeEvent строит событие OFF_ROUTE эпизода без идентификатора.
@@ -731,7 +826,11 @@ func (res *TraceResult) addEpisode(in TraceInput, pts []domain.Observation, ep *
 // по точкам строго дальше порога; точки полосы гистерезиса выхода лишь
 // продлевают эпизод и задают позднюю границу конца (первая точка после
 // последней точки за порогом). Эпизод вдоль другого участка линии получает
-// подтип OUT_OF_SEQUENCE (route-14).
+// подтип OUT_OF_SEQUENCE (route-14). У схода с разрывом внутри (route-12)
+// наблюдённая длительность - только наблюдённые части (без объединённых
+// разрывов), наибольшая - весь интервал, а подтверждение - не меньше двух
+// точек за порогом и время между первой и последней из них не меньше
+// удержания.
 func episodeEvent(in TraceInput, pts []domain.Observation, ep *episode) domain.Event {
 	first, last := pts[ep.first].EventTime, pts[ep.lastAbove].EventTime
 	ev := domain.Event{
@@ -739,7 +838,7 @@ func episodeEvent(in TraceInput, pts []domain.Observation, ep *episode) domain.E
 		TripID:            in.TripID,
 		Start:             domain.TimeBound{Earliest: first, Latest: first},
 		End:               domain.TimeBound{Earliest: last, Latest: last},
-		ObservedDurationS: last.Sub(first).Seconds(),
+		ObservedDurationS: math.Max(0, last.Sub(first).Seconds()-ep.joinedS),
 		MaxDistanceM:      ep.maxD,
 		Evidence:          ep.evidence,
 	}
@@ -756,14 +855,21 @@ func episodeEvent(in TraceInput, pts []domain.Observation, ep *episode) domain.E
 	from, to := ep.minAl, ep.maxAl
 	ev.RouteFromM, ev.RouteToM = &from, &to
 	hold := float64(in.Policy.TraceHoldS)
-	dur := ev.ObservedDurationS
+	observed := ev.ObservedDurationS
+	if ep.joined > 0 {
+		observed = last.Sub(first).Seconds()
+	}
+	dur := observed
 	if in.Policy.TraceConfirmMode == domain.ConfirmEstimatedDuration {
-		dur = (ev.ObservedDurationS + ev.MaxDurationS) / 2
+		dur = (observed + ev.MaxDurationS) / 2
 	}
 	ev.Confirmed = hold == 0 || (dur >= hold && len(ep.evidence) >= 2)
 	var notes []string
 	if ep.afterGapStart {
 		notes = append(notes, "начало после разрыва наблюдений")
+	}
+	if ep.joined > 0 {
+		notes = append(notes, "сход с разрывом внутри: по обе стороны разрыва ТС вне трассы")
 	}
 	if ep.closedByGap {
 		notes = append(notes, "закрыт перед разрывом наблюдений")

@@ -215,10 +215,12 @@ type SummaryBucket string
 // - рейс снят (ручное решение DecisionCancel). BucketCreditedManual и
 // BucketFailedManual - действует ручное решение «Зачёт» или «Незачёт».
 // Для завершённого рейса: BucketCreditedAuto - автоматический «Зачёт»;
-// BucketFailedProven - «Незачёт» с хотя бы одной причиной класса
-// domain.ReasonClassProven; BucketFailedConfig - иначе с причиной класса
-// Config (ошибка плана или настройки); BucketFailedData - иначе («Незачёт:
-// недостаточно данных», может измениться после досылки). Для
+// BucketFailedProven - «Незачёт», который решили доказанные критерии:
+// объединение A и B или критерий C - FAIL (сход, пропуск участка, КП или
+// остановки); BucketFailedConfig - иначе с причиной класса
+// domain.ReasonClassConfig (ошибка плана или настройки); BucketFailedData -
+// иначе («Незачёт: недостаточно данных», итог из неизвестного, может
+// измениться после досылки). Для
 // незавершённого: BucketInProgress - рейс в пути (есть ревизия);
 // BucketNoShow - ревизии нет, а с планового начала прошло больше
 // Policy.NoShowAfterS (оповещение TRIP_NOT_STARTED); BucketNotStarted -
@@ -239,9 +241,14 @@ const (
 // BucketOf возвращает корзину рейса с ревизией v по порядку SummaryBucket
 // (одно правило для сводки ядра, карточки и дельт потока API): снятый
 // рейс, ручное решение, незавершённый рейс (не FINAL и не FINISHED - в пути),
-// автоматический «Зачёт», затем класс причин «Незачёта»
-// (domain.ReasonClassOf: доказанный, ошибка настройки, недостаточно
-// данных; неизвестный код доказанным не считается). У нулевой ревизии
+// автоматический «Зачёт», затем то, что решило «Незачёт» (product-06):
+// доказанный - объединение критериев A и B или критерий C в состоянии FAIL
+// (итог = объединение AND C, поэтому только FAIL одного из них доказывает
+// невыполнение); иначе итог получен из неизвестного (INSUFFICIENT_EVIDENCE
+// или ASSIGNMENT_UNRESOLVED), и доказанные причины критериев, которые итог
+// не решили (A FAIL при B PASS под OR, B FAIL при неизвестном A), его не
+// делают доказанным: корзина - ошибка настройки при причине класса
+// domain.ReasonClassConfig, иначе недостаточно данных. У нулевой ревизии
 // (Revision 0 - рейс ещё не оценён) корзины нет: её даёт сводка ядра по
 // плановому началу (BucketNoShow, BucketNotStarted).
 func BucketOf(v domain.Verdict) SummaryBucket {
@@ -258,18 +265,13 @@ func BucketOf(v domain.Verdict) SummaryBucket {
 		return BucketInProgress
 	case v.Result == domain.TriPass:
 		return BucketCreditedAuto
+	case v.Combined == domain.TriFail || (v.C.Enabled && v.C.State == domain.TriFail):
+		return BucketFailedProven
 	}
-	config := false
 	for _, r := range v.ReasonCodes {
-		switch domain.ReasonClassOf(r) {
-		case domain.ReasonClassProven:
-			return BucketFailedProven
-		case domain.ReasonClassConfig:
-			config = true
+		if domain.ReasonClassOf(r) == domain.ReasonClassConfig {
+			return BucketFailedConfig
 		}
-	}
-	if config {
-		return BucketFailedConfig
 	}
 	return BucketFailedData
 }

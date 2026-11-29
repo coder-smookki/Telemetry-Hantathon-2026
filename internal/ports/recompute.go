@@ -42,6 +42,20 @@ type TripRecomputer interface {
 	RecomputeTripAs(ctx context.Context, req TripRecomputeRequest, actor Actor) (TripRecomputeOutcome, error)
 }
 
+// DecisionRevoker - отмена ручного решения с проверкой ревизии (волна 5,
+// product-03, бэклог 2): реализует ядро, API вызывает его для DELETE
+// решения с expected_revision. Проверка идёт под блокировкой рейса, поэтому
+// диспетчер с устаревшей карточкой не снимает более новое решение
+// другого диспетчера.
+type DecisionRevoker interface {
+	// RevokeDecisionAt снимает ручное решение рейса tripID арендатора
+	// tenantID, как Engine.RevokeDecision, если последняя ревизия рейса -
+	// expectedRevision (0 - без проверки). Другая последняя ревизия -
+	// ErrRevisionChanged (без автоматического повтора); повтор отмены тем
+	// же исполнителем по той же ревизии возвращает ревизию отмены.
+	RevokeDecisionAt(ctx context.Context, tenantID, tripID string, expectedRevision int, actor Actor) (domain.Verdict, error)
+}
+
 // RangeRecomputer - пересчёт интервала инженером с причиной (волна 5,
 // решение заказчика 2): реализует ядро, API вызывает его вместо
 // Engine.RecomputeRange, если ядро его реализует. Рейсы после горизонта

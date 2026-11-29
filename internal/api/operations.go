@@ -274,7 +274,7 @@ func (s *server) handleDecide(w http.ResponseWriter, r *http.Request) {
 	s.idempotent(w, r, k, value, "decision", content, func(w http.ResponseWriter) {
 		v, err := s.engine.Decide(r.Context(), d, actor(k))
 		if errors.Is(err, ports.ErrRevisionChanged) {
-			s.revisionConflict(w, r, k.TenantID, id)
+			s.revisionConflict(w, r, k.TenantID, id, "рейс изменился, пока карточка была открыта: решение не принято, перечитайте карточку и примите решение заново")
 			return
 		}
 		if err != nil {
@@ -285,12 +285,13 @@ func (s *server) handleDecide(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// revisionConflict отвечает 409 REVISION_CHANGED на ручное решение рейса
-// tripID арендатора tenantID, принятое по устаревшей ревизии: тело
-// RevisionConflict несёт номер последней ревизии рейса (0 не передаётся,
-// если ревизию прочитать не удалось), чтобы клиент перечитал карточку.
-func (s *server) revisionConflict(w http.ResponseWriter, r *http.Request, tenantID, tripID string) {
-	body := RevisionConflictBody{Code: CodeRevisionChanged, Message: "рейс изменился, пока карточка была открыта: решение не принято, перечитайте карточку и примите решение заново"}
+// revisionConflict отвечает 409 REVISION_CHANGED на ручное решение или его
+// отмену по рейсу tripID арендатора tenantID, принятые по устаревшей
+// ревизии, с пояснением message: тело RevisionConflict несёт номер
+// последней ревизии рейса (0 не передаётся, если ревизию прочитать не
+// удалось), чтобы клиент перечитал карточку.
+func (s *server) revisionConflict(w http.ResponseWriter, r *http.Request, tenantID, tripID, message string) {
+	body := RevisionConflictBody{Code: CodeRevisionChanged, Message: message}
 	v, ok, err := s.engine.Trip(r.Context(), tripID)
 	switch {
 	case err != nil:
@@ -302,15 +303,49 @@ func (s *server) revisionConflict(w http.ResponseWriter, r *http.Request, tenant
 }
 
 // handleRevoke снимает ручное решение рейса и отвечает карточкой рейса по
-// новой ревизии с автоматическим итогом. Рейс не найден - 404
-// TRIP_NOT_FOUND, ручного решения нет - 404 DECISION_NOT_FOUND.
+// новой ревизии с автоматическим итогом. Необязательный параметр
+// expected_revision - ревизия, которую видит диспетчер (product-03,
+// R5-09): если последняя ревизия рейса другая (решение заменил коллега),
+// решение не снимается - 409 REVISION_CHANGED с номером текущей ревизии.
+// Проверку под блокировкой рейса выполняет ядро с ports.DecisionRevoker;
+// ядро без этой возможности проверяется по последней ревизии перед
+// отменой. Рейс не найден - 404 TRIP_NOT_FOUND, ручного решения нет - 404
+// DECISION_NOT_FOUND, неверный expected_revision - 400 INVALID_PARAMETER.
 func (s *server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 	k, _ := keyFrom(r.Context())
 	id, ok := tripParam(w, r)
 	if !ok {
 		return
 	}
-	v, err := s.engine.RevokeDecision(r.Context(), k.TenantID, id, actor(k))
+	expected := 0
+	if raw := r.URL.Query().Get("expected_revision"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			writeError(w, http.StatusBadRequest, CodeInvalidParameter, "expected_revision: номер ревизии не меньше 1")
+			return
+		}
+		expected = n
+	}
+	var (
+		v   domain.Verdict
+		err error
+	)
+	switch rv, capable := s.engine.(ports.DecisionRevoker); {
+	case capable:
+		v, err = rv.RevokeDecisionAt(r.Context(), k.TenantID, id, expected, actor(k))
+	case expected > 0:
+		if cur, ok, terr := s.engine.Trip(r.Context(), id); terr == nil && ok && cur.TenantID == k.TenantID && cur.Revision != expected {
+			err = ports.ErrRevisionChanged
+			break
+		}
+		v, err = s.engine.RevokeDecision(r.Context(), k.TenantID, id, actor(k))
+	default:
+		v, err = s.engine.RevokeDecision(r.Context(), k.TenantID, id, actor(k))
+	}
+	if errors.Is(err, ports.ErrRevisionChanged) {
+		s.revisionConflict(w, r, k.TenantID, id, "рейс изменился, пока карточка была открыта: решение не снято, перечитайте карточку")
+		return
+	}
 	if err != nil {
 		s.opError(w, "revoke decision", err, CodeTripNotFound)
 		return

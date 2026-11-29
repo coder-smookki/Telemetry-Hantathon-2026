@@ -66,7 +66,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7)
 ON CONFLICT (tenant_id, source_id, device_id, beacon_id, event_time) DO NOTHING`
 
 const selectBeaconsSQL = `
-SELECT tenant_id, source_id, device_id, beacon_id, stop_id, event_time, received_at
+SELECT tenant_id, source_id, device_id, beacon_id, stop_id, event_time, received_at, id
 FROM beacon_visits
 WHERE tenant_id = $1 AND device_id = $2 AND event_time >= $3 AND event_time <= $4
 ORDER BY event_time, beacon_id, source_id`
@@ -216,7 +216,8 @@ func (s *Store) AddVisit(ctx context.Context, v domain.StopBeaconVisit) (bool, e
 }
 
 // Visits реализует ports.BeaconStore: посещения устройства арендатора с
-// EventTime в [from, to] (границы включительно).
+// EventTime в [from, to] (границы включительно); IngestOffset - номер строки
+// (столбец id, растёт в порядке записи).
 func (s *Store) Visits(ctx context.Context, tenantID, deviceID string, from, to time.Time) ([]domain.StopBeaconVisit, error) {
 	if from.After(to) {
 		return []domain.StopBeaconVisit{}, nil
@@ -227,7 +228,7 @@ func (s *Store) Visits(ctx context.Context, tenantID, deviceID string, from, to 
 	}
 	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (domain.StopBeaconVisit, error) {
 		var v domain.StopBeaconVisit
-		err := row.Scan(&v.TenantID, &v.SourceID, &v.DeviceID, &v.BeaconID, &v.StopID, &v.EventTime, &v.ReceivedAt)
+		err := row.Scan(&v.TenantID, &v.SourceID, &v.DeviceID, &v.BeaconID, &v.StopID, &v.EventTime, &v.ReceivedAt, &v.IngestOffset)
 		v.EventTime, v.ReceivedAt = v.EventTime.UTC(), v.ReceivedAt.UTC()
 		return v, err
 	})

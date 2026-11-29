@@ -234,7 +234,10 @@ type BeaconStore interface {
 	// ничего не меняет и возвращает false.
 	AddVisit(ctx context.Context, v domain.StopBeaconVisit) (bool, error)
 	// Visits возвращает посещения устройства арендатора с EventTime в
-	// [from, to] по возрастанию (EventTime, BeaconID, SourceID).
+	// [from, to] по возрастанию (EventTime, BeaconID, SourceID) с номером
+	// сохранения IngestOffset: он растёт в порядке записи, поэтому
+	// посещение, сохранённое после чтения, получает номер больше любого
+	// прочитанного.
 	Visits(ctx context.Context, tenantID, deviceID string, from, to time.Time) ([]domain.StopBeaconVisit, error)
 }
 

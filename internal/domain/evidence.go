@@ -6,17 +6,22 @@ import "time"
 // бортовое устройство DeviceID установило связь с маяком BeaconID в момент
 // EventTime (UTC). StopID - остановка, за которой закреплён маяк (по
 // StopOccurrence.BeaconID плана; пусто - не определена при приёме).
-// ReceivedAt - время приёма сообщения сервером. Посещение по маяку
-// доказывает факт и время посещения остановки, но ничего не говорит о
-// сходах между остановками.
+// ReceivedAt - время приёма сообщения сервером. IngestOffset - номер
+// сохранения посещения в хранилище маяков, растущий в порядке записи (0 -
+// не сохранено; заполняет хранилище): по нему пересчёт отличает посещения,
+// уже учтённые ревизией (Verdict.BeaconMaxOffset), от сохранённых позже, так
+// же точно, как наблюдения по Observation.IngestOffset (решение заказчика
+// 2). Посещение по маяку доказывает факт и время посещения остановки, но
+// ничего не говорит о сходах между остановками.
 type StopBeaconVisit struct {
-	TenantID   string    `json:"tenant_id"`
-	SourceID   string    `json:"source_id"`
-	DeviceID   string    `json:"device_id"`
-	BeaconID   string    `json:"beacon_id"`
-	StopID     string    `json:"stop_id,omitempty"`
-	EventTime  time.Time `json:"event_time"`
-	ReceivedAt time.Time `json:"received_at"`
+	TenantID     string    `json:"tenant_id"`
+	SourceID     string    `json:"source_id"`
+	DeviceID     string    `json:"device_id"`
+	BeaconID     string    `json:"beacon_id"`
+	StopID       string    `json:"stop_id,omitempty"`
+	EventTime    time.Time `json:"event_time"`
+	ReceivedAt   time.Time `json:"received_at"`
+	IngestOffset int64     `json:"ingest_offset,omitempty"`
 }
 
 // InterferenceZone - зона помех ГЛОНАСС/GPS: круг радиусом RadiusM метров

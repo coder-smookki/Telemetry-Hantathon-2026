@@ -159,12 +159,14 @@ type stopAbsence struct {
 // радиусе (даже засчитанная другому вхождению или другому проходу,
 // stops-07), альтернативная точка, которая с учётом точности могла быть в
 // радиусе, или интервал между соседними точками (включая точки сразу до и
-// после окна), на котором ТС могло побывать в радиусе: при шаге не длиннее
-// ObservationGapS - прямая между точками ближе радиуса плюс chordNoiseM
-// (stops-06: остановку проехали между точками), при более длинном шаге и у
-// края окна без соседней точки - радиус достижим со скоростью VehicleMaxKmh.
-// Тогда статус PASSED_UNOBSERVED, если на таком коротком интервале обе точки
-// на трассе и их привязки охватывают положение вхождения, иначе UNKNOWN.
+// после окна), на котором ТС могло побывать в радиусе. При шаге не длиннее
+// ObservationGapS это проезд по трассе (обе точки на трассе и их привязки
+// охватывают положение вхождения, straddles: остановку проехали между
+// точками, в том числе на углу и крутом повороте, где прямая между точками
+// уходит от остановки, stops-06) - тогда статус PASSED_UNOBSERVED с
+// интервалом проезда - или прямая между точками ближе радиуса плюс
+// chordNoiseM (статус UNKNOWN); при более длинном шаге и у края окна без
+// соседней точки - радиус достижим со скоростью VehicleMaxKmh (UNKNOWN).
 // Доказанный пропуск - MISSED со способом: BYPASSED - в окне ТС было вне
 // трассы у положения остановки (объехало её); NOT_REACHED - доказательство
 // опирается на недостижимость радиуса за время разрыва или прогресс рейса
@@ -208,11 +210,17 @@ func (m *stopMatcher) absence(k int, from, to time.Time) stopAbsence {
 		var ok bool
 		switch {
 		case i >= 0 && j < len(m.pts):
-			ok = m.couldPass(i, j, sx, sy)
-			if dt := m.pts[j].EventTime.Sub(m.pts[i].EventTime).Seconds(); dt > m.gapS {
-				reach = true
-			} else if ok && pass == nil && m.straddles(i, j, k) {
-				pass = &domain.TimeBound{Earliest: m.pts[i].EventTime, Latest: m.pts[j].EventTime}
+			dt := m.pts[j].EventTime.Sub(m.pts[i].EventTime).Seconds()
+			switch {
+			case dt > m.gapS:
+				ok, reach = m.couldPass(i, j, sx, sy), true
+			case m.straddles(i, j, k):
+				ok = true
+				if pass == nil {
+					pass = &domain.TimeBound{Earliest: m.pts[i].EventTime, Latest: m.pts[j].EventTime}
+				}
+			default:
+				ok = m.couldPass(i, j, sx, sy)
 			}
 		case j < len(m.pts):
 			dt := math.Max(0, m.pts[j].EventTime.Sub(from).Seconds())
@@ -262,7 +270,9 @@ func (m *stopMatcher) absence(k int, from, to time.Time) stopAbsence {
 // кратчайшего пути через круг, поэтому «недостижимо» доказано строго). При
 // коротком шаге ТС считается наблюдённым (шаг 5-30 с - обычный режим,
 // разрывом не считается): могло, если прямая между точками проходит ближе
-// радиуса плюс chordNoiseM на шум положения двух точек.
+// радиуса плюс chordNoiseM на шум положения двух точек. Проезд по трассе
+// между точками (straddles) absence проверяет до этой проверки: прямая
+// срезает угол линии и одна не доказывает, что ТС миновало остановку.
 func (m *stopMatcher) couldPass(i, j int, sx, sy float64) bool {
 	dt := m.pts[j].EventTime.Sub(m.pts[i].EventTime).Seconds()
 	if dt > m.gapS {

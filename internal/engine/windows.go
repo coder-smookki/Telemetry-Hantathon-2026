@@ -120,28 +120,27 @@ func (e *Engine) takePending(tripID string) domain.PendingData {
 	return p
 }
 
-// restorePending восстанавливает ожидающие данные рейса после перезапуска:
-// наблюдения рейса, принятые после окна автоматического пересчёта и
-// позже последней ревизии latest (IngestOffset больше её InputMaxOffset),
-// считаются ожидающими. Возвращает true, если ожидающие данные есть.
-func (e *Engine) restorePending(ctx context.Context, tripID string, latest domain.Verdict) (bool, error) {
-	table := e.table()
-	dev, ok := table.Device(tripID)
-	if !ok {
-		return false, nil
-	}
-	win, _ := table.Window(tripID)
-	got, err := e.store.Range(ctx, e.tenant, dev, win.Start, win.End)
-	if err != nil {
-		return false, err
-	}
-	until := e.windows[tripID].AutoUntil
+// restorePending восстанавливает ожидающие данные рейса tripID с
+// окончательной последней ревизией latest после перезапуска (на момент
+// asOf): после окна автоматического пересчёта - наблюдения и посещения
+// маяков рейса, принятые после этого окна и не учтённые ревизией (номер
+// сохранения больше её InputMaxOffset или BeaconMaxOffset); на любом этапе -
+// подмену ТС, записанную после окончания рейса и ещё не применённую
+// пересчётом человека (lateAssignment по записям наряда list,
+// ASSIGNMENT_AFTER_TRIP, решение заказчика 4). Найденные данные
+// записываются, если у рейса ещё нет ожидающих данных. Возвращает true,
+// если ожидающие данные есть.
+func (e *Engine) restorePending(ctx context.Context, tripID string, latest domain.Verdict, asOf time.Time, list []domain.VehicleAssignment) (bool, error) {
 	var p domain.PendingData
-	for _, o := range got {
-		if !o.ReceivedAt.Before(until) && o.IngestOffset > latest.InputMaxOffset && assignedTo(table, dev, o.EventTime, tripID) {
-			stage := e.stageAt(tripID, o.ReceivedAt)
-			p = mergedPending(p, domain.PendingData{Count: 1, Since: o.ReceivedAt, NewestEventTime: o.EventTime, Reason: stageReason(stage)})
+	if e.stageAt(tripID, asOf) != domain.RecomputeAuto {
+		got, err := e.latePending(ctx, tripID, latest)
+		if err != nil {
+			return false, err
 		}
+		p = got
+	}
+	if a, ok := e.lateAssignment(e.trips[tripID], list, latest); ok {
+		p = mergedPending(p, domain.PendingData{Count: 1, Since: a.CreatedAt, NewestEventTime: a.CreatedAt, Reason: domain.ReasonAssignmentAfterTrip})
 	}
 	if p.Count == 0 {
 		return false, nil
@@ -152,6 +151,44 @@ func (e *Engine) restorePending(ctx context.Context, tripID string, latest domai
 	}
 	e.mu.Unlock()
 	return true, nil
+}
+
+// latePending возвращает данные рейса tripID, принятые после окна
+// автоматического пересчёта и не учтённые ревизией latest: наблюдения рейса с
+// IngestOffset больше её InputMaxOffset и посещения маяков рейса с
+// IngestOffset больше её BeaconMaxOffset.
+func (e *Engine) latePending(ctx context.Context, tripID string, latest domain.Verdict) (domain.PendingData, error) {
+	table := e.table()
+	dev, ok := table.Device(tripID)
+	if !ok {
+		return domain.PendingData{}, nil
+	}
+	win, _ := table.Window(tripID)
+	got, err := e.store.Range(ctx, e.tenant, dev, win.Start, win.End)
+	if err != nil {
+		return domain.PendingData{}, err
+	}
+	until := e.windows[tripID].AutoUntil
+	var p domain.PendingData
+	add := func(received, event time.Time) {
+		stage := e.stageAt(tripID, received)
+		p = mergedPending(p, domain.PendingData{Count: 1, Since: received, NewestEventTime: event, Reason: stageReason(stage)})
+	}
+	for _, o := range got {
+		if !o.ReceivedAt.Before(until) && o.IngestOffset > latest.InputMaxOffset && assignedTo(table, dev, o.EventTime, tripID) {
+			add(o.ReceivedAt, o.EventTime)
+		}
+	}
+	visits, err := e.tripBeacons(ctx, table, tripID, win)
+	if err != nil {
+		return domain.PendingData{}, err
+	}
+	for _, v := range visits {
+		if !v.ReceivedAt.Before(until) && v.IngestOffset > latest.BeaconMaxOffset {
+			add(v.ReceivedAt, v.EventTime)
+		}
+	}
+	return p, nil
 }
 
 // mergedPending возвращает объединение ожидающих данных a и b: число

@@ -1,0 +1,1 @@
+{"role": "engineer", "tenant_id": "default", "name": "engineer", "permissions": ["audit", "ingest", "read", "recompute", "review", "self"]}

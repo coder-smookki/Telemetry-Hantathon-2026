@@ -216,7 +216,7 @@ func (f *fakeEngine) Alerts(_ context.Context, tenantID string, q ports.AlertQue
 	var out []ports.Alert
 	for _, a := range f.state5().alerts {
 		if a.TenantID != tenantID || (q.State != "" && a.State != q.State) || (q.Audience != "" && a.Audience != q.Audience) ||
-			(q.Code != "" && a.Code != q.Code) || (q.TripID != "" && a.TripID != q.TripID) {
+			(q.Code != "" && a.Code != q.Code) || (q.TripID != "" && a.TripID != q.TripID) || (q.ID != "" && a.ID != q.ID) {
 			continue
 		}
 		out = append(out, a)

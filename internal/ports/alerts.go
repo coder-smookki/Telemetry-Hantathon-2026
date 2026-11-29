@@ -77,13 +77,14 @@ type Alert struct {
 }
 
 // AlertQuery - отбор оповещений: состояние State, адресат Audience, код
-// Code и рейс TripID (пусто - любые), не больше Limit записей (0 - без
-// предела), по убыванию RaisedAt, затем по ID.
+// Code, рейс TripID и идентификатор ID (пусто - любые), не больше Limit
+// записей (0 - без предела), по убыванию RaisedAt, затем по ID.
 type AlertQuery struct {
 	State    string
 	Audience string
 	Code     string
 	TripID   string
+	ID       string
 	Limit    int
 }
 
@@ -95,8 +96,11 @@ type AlertSource interface {
 	// Alerts возвращает оповещения арендатора по отбору q.
 	Alerts(ctx context.Context, tenantID string, q AlertQuery) ([]Alert, error)
 	// AckAlert переводит оповещение в ACK от имени actor и пишет запись
-	// аудита alert.ack; повтор возвращает прежнее состояние. Ошибка
-	// ErrNotFound - оповещения нет у арендатора.
+	// аудита alert.ack; повтор возвращает прежнее состояние (и дописывает
+	// запись, если её нет). Диспетчер подтверждает только оповещения
+	// диспетчера, инженер - оповещения обоих адресатов (то же правило, что у
+	// чтения). Ошибка ErrNotFound - оповещения нет у арендатора или его
+	// адресат закрыт роли actor.
 	AckAlert(ctx context.Context, tenantID, alertID string, actor Actor) (Alert, error)
 }
 

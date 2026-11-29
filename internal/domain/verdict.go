@@ -376,7 +376,12 @@ type StopCounts struct {
 //   - InputDigest - отпечаток множества наблюдений, прочитанных оценкой
 //     (ObservationDigest), InputMaxOffset - наибольший IngestOffset среди
 //     них: RevisionStore.Commit отклоняет ревизию с InputMaxOffset меньше,
-//     чем у последней (ErrStaleInput);
+//     чем у последней (ErrStaleInput); BeaconMaxOffset - наибольший
+//     StopBeaconVisit.IngestOffset посещений маяков, учтённых ревизией:
+//     автоматический пересчёт после окна автоматического пересчёта читает
+//     только посещения с номером не больше него, поэтому ручное решение,
+//     его отмена и переоценка, которые копируют поле, не делают ожидающие
+//     посещения учтёнными (решение заказчика 2);
 //   - PrevSHA256 и ContentSHA256 - хеш-цепочка ревизий: хранилище при
 //     Commit ставит PrevSHA256 = ContentSHA256 предыдущей ревизии (пусто
 //     для первой), затем ContentSHA256 = RevisionDigest(v); CommittedAt -
@@ -425,19 +430,20 @@ type Verdict struct {
 	Manual           *ManualDecision `json:"manual,omitempty"`
 	AutoResult       Tri             `json:"auto_result,omitempty"`
 
-	ServiceDate    string        `json:"service_date,omitempty"`
-	PolicySHA256   string        `json:"policy_sha256,omitempty"`
-	InputDigest    string        `json:"input_digest,omitempty"`
-	InputMaxOffset int64         `json:"input_max_offset,omitempty"`
-	PrevSHA256     string        `json:"prev_sha256,omitempty"`
-	ContentSHA256  string        `json:"content_sha256,omitempty"`
-	CommittedAt    time.Time     `json:"committed_at,omitzero"`
-	Actor          string        `json:"actor,omitempty"`
-	FinishTrigger  FinishTrigger `json:"finish_trigger,omitempty"`
-	FinishedAt     time.Time     `json:"finished_at,omitzero"`
-	AssignmentID   string        `json:"assignment_id,omitempty"`
-	Pending        PendingData   `json:"pending,omitzero"`
-	NeedsDecision  NeedsDecision `json:"needs_decision,omitzero"`
+	ServiceDate     string        `json:"service_date,omitempty"`
+	PolicySHA256    string        `json:"policy_sha256,omitempty"`
+	InputDigest     string        `json:"input_digest,omitempty"`
+	InputMaxOffset  int64         `json:"input_max_offset,omitempty"`
+	BeaconMaxOffset int64         `json:"beacon_max_offset,omitempty"`
+	PrevSHA256      string        `json:"prev_sha256,omitempty"`
+	ContentSHA256   string        `json:"content_sha256,omitempty"`
+	CommittedAt     time.Time     `json:"committed_at,omitzero"`
+	Actor           string        `json:"actor,omitempty"`
+	FinishTrigger   FinishTrigger `json:"finish_trigger,omitempty"`
+	FinishedAt      time.Time     `json:"finished_at,omitzero"`
+	AssignmentID    string        `json:"assignment_id,omitempty"`
+	Pending         PendingData   `json:"pending,omitzero"`
+	NeedsDecision   NeedsDecision `json:"needs_decision,omitzero"`
 }
 
 // FinishTrigger - чем завершён рейс (stream-07).

@@ -266,7 +266,7 @@ function RevokeForm({ card, onCancel, onDone }: { card: TripCard; onCancel: () =
   const submit = (ev: SyntheticEvent) => {
     ev.preventDefault();
     setBusy(true);
-    client.revokeDecision(card.trip_id).then(
+    client.revokeDecision(card.trip_id, card.revision).then(
       () => {
         setBusy(false);
         onDone('Ручное решение отменено', 'Рейс вернулся к автоматическому итогу.');

@@ -3,7 +3,7 @@
  * всем приложением (и над экраном входа), вход по ключу доступа или в
  * демо-режим, определение роли ключа, оболочка TL2 (рейл с разделами по
  * правам роли, настройками и профилем; верхняя полоса с партнёрами,
- * поиском, свежестью данных и уведомлениями; на телефоне - нижняя панель
+ * поиском, задержкой до сервера и уведомлениями; на телефоне - нижняя панель
  * с тремя разделами и меню «Ещё», где остальные разделы, профиль,
  * настройки, уведомления и выход) и экраны по маршруту hash-адреса. Обзор
  * во весь экран открывается без навигации и предназначен только для
@@ -14,12 +14,12 @@ import { ApiClient } from '../api/client';
 import { displayName, initials } from '../auth/profile';
 import { capabilitiesFor, detectRole, homeRoute, uiRole, type UiRole } from '../auth/role';
 import { browserSessionStore } from '../auth/session';
-import { Icon, type IconName } from '../components/Icon';
+import { ConnectionStatus } from '../components/ConnectionStatus';
+import { Icon } from '../components/Icon';
 import { Logo, Partners, RailLogo } from '../components/Logo';
 import { NoticeToasts, NotificationBell } from '../components/Notifications';
 import { ToastProvider, ToastViewport } from '../components/Toasts';
 import { Dialog, ErrorState, ListLink, Loading, NoAccess } from '../components/ui';
-import { freshnessView } from '../live/freshness';
 import { AuditScreen } from '../screens/Audit';
 import { DemoScreen } from '../screens/Demo';
 import { EtaScreen } from '../screens/Eta';
@@ -453,7 +453,7 @@ function RouteView({ route }: { route: Route }): ReactNode {
   }
 }
 
-/** Верхняя полоса: партнёры, поиск рейса или ТС, свежесть данных и уведомления; выход - в профиле, на телефоне - в меню «Ещё». */
+/** Верхняя полоса: партнёры, поиск рейса или ТС, задержка до сервера с историей связи и уведомления; выход - в профиле, на телефоне - в меню «Ещё». */
 function TopBar({ notices }: { notices: boolean }) {
   const [q, setQ] = useState('');
   const search = (ev: SyntheticEvent) => {
@@ -481,26 +481,8 @@ function TopBar({ notices }: { notices: boolean }) {
           }}
         />
       </form>
-      <FreshnessBadge />
+      <ConnectionStatus />
       {notices ? <NotificationBell /> : null}
     </header>
-  );
-}
-
-/** Значок свежести данных потока по виду. */
-const FRESH_ICON: Record<string, IconName> = { offline: 'offline', stale: 'alert', denied: 'key' };
-
-/** Метка свежести данных потока; при отсутствии сети и устаревших данных - красная плашка. */
-export function FreshnessBadge() {
-  const { state, online, now } = useLive();
-  const f = freshnessView(state, online, now);
-  const icon = FRESH_ICON[f.kind];
-  return (
-    <div className={`freshness freshness--${f.kind}`} title={f.detail}>
-      {icon ? <Icon name={icon} size={18} /> : <span className="freshness__dot" aria-hidden="true" />}
-      <span className="freshness__label" role="status">
-        {f.label}
-      </span>
-    </div>
   );
 }

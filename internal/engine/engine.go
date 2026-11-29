@@ -9,8 +9,9 @@
 // Кроме ports.Engine ядро реализует возможности волны 5: ports.TripRecomputer
 // (пересчёт рейса человеком по окнам пересчёта), ports.ReEvaluator
 // (переоценка окончательных вердиктов по новым правилам), ports.AlertSource
-// (оповещения), ports.MapReader (вариант маршрута и трек рейса) и
-// ports.Assigner (наряд и привязки устройств).
+// (оповещения), ports.MapReader (вариант маршрута и трек рейса),
+// ports.Assigner (наряд и привязки устройств) и ports.DecisionRevoker
+// (отмена ручного решения с проверкой ревизии).
 package engine
 
 import (
@@ -177,6 +178,7 @@ type Engine struct {
 	asgCfg  assign.Config
 	asg     ports.AssignmentStore
 	asgMu   sync.Mutex
+	seeded  bool
 	current atomic.Pointer[assignState]
 
 	mu        sync.Mutex
@@ -228,6 +230,7 @@ var (
 	_ ports.MapReader         = (*Engine)(nil)
 	_ ports.Assigner          = (*Engine)(nil)
 	_ ports.ClockOffsetReader = (*Engine)(nil)
+	_ ports.DecisionRevoker   = (*Engine)(nil)
 )
 
 // New проверяет конфигурацию и создаёт ядро. Ошибка ErrConfig возвращается,
@@ -633,20 +636,30 @@ func (e *Engine) Advance(ctx context.Context, asOf time.Time) ([]string, error) 
 
 // finishDue переводит рейсы due в FINISHED на момент asOf. Рейс с
 // окончательной последней ревизией получает FINISHED без отметки пересчёта,
-// а если окно автоматического пересчёта уже закрыто, ядро восстанавливает
-// его ожидающие данные (точки, принятые после окна и не учтённые ревизией).
-// Остальные рейсы отмечаются для пересчёта с поводом завершения.
-// Возвращает уведомления о восстановленных ожидающих данных.
+// а ядро восстанавливает его ожидающие данные (restorePending): точки и
+// посещения маяков, принятые после окна автоматического пересчёта и не
+// учтённые ревизией, и подмену ТС, записанную после окончания рейса и не
+// применённую человеком. Остальные рейсы отмечаются для пересчёта с поводом
+// завершения. Возвращает уведомления о восстановленных ожидающих данных
+// (trip.pending и оповещения).
 func (e *Engine) finishDue(ctx context.Context, due []string, asOf time.Time) ([]ports.Notification, error) {
 	var restored []string
+	var list []domain.VehicleAssignment
+	if len(due) > 0 && e.current.Load().any {
+		got, err := e.asg.Assignments(ctx, e.tenant, ports.AssignmentQuery{})
+		if err != nil {
+			return nil, err
+		}
+		list = got
+	}
 	for _, id := range due {
 		latest, had, err := e.revs.Latest(ctx, e.tenant, id)
 		if err != nil {
 			return nil, err
 		}
 		final := had && latest.Status == domain.StatusFinal
-		if final && e.stageAt(id, asOf) != domain.RecomputeAuto {
-			ok, err := e.restorePending(ctx, id, latest)
+		if final {
+			ok, err := e.restorePending(ctx, id, latest, asOf, list)
 			if err != nil {
 				return nil, err
 			}

@@ -162,11 +162,14 @@ func SortZones(zs []domain.InterferenceZone) {
 }
 
 // Beacons - посещения остановок по Bluetooth-маякам в памяти,
-// упорядоченные по устройству. Безопасно для конкурентного использования.
+// упорядоченные по устройству. Новое посещение получает IngestOffset - номер
+// сохранения, растущий в порядке записи (next). Безопасно для конкурентного
+// использования.
 type Beacons struct {
 	mu       sync.RWMutex
 	byDevice map[deviceKey][]domain.StopBeaconVisit
 	seen     map[beaconKey]bool
+	next     int64
 }
 
 // beaconKey - ключ посещения маяка.
@@ -182,8 +185,10 @@ func NewBeacons() *Beacons {
 	return &Beacons{byDevice: map[deviceKey][]domain.StopBeaconVisit{}, seen: map[beaconKey]bool{}}
 }
 
-// AddVisit реализует ports.BeaconStore. Пустые арендатор, источник,
-// устройство, маяк или нулевое время - ErrEmptyKey.
+// AddVisit реализует ports.BeaconStore: новое посещение сохраняется со
+// следующим номером сохранения IngestOffset (номер из v не используется).
+// Пустые арендатор, источник, устройство, маяк или нулевое время -
+// ErrEmptyKey.
 func (s *Beacons) AddVisit(ctx context.Context, v domain.StopBeaconVisit) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -198,6 +203,8 @@ func (s *Beacons) AddVisit(ctx context.Context, v domain.StopBeaconVisit) (bool,
 		return false, nil
 	}
 	s.seen[k] = true
+	s.next++
+	v.IngestOffset = s.next
 	dk := deviceKey{v.TenantID, v.DeviceID}
 	list := s.byDevice[dk]
 	at := sort.Search(len(list), func(i int) bool { return beaconBefore(v, list[i]) })

@@ -56,4 +56,13 @@ describe('demo summary', () => {
     expect(week.totals.trips_total).toBe(week.days.reduce((n, d) => n + (d.counts?.trips_total ?? 0), 0));
     expect(week.routes.reduce((n, r) => n + r.trips_total, 0)).toBe(week.totals.trips_total);
   });
+
+  it('answers the health check without a key, like transitlab-api', async () => {
+    const fetcher = demoFetcher(server());
+    const res = await fetcher('/healthz', { cache: 'no-store' });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ status: 'ok' });
+    await expect(new ApiClient('demo:dispatcher', '', fetcher).health()).resolves.toBeUndefined();
+    expect((await fetcher('/api/v1/me')).status).toBe(401);
+  });
 });

@@ -193,7 +193,6 @@ export function PoliciesScreen() {
               </select>
             </label>
           </div>
-          <p className="muted">Проверки перед публикацией: «Оба критерия A и B выключены - публикация запрещена», «Критерий A включён, но КП не заданы». Неполные данные: пробел больше {active.observation_gap_s} с, неизвестно при разрыве больше 300 с, покрытие не меньше 80 %.</p>
           {checks.map((c) => (
             <p key={c} className="field__error">
               <Icon name="alert" size={16} />

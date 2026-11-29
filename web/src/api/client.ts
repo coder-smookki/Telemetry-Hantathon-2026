@@ -2,7 +2,10 @@
  * HTTP-клиент API Transit Lab. Каждый запрос несёт ключ в заголовке
  * X-API-Key; ответы с ошибкой превращаются в ApiError с HTTP-статусом и
  * машинным кодом из тела {code, message}. Отсутствие сети - ApiError с
- * видом "offline", чтобы интерфейс показал отдельное состояние.
+ * видом "offline", чтобы интерфейс показал отдельное состояние. Запросы
+ * без ответа (сеть, таймаут) и ответы 5xx сообщаются подписчикам
+ * onFailure для истории связи с сервером; проверка связи health ходит в
+ * /healthz без ключа.
  */
 import type { ApiErrorBody, AuditPage, AuditRecord, EventQueue, EventState, LatLon, ManualResult, PolicyBook, PolicyDraftInput, PolicyPreview, QueueEvent, RevisionList, RoutePattern, ServerDaySummary, Track, TripCard, TripPage, RangeRecomputeResult, TripRecomputeResult, VehicleList, WhoAmI, ZoneChange, ZoneInput, ZoneList, ZoneSuggestion } from './types';
 
@@ -88,6 +91,22 @@ export function isMissingEndpoint(err: unknown): boolean {
 /** Функция HTTP-запроса; в тестах подменяется. */
 export type Fetcher = (input: string, init?: RequestInit) => Promise<Response>;
 
+/**
+ * Неудачный запрос API для истории связи: нет ответа (network - сеть,
+ * timeout - истекло время ожидания) или ответ сервера 5xx (server) с
+ * HTTP-статусом status (0 без ответа). Отменённые запросы и ответы 4xx
+ * сюда не попадают: это не сбой связи.
+ */
+export interface ApiFailure {
+  kind: 'network' | 'timeout' | 'server';
+  status: number;
+  method: string;
+  path: string;
+}
+
+/** Подписчик на неудачные запросы клиента. */
+export type ApiFailureListener = (failure: ApiFailure) => void;
+
 /** Фильтры списка рейсов: значения через запятую, как в контракте. */
 export interface TripFilter {
   lifecycle?: string[];
@@ -101,11 +120,49 @@ export class ApiClient {
   private readonly apiKey: string;
   private readonly baseUrl: string;
   private readonly fetcher: Fetcher;
+  private readonly failureListeners = new Set<ApiFailureListener>();
 
   constructor(apiKey: string, baseUrl = '', fetcher: Fetcher = (input, init) => fetch(input, init)) {
     this.apiKey = apiKey;
     this.baseUrl = baseUrl;
     this.fetcher = fetcher;
+  }
+
+  /** Подписка fn на неудачные запросы API этого клиента; возвращает отписку. */
+  onFailure(fn: ApiFailureListener): () => void {
+    this.failureListeners.add(fn);
+    return () => {
+      this.failureListeners.delete(fn);
+    };
+  }
+
+  /** Сообщает подписчикам о неудачном запросе failure. */
+  private reportFailure(failure: ApiFailure): void {
+    for (const fn of this.failureListeners) {
+      fn(failure);
+    }
+  }
+
+  /**
+   * Проверка связи: GET /healthz без ключа доступа и без кэша, тело ответа
+   * читается целиком. Ответ не 2xx и отсутствие ответа - ApiError; отмена
+   * по signal пробрасывается как AbortError. Подписчикам onFailure проверка
+   * не сообщает: её итоги учитывает сама история связи.
+   */
+  async health(signal?: AbortSignal): Promise<void> {
+    let res: Response;
+    try {
+      res = await this.fetcher(`${this.baseUrl}/healthz`, { method: 'GET', headers: { Accept: 'application/json' }, cache: 'no-store', signal });
+      await res.text();
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
+      throw new ApiError('offline', 0, 'NETWORK', 'network request failed');
+    }
+    if (!res.ok) {
+      throw new ApiError(kindForStatus(res.status), res.status, `HTTP_${String(res.status)}`, res.statusText);
+    }
   }
 
   /** Выполняет GET path и возвращает JSON ответа; ошибки - ApiError. */
@@ -142,9 +199,13 @@ export class ApiClient {
       if (err instanceof DOMException && err.name === 'AbortError') {
         throw err;
       }
+      this.reportFailure({ kind: err instanceof DOMException && err.name === 'TimeoutError' ? 'timeout' : 'network', status: 0, method, path });
       throw new ApiError('offline', 0, 'NETWORK', 'network request failed');
     }
     if (!res.ok) {
+      if (res.status >= 500) {
+        this.reportFailure({ kind: 'server', status: res.status, method, path });
+      }
       const errBody = await res.json().then(
         (b: unknown) => (typeof b === 'object' && b !== null ? (b as Partial<ApiErrorBody>) : {}),
         (): Partial<ApiErrorBody> => ({}),
@@ -212,9 +273,15 @@ export class ApiClient {
     return this.post<unknown>(`/api/v1/trips/${encodeURIComponent(tripId)}/decision`, { result, reason }, signal);
   }
 
-  /** Отмена ручного решения: рейс возвращается к автоматическому итогу. */
-  revokeDecision(tripId: string, signal?: AbortSignal): Promise<unknown> {
-    return this.delete<unknown>(`/api/v1/trips/${encodeURIComponent(tripId)}/decision`, signal);
+  /**
+   * Отмена ручного решения: рейс возвращается к автоматическому итогу.
+   * expectedRevision - ревизия, которую видит диспетчер: если последняя
+   * ревизия другая (решение уже заменил коллега), сервер отвечает 409
+   * REVISION_CHANGED и решение не снимает.
+   */
+  revokeDecision(tripId: string, expectedRevision?: number, signal?: AbortSignal): Promise<unknown> {
+    const q = expectedRevision !== undefined && expectedRevision > 0 ? `?expected_revision=${String(expectedRevision)}` : '';
+    return this.delete<unknown>(`/api/v1/trips/${encodeURIComponent(tripId)}/decision${q}`, signal);
   }
 
   /** Пересчёт решения рейса по всей истории наблюдений (инженер данных). */

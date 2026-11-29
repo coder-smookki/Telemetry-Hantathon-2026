@@ -59,15 +59,25 @@ func TestTripViewWave5Fields(t *testing.T) {
 }
 
 // TestBucketOf проверяет корзину рейса по ревизии (product-06, общее
-// правило ports.BucketOf ядра и API): доказанный
-// «Незачёт» отделён от ожидающего данных и от ошибки настройки, ручные
-// решения и снятие рейса - отдельные корзины, неизвестная причина никогда
-// не считается доказанной.
+// правило ports.BucketOf ядра и API): доказанный «Незачёт» - только когда
+// итог решили доказанные критерии (объединение A и B или критерий C -
+// FAIL); «Незачёт» из неизвестного (INSUFFICIENT_EVIDENCE) не доказан, даже
+// если у критерия, который итог не решил, есть доказанная причина (A FAIL
+// при B PASS под OR, рейс case2 2R: A UNKNOWN, B FAIL, C UNKNOWN без
+// движения вдоль трассы, находка VA-5), и отделён от ошибки настройки;
+// ручные решения и снятие рейса - отдельные корзины, неизвестная причина
+// никогда не считается доказанной.
 func TestBucketOf(t *testing.T) {
 	manual := func(r domain.Tri, k domain.DecisionKind) *domain.ManualDecision {
 		return &domain.ManualDecision{Result: r, Kind: k}
 	}
 	fin := domain.LifecycleFinished
+	crit := func(state domain.Tri, reasons ...string) domain.Criterion {
+		return domain.Criterion{Enabled: true, State: state, Reasons: reasons}
+	}
+	failed := func(combined domain.Tri, c domain.Criterion, reasons ...string) domain.Verdict {
+		return domain.Verdict{Revision: 3, Lifecycle: fin, Status: domain.StatusFinal, Result: domain.TriFail, Combined: combined, C: c, ReasonCodes: reasons}
+	}
 	cases := []struct {
 		name string
 		v    domain.Verdict
@@ -79,12 +89,17 @@ func TestBucketOf(t *testing.T) {
 		{"manual fail", domain.Verdict{Revision: 2, Lifecycle: fin, Result: domain.TriFail, Manual: manual(domain.TriFail, domain.DecisionFail)}, ports.BucketFailedManual},
 		{"in progress", domain.Verdict{Revision: 1, Lifecycle: domain.LifecycleInProgress, Result: domain.TriFail, ReasonCodes: []string{domain.ReasonOffRoute}}, ports.BucketInProgress},
 		{"credited", domain.Verdict{Revision: 3, Lifecycle: fin, Result: domain.TriPass}, ports.BucketCreditedAuto},
-		{"proven by deviation", domain.Verdict{Revision: 3, Lifecycle: fin, Result: domain.TriFail, ReasonCodes: []string{domain.ReasonObservationGap, domain.ReasonOffRoute}}, ports.BucketFailedProven},
-		{"proven by skipped section", domain.Verdict{Revision: 3, Lifecycle: fin, Result: domain.TriFail, ReasonCodes: []string{domain.ReasonSectionSkipped}}, ports.BucketFailedProven},
-		{"config error", domain.Verdict{Revision: 3, Lifecycle: fin, Result: domain.TriFail, ReasonCodes: []string{domain.ReasonInsufficientEvidence, domain.ReasonNoCheckpoints}}, ports.BucketFailedConfig},
-		{"waiting for data", domain.Verdict{Revision: 3, Lifecycle: fin, Result: domain.TriFail, ReasonCodes: []string{domain.ReasonInsufficientEvidence, domain.ReasonGNSSInterference}}, ports.BucketFailedData},
-		{"no movement along the route", domain.Verdict{Revision: 3, Lifecycle: fin, Result: domain.TriFail, ReasonCodes: []string{domain.ReasonNoRouteMovement}}, ports.BucketFailedData},
-		{"unknown reason", domain.Verdict{Revision: 3, Lifecycle: fin, Result: domain.TriFail, ReasonCodes: []string{"SOMETHING_NEW"}}, ports.BucketFailedData},
+		{"proven by deviation", failed(domain.TriPass, crit(domain.TriFail, domain.ReasonOffRoute), domain.ReasonOffRoute, domain.ReasonObservationGap), ports.BucketFailedProven},
+		{"proven by skipped section", failed(domain.TriPass, crit(domain.TriFail, domain.ReasonSectionSkipped), domain.ReasonSectionSkipped), ports.BucketFailedProven},
+		{"proven by checkpoints and stops", failed(domain.TriFail, crit(domain.TriPass), domain.ReasonCheckpointMissed, domain.ReasonStopShareBelowMin), ports.BucketFailedProven},
+		{"checkpoint miss masked by stops under OR", failed(domain.TriPass, crit(domain.TriUnknown, domain.ReasonObservationGap), domain.ReasonCheckpointMissed, domain.ReasonObservationGap, domain.ReasonInsufficientEvidence), ports.BucketFailedData},
+		{"case2 2R: stops out of window, no movement along the route", failed(domain.TriUnknown, crit(domain.TriUnknown, domain.ReasonNoRouteMovement, domain.ReasonObservationGap),
+			domain.ReasonStopOutOfWindow, domain.ReasonNoRouteMovement, domain.ReasonObservationGap, domain.ReasonInsufficientEvidence), ports.BucketFailedData},
+		{"config error", failed(domain.TriUnknown, crit(domain.TriPass), domain.ReasonNoCheckpoints, domain.ReasonInsufficientEvidence), ports.BucketFailedConfig},
+		{"masked proven reason with a config error", failed(domain.TriUnknown, crit(domain.TriUnknown), domain.ReasonStopOutOfWindow, domain.ReasonAssignmentUnresolved), ports.BucketFailedConfig},
+		{"waiting for data", failed(domain.TriPass, crit(domain.TriUnknown, domain.ReasonGNSSInterference), domain.ReasonGNSSInterference, domain.ReasonInsufficientEvidence), ports.BucketFailedData},
+		{"no movement along the route", failed(domain.TriPass, crit(domain.TriUnknown, domain.ReasonNoRouteMovement), domain.ReasonNoRouteMovement), ports.BucketFailedData},
+		{"unknown reason", failed(domain.TriUnknown, crit(domain.TriUnknown), "SOMETHING_NEW"), ports.BucketFailedData},
 	}
 	for _, c := range cases {
 		if got := ports.BucketOf(c.v); got != c.want {
@@ -93,7 +108,9 @@ func TestBucketOf(t *testing.T) {
 	}
 	rapid.Check(t, func(rt *rapid.T) {
 		codes := []string{domain.ReasonOffRoute, domain.ReasonInsufficientEvidence, domain.ReasonNoSchedule, domain.ReasonObservationGap, domain.ReasonCheckpointMissed, "X"}
-		v := domain.Verdict{Revision: rapid.IntRange(1, 9).Draw(rt, "rev"), Lifecycle: fin, Result: domain.TriFail}
+		tri := []domain.Tri{domain.TriPass, domain.TriFail, domain.TriUnknown}
+		v := domain.Verdict{Revision: rapid.IntRange(1, 9).Draw(rt, "rev"), Lifecycle: fin, Status: domain.StatusFinal, Result: domain.TriFail,
+			Combined: rapid.SampledFrom(tri).Draw(rt, "combined"), C: crit(rapid.SampledFrom(tri).Draw(rt, "c"))}
 		for range rapid.IntRange(0, 4).Draw(rt, "n") {
 			v.ReasonCodes = append(v.ReasonCodes, rapid.SampledFrom(codes).Draw(rt, "code"))
 		}
@@ -101,12 +118,9 @@ func TestBucketOf(t *testing.T) {
 		if got == ports.BucketCreditedAuto || got == ports.BucketCreditedManual || got == "" {
 			rt.Fatalf("a finished FAIL is never credited: %q for %v", got, v.ReasonCodes)
 		}
-		proven := false
-		for _, c := range v.ReasonCodes {
-			proven = proven || domain.ReasonClassOf(c) == domain.ReasonClassProven
-		}
-		if (got == ports.BucketFailedProven) != proven {
-			rt.Fatalf("proven bucket %q for %v", got, v.ReasonCodes)
+		decided := v.Combined == domain.TriFail || v.C.State == domain.TriFail
+		if (got == ports.BucketFailedProven) != decided {
+			rt.Fatalf("proven bucket %q for combined %s C %s reasons %v", got, v.Combined, v.C.State, v.ReasonCodes)
 		}
 	})
 }

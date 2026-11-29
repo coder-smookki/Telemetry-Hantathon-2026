@@ -108,6 +108,40 @@ func TestAlertAck(t *testing.T) {
 	}
 }
 
+// TestAlertAckRespectsAudience проверяет правило адресата при
+// подтверждении (product-08, находка R5-07): диспетчер, которому чтение
+// оповещений инженера закрыто, не может и подтвердить оповещение инженера
+// по предсказуемому идентификатору - 403 FORBIDDEN без содержания
+// оповещения, запись access.denied, оповещение остаётся NEW; инженер
+// подтверждает его; оповещение диспетчера диспетчер подтверждает как раньше.
+func TestAlertAckRespectsAudience(t *testing.T) {
+	eng := newFakeEngine()
+	plan := alertAt("PLAN_MISSING:2026-11-25", domain.ReasonPlanMissing, ports.AudienceEngineer, 3)
+	plan.Note, plan.ServiceDate = "Пришли точки ГЛОНАСС/GPS за дату 2026-11-25", "2026-11-25"
+	own := alertAt("TRIP_NOT_STARTED:T1", ports.AlertTripNotStarted, ports.AudienceDispatcher, 4)
+	eng.state5().alerts = []ports.Alert{plan, own}
+	h := newTestAPI(t, eng, nil)
+	rec := do(t, h, http.MethodPost, "/api/v1/alerts/PLAN_MISSING:2026-11-25/ack", keyDispatcher, "", "")
+	if rec.Code != http.StatusForbidden || decodeError(t, rec.Body.Bytes()).Code != CodeForbidden || strings.Contains(rec.Body.String(), "2026-11-25") {
+		t.Fatalf("dispatcher ACK of an engineer alert: %d %s", rec.Code, rec.Body)
+	}
+	if st := eng.state5().alerts[0]; st.State != ports.AlertNew || st.AckedBy != "" {
+		t.Fatalf("engineer alert changed by the dispatcher: %+v", st)
+	}
+	if len(eng.audit) != 1 || eng.audit[0].Action != ports.AuditAccessDenied || eng.audit[0].Actor != "disp-1" {
+		t.Fatalf("refused ACK must be audited: %+v", eng.audit)
+	}
+	var got ports.Alert
+	rec = do(t, h, http.MethodPost, "/api/v1/alerts/PLAN_MISSING:2026-11-25/ack", keyEngineer, "", "")
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != http.StatusOK || got.State != ports.AlertAcked || got.AckedBy != "eng-1" {
+		t.Fatalf("engineer ACK: %d %s", rec.Code, rec.Body)
+	}
+	rec = do(t, h, http.MethodPost, "/api/v1/alerts/TRIP_NOT_STARTED:T1/ack", keyDispatcher, "", "")
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != http.StatusOK || got.State != ports.AlertAcked {
+		t.Fatalf("dispatcher ACK of a dispatcher alert: %d %s", rec.Code, rec.Body)
+	}
+}
+
 // TestAlertPagesProperty проверяет курсор оповещений свойством: при любом
 // наборе оповещений (в том числе с одинаковым моментом срабатывания) и
 // любом размере страницы страницы по курсору выдают каждое оповещение

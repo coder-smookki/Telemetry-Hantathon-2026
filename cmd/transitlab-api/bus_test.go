@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -223,9 +224,16 @@ func (w *wave5Engine) AssignmentSuggestions(context.Context, string, string) ([]
 	return []domain.AssignmentSuggestion{}, nil
 }
 
+// RevokeDecisionAt отмечает вызов с ожидаемой ревизией.
+func (w *wave5Engine) RevokeDecisionAt(_ context.Context, _, _ string, expected int, _ ports.Actor) (domain.Verdict, error) {
+	w.calls = append(w.calls, fmt.Sprintf("revoke@%d", expected))
+	return domain.Verdict{Revision: expected + 1}, nil
+}
+
 // TestBusEngineWave5Capabilities проверяет правило контракта волны 5
 // (обёртка режима брокера пробрасывает возможности): чтение карты, наряда и
-// предложений идёт в ядро чтения, назначение, привязка, пересчёт рейса,
+// предложений и отмена решения с проверкой ревизии (R5-09) идут в ядро
+// чтения, назначение, привязка, пересчёт рейса,
 // переоценка, оповещения и оценки часов отвечают ports.ErrNotSupported (их
 // ведёт рабочий процесс приёма), а ядро без возможности - тоже
 // ErrNotSupported, а не паникой.
@@ -244,6 +252,9 @@ func TestBusEngineWave5Capabilities(t *testing.T) {
 	}
 	if _, err := eng.(ports.Assigner).AssignmentSuggestions(ctx, "t1", ""); err != nil {
 		t.Fatal(err)
+	}
+	if v, err := eng.(ports.DecisionRevoker).RevokeDecisionAt(ctx, "t1", "trip", 4, ports.Actor{ID: "disp-1"}); err != nil || v.Revision != 5 || !slices.Contains(inner.calls, "revoke@4") {
+		t.Fatalf("RevokeDecisionAt = %+v, %v (calls %v)", v, err, inner.calls)
 	}
 	notSupported := map[string]error{}
 	_, notSupported["assign"] = eng.(ports.Assigner).Assign(ctx, domain.VehicleAssignment{}, ports.Actor{})

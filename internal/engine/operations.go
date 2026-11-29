@@ -60,6 +60,9 @@ const suggestionTTL = 30 * time.Second
 // и охват на ту же базу) новой ревизии не создаёт и возвращает ревизию
 // решения; повтор с тем же d.IdempotencyKey и тем же содержанием
 // возвращает первую ревизию, с другим содержанием - ErrIdempotencyConflict.
+// Оба повтора дописывают запись decision.set, если первая попытка
+// сохранила ревизию, но не записала аудит (повтор после сбоя: веб-клиент
+// всегда передаёт ключ, R5-05).
 // Запись идёт через compare-and-swap цепочки ревизий, поэтому решение,
 // принятое в одном процессе, не теряется при пересчёте в другом: пересчёт
 // читает последнюю ревизию и сохраняет её ручное решение.
@@ -91,14 +94,20 @@ func (e *Engine) Decide(ctx context.Context, d domain.ManualDecision, actor port
 	if !had {
 		return domain.Verdict{}, fmt.Errorf("%w: trip %s", ports.ErrNotEvaluated, d.TripID)
 	}
-	if d.IdempotencyKey != "" {
-		if v, found, err := e.idempotentDecision(ctx, d); found || err != nil {
-			return v, err
-		}
-	}
 	rec := ports.AuditRecord{
 		TenantID: e.tenant, Actor: actor.ID, Role: actor.Role, Action: ports.AuditDecisionSet,
 		TripID: d.TripID, Result: string(d.Result), Reason: reason,
+	}
+	if d.IdempotencyKey != "" {
+		v, found, err := e.idempotentDecision(ctx, d)
+		if err != nil {
+			return domain.Verdict{}, err
+		}
+		if found {
+			rec.Revision = v.Revision
+			rec.Detail = decisionDetail(*v.Manual)
+			return v, e.repairRevisionAudit(ctx, rec)
+		}
 	}
 	if repeatsDecision(latest, d) {
 		rec.Revision = latest.Revision
@@ -228,13 +237,26 @@ func decisionDetail(d domain.ManualDecision) string {
 
 // RevokeDecision реализует ports.Engine: новая ревизия строится из
 // последней снятием ручного решения, итог возвращается к автоматическому,
-// состояние «нужно повторное решение» снимается.
+// состояние «нужно повторное решение» снимается (RevokeDecisionAt без
+// проверки ревизии).
 func (e *Engine) RevokeDecision(ctx context.Context, tenantID, tripID string, actor ports.Actor) (domain.Verdict, error) {
+	return e.RevokeDecisionAt(ctx, tenantID, tripID, 0, actor)
+}
+
+// RevokeDecisionAt реализует ports.DecisionRevoker: отмена ручного решения,
+// если последняя ревизия рейса - expected (0 - без проверки), иначе
+// ErrRevisionChanged (product-03, R5-09). Повтор отмены тем же исполнителем
+// (последняя ревизия - его отмена, заменившая ревизию expected) новой
+// ревизии не создаёт и дописывает пропавшую запись аудита decision.revoke.
+func (e *Engine) RevokeDecisionAt(ctx context.Context, tenantID, tripID string, expected int, actor ports.Actor) (domain.Verdict, error) {
 	if err := e.ownTrip(tenantID, tripID); err != nil {
 		return domain.Verdict{}, err
 	}
 	if actor.ID == "" {
 		return domain.Verdict{}, fmt.Errorf("%w: не указан исполнитель", ports.ErrInvalid)
+	}
+	if expected < 0 {
+		return domain.Verdict{}, fmt.Errorf("%w: номер ревизии не меньше 1", ports.ErrInvalid)
 	}
 	lk := e.tripLock(tripID)
 	lk.Lock()
@@ -244,7 +266,8 @@ func (e *Engine) RevokeDecision(ctx context.Context, tenantID, tripID string, ac
 		if err != nil {
 			return domain.Verdict{}, err
 		}
-		if had && latest.Manual == nil && strings.HasPrefix(latest.ChangeReason, triggerManualRevoke) {
+		repeat := expected == 0 || (latest.Supersedes != nil && *latest.Supersedes == expected)
+		if had && latest.Manual == nil && strings.HasPrefix(latest.ChangeReason, triggerManualRevoke) && latest.Actor == actor.ID && repeat {
 			missing, err := e.decisionAuditMissing(ctx, ports.AuditRecord{TenantID: e.tenant, Actor: actor.ID, Action: ports.AuditDecisionRevoke, TripID: tripID})
 			if err != nil {
 				return domain.Verdict{}, err
@@ -256,6 +279,12 @@ func (e *Engine) RevokeDecision(ctx context.Context, tenantID, tripID string, ac
 				})
 				return e.stamp(latest), err
 			}
+			if expected > 0 {
+				return e.stamp(latest), nil
+			}
+		}
+		if had && expected > 0 && latest.Revision != expected {
+			return domain.Verdict{}, fmt.Errorf("%w: trip %s: latest revision %d, revocation requested on %d", ports.ErrRevisionChanged, tripID, latest.Revision, expected)
 		}
 		if !had || latest.Manual == nil {
 			return domain.Verdict{}, fmt.Errorf("%w: trip %s", ports.ErrNoDecision, tripID)
@@ -266,6 +295,9 @@ func (e *Engine) RevokeDecision(ctx context.Context, tenantID, tripID string, ac
 		w.Actor = actor.ID
 		w.ChangeReason = triggerManualRevoke + ": " + strings.Join(changeList(latest, w), "; ")
 		saved, err := e.revs.Commit(ctx, w, latest.Revision)
+		if retryable(err) && expected > 0 {
+			return domain.Verdict{}, fmt.Errorf("%w: trip %s changed while the revocation was recorded: %v", ports.ErrRevisionChanged, tripID, err)
+		}
 		if retryable(err) && attempt+1 < commitAttempts {
 			continue
 		}
@@ -599,6 +631,38 @@ func (e *Engine) repairDecisionAudit(ctx context.Context, rec ports.AuditRecord)
 	rec.Detail = auditRepairNote
 	_, err = e.recordChange(ctx, rec)
 	return err
+}
+
+// repairRevisionAudit дописывает запись аудита rec (действие rec.Action по
+// ревизии rec.Revision рейса rec.TripID), если в журнале рейса нет записи
+// этого действия с этим номером ревизии: повтор запроса с ключом
+// идемпотентности после сбоя записи аудита. Поиск по номеру ревизии, а не
+// по последней записи решения, поэтому повтор после чужого более позднего
+// решения не создаёт второй записи.
+func (e *Engine) repairRevisionAudit(ctx context.Context, rec ports.AuditRecord) error {
+	got, err := e.audit.Audit(ctx, rec.TenantID, ports.AuditQuery{TripID: rec.TripID, Action: rec.Action})
+	if err != nil {
+		return err
+	}
+	for _, r := range got {
+		if r.Revision == rec.Revision {
+			return nil
+		}
+	}
+	rec.Detail = joinDetail(rec.Detail, auditRepairNote)
+	_, err = e.recordChange(ctx, rec)
+	return err
+}
+
+// joinDetail объединяет непустые части пояснения записи аудита через "; ".
+func joinDetail(parts ...string) string {
+	var keep []string
+	for _, p := range parts {
+		if p != "" {
+			keep = append(keep, p)
+		}
+	}
+	return strings.Join(keep, "; ")
 }
 
 // decisionAuditMissing сообщает, что последняя запись ручного решения рейса

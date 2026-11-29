@@ -55,6 +55,13 @@ async function signIn(page: Page, key: string): Promise<void> {
   await page.getByRole('button', { name: 'Войти' }).click();
 }
 
+/** Ждёт работающего потока изменений и измеренной задержки до сервера в индикаторе связи верхней полосы. */
+async function expectLive(page: Page): Promise<void> {
+  const conn = page.locator('.topbar .conn');
+  await expect(conn).toHaveAttribute('data-stream', 'up');
+  await expect(conn.getByRole('button', { name: /^Задержка до сервера .+ мс/ })).toBeVisible();
+}
+
 /** Дата обслуживания синтетического плана (план в UTC). */
 function planDate(): string {
   const plan = JSON.parse(readFileSync(join(env('E2E_WORK_DIR'), 'plan.json'), 'utf8')) as { trips: { planned_start: string }[] };
@@ -268,7 +275,7 @@ test('dispatcher gets a toast and a badge when a vehicle stops sending data', as
   test.setTimeout(150_000);
   const errors = trackErrors(page);
   await signIn(page, env('E2E_DISPATCHER_KEY'));
-  await expect(page.locator('.freshness__label')).toHaveText('В реальном времени');
+  await expectLive(page);
   const plan = JSON.parse(readFileSync(join(env('E2E_WORK_DIR'), 'plan.json'), 'utf8')) as { patterns: { shape: { lat: number; lon: number }[] }[] };
   const origin = plan.patterns[0]?.shape[0];
   if (!origin) {

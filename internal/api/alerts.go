@@ -148,9 +148,12 @@ func (s *server) handleAlerts(w http.ResponseWriter, r *http.Request) {
 
 // handleAckAlert переводит оповещение арендатора ключа в ACK от имени
 // ключа (взято в работу), чтобы второй человек не разбирал его повторно;
-// повтор возвращает прежнее состояние. Идентификатор с неверным
-// экранированием или длиннее 256 байт - 400 INVALID_PARAMETER, оповещение
-// не найдено у арендатора - 404 ALERT_NOT_FOUND.
+// повтор возвращает прежнее состояние. Адресат проверяется тем же
+// правилом, что у чтения (alertAudience): диспетчер не подтверждает
+// оповещения инженера - 403 FORBIDDEN и запись access.denied, содержание
+// оповещения не отдаётся (R5-07). Идентификатор с неверным экранированием
+// или длиннее 256 байт - 400 INVALID_PARAMETER, оповещение не найдено у
+// арендатора - 404 ALERT_NOT_FOUND.
 func (s *server) handleAckAlert(w http.ResponseWriter, r *http.Request) {
 	k, _ := keyFrom(r.Context())
 	id, valid := unescapedParam(r, "alertID")
@@ -160,6 +163,21 @@ func (s *server) handleAckAlert(w http.ResponseWriter, r *http.Request) {
 	}
 	src, ok := s.alertSource(w)
 	if !ok {
+		return
+	}
+	found, err := src.Alerts(r.Context(), k.TenantID, ports.AlertQuery{ID: id, Limit: 1})
+	if err != nil {
+		s.opError(w, "ack alert", err, CodeAlertNotFound)
+		return
+	}
+	found = slices.DeleteFunc(found, func(a ports.Alert) bool { return a.TenantID != k.TenantID || a.ID != id })
+	if len(found) == 0 {
+		writeError(w, http.StatusNotFound, CodeAlertNotFound, "оповещение не найдено")
+		return
+	}
+	if _, allowed := alertAudience(k, found[0].Audience); !allowed {
+		s.denied(r, k, "dispatcher acknowledged an alert of audience "+found[0].Audience)
+		writeError(w, http.StatusForbidden, CodeForbidden, "диспетчер подтверждает только оповещения диспетчера")
 		return
 	}
 	a, err := src.AckAlert(r.Context(), k.TenantID, id, actor(k))

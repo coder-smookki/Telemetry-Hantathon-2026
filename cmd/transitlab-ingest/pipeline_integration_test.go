@@ -57,14 +57,15 @@ type sentMsg struct {
 }
 
 type env struct {
-	t        *testing.T
-	dsn      string
-	pool     *pgxpool.Pool
-	st       *postgres.Store
-	fleet    busload.Fleet
-	planPath string
-	topo     bus.Topology
-	sent     []sentMsg
+	dayStartS int
+	t         *testing.T
+	dsn       string
+	pool      *pgxpool.Pool
+	st        *postgres.Store
+	fleet     busload.Fleet
+	planPath  string
+	topo      bus.Topology
+	sent      []sentMsg
 }
 
 type instance struct {
@@ -111,7 +112,8 @@ func newEnv(t *testing.T, fleet busload.Fleet) *env {
 		t.Fatal(err)
 	}
 	e.st = postgres.New(e.pool, postgres.WithDirtyRanges())
-	raw, err := json.Marshal(fleet.Plan())
+	e.dayStartS = awayServiceDayStart(time.Now())
+	raw, err := json.Marshal(e.plan())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +293,7 @@ func (e *env) waitIdle(timeout time.Duration) {
 func (e *env) reference(asOf time.Time) map[string]engine.Decision {
 	e.t.Helper()
 	ctx := context.Background()
-	eng, err := engine.New(engine.Config{TenantID: itTenant, Plan: e.fleet.Plan(), Policy: domain.DefaultPolicy("default", 100), Clock: func() time.Time { return asOf }})
+	eng, err := engine.New(engine.Config{TenantID: itTenant, Plan: e.plan(), Policy: domain.DefaultPolicy("default", 100), Clock: func() time.Time { return asOf }})
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -361,6 +363,29 @@ func (e *env) uniquePoints() int {
 		}
 	}
 	return len(ids)
+}
+
+// awayServiceDayStart возвращает начало суток обслуживания плана теста в
+// секундах после полуночи UTC, отстоящее от момента now на 12 часов. Рейсы
+// тестов (pastFleet - 3 часа назад, liveFleet - 30 минут назад) и данные,
+// принятые по ходу теста, попадают в одни сутки обслуживания, и окно
+// автоматического пересчёта (решение заказчика 2: до начала следующих
+// суток обслуживания) не закрывается посреди теста, в какое бы время его ни
+// запустили. С полуночью в начале суток тесты опоздавших данных падали
+// с 00:00 до 03:45 UTC: рейс трёхчасовой давности относился к прошлым
+// суткам, и опоздавшие точки по правилу ждали человека.
+func awayServiceDayStart(now time.Time) int {
+	u := now.UTC()
+	return (u.Hour()*3600 + u.Minute()*60 + u.Second() + 12*3600) % 86400
+}
+
+// plan возвращает план парка теста с началом суток обслуживания, выбранным
+// при создании окружения (awayServiceDayStart): его публикует рабочий
+// процесс, по нему же считает эталон reference и его же дополняют тесты.
+func (e *env) plan() domain.Plan {
+	p := e.fleet.Plan()
+	p.ServiceDayStartS = e.dayStartS
+	return p
 }
 
 func pastFleet(vehicles, detourEvery int) busload.Fleet {
@@ -749,7 +774,7 @@ func TestRelayFanOutDedup(t *testing.T) {
 func TestBeaconVisitReachesTripInBusMode(t *testing.T) {
 	fleet := pastFleet(1, 0)
 	e := newEnv(t, fleet)
-	plan := fleet.Plan()
+	plan := e.plan()
 	plan.Patterns[0].Stops[2].BeaconID = "BCN-IT-3"
 	raw, err := json.Marshal(plan)
 	if err != nil {

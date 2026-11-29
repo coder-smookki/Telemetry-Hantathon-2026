@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ApiClient, ApiError, actionErrorMessage, errorMessage, isMissingEndpoint, kindForStatus, listItems, validLatLon, type Fetcher } from './client';
+import { ApiClient, ApiError, actionErrorMessage, errorMessage, isMissingEndpoint, kindForStatus, listItems, validLatLon, type ApiFailure, type Fetcher } from './client';
 
 interface Call {
   url: string;
@@ -89,7 +89,7 @@ describe('api client', () => {
     expect(h.get('Content-Type')).toBe('application/json');
   });
 
-  it('revokes a decision with DELETE and accepts an empty 204 answer', async () => {
+  it('revokes a decision with DELETE on the revision the dispatcher sees and accepts an empty 204 answer', async () => {
     const calls: Call[] = [];
     const c = new ApiClient('key', '', (url, init) => {
       calls.push({ url, init });
@@ -99,6 +99,8 @@ describe('api client', () => {
     expect(calls[0]).toMatchObject({ url: '/api/v1/trips/T1/decision', init: { method: 'DELETE' } });
     await expect(c.deleteZone('z 1')).resolves.toBeUndefined();
     expect(calls[1]?.url).toBe('/api/v1/zones/z%201');
+    await c.revokeDecision('T 2', 7);
+    expect(calls[2]).toMatchObject({ url: '/api/v1/trips/T%202/decision?expected_revision=7', init: { method: 'DELETE' } });
   });
 
   it('sends recompute, zone and summary requests to the contract paths', async () => {
@@ -143,6 +145,55 @@ describe('api client', () => {
     const bad = await new ApiClient('key', '', fakeFetch(400, { code: 'INVALID_PARAMETER', message: 'reason must be 1-500 printable characters' })).decide('T1', 'FAIL', '').catch((e: unknown) => e);
     expect(actionErrorMessage(bad)).toContain('причину');
     expect(actionErrorMessage(bad)).not.toMatch(/[A-Za-z]{3,}/);
+  });
+
+  it('reports requests without an answer and 5xx answers to failure subscribers', async () => {
+    const failures: ApiFailure[] = [];
+    let status = 503;
+    let mode: 'answer' | 'network' | 'timeout' | 'abort' = 'answer';
+    const c = new ApiClient('key', '', (url) => {
+      if (mode === 'network') {
+        return Promise.reject(new TypeError('Failed to fetch'));
+      }
+      if (mode === 'timeout') {
+        return Promise.reject(new DOMException('signal timed out', 'TimeoutError'));
+      }
+      if (mode === 'abort') {
+        return Promise.reject(new DOMException('aborted', 'AbortError'));
+      }
+      return Promise.resolve(new Response(JSON.stringify({ code: 'X', message: url }), { status }));
+    });
+    const off = c.onFailure((f) => failures.push(f));
+    await c.vehicles().catch(() => undefined);
+    status = 404;
+    await c.trip('T1').catch(() => undefined);
+    mode = 'network';
+    await c.summary('2026-11-29').catch(() => undefined);
+    mode = 'timeout';
+    await c.me().catch(() => undefined);
+    mode = 'abort';
+    await c.me().catch(() => undefined);
+    await c.health().catch(() => undefined);
+    off();
+    mode = 'network';
+    await c.vehicles().catch(() => undefined);
+    expect(failures).toEqual([
+      { kind: 'server', status: 503, method: 'GET', path: '/api/v1/vehicles' },
+      { kind: 'network', status: 0, method: 'GET', path: '/api/v1/summary?date=2026-11-29' },
+      { kind: 'timeout', status: 0, method: 'GET', path: '/api/v1/me' },
+    ]);
+  });
+
+  it('checks the connection on /healthz without the key and without cache', async () => {
+    const calls: Call[] = [];
+    const ok = new ApiClient('secret-key-value', '', fakeFetch(200, { status: 'ok' }, calls));
+    await expect(ok.health()).resolves.toBeUndefined();
+    expect(calls[0]?.url).toBe('/healthz');
+    expect(calls[0]?.init?.cache).toBe('no-store');
+    expect(new Headers(calls[0]?.init?.headers).has('X-API-Key')).toBe(false);
+    await expect(new ApiClient('k', '', fakeFetch(502, {})).health()).rejects.toMatchObject({ kind: 'server', status: 502 });
+    await expect(new ApiClient('k', '', () => Promise.reject(new TypeError('Failed to fetch'))).health()).rejects.toMatchObject({ kind: 'offline', status: 0 });
+    await expect(new ApiClient('k', '', () => Promise.reject(new DOMException('aborted', 'AbortError'))).health()).rejects.toMatchObject({ name: 'AbortError' });
   });
 
   it('reads lists given as arrays or as items objects', () => {

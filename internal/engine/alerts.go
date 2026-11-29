@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,8 +18,12 @@ const defaultAlertLimit = 10000
 
 // alertBook - оповещения по арендаторам в памяти процесса (бэклог 23): одно
 // оповещение на условие (ID - ключ дедупликации), переходы только вперёд
-// NEW -> ACK -> RESOLVED или NEW -> RESOLVED. При переполнении вытесняются
-// самые старые разрешённые оповещения, затем самые старые. Безопасна для
+// NEW -> ACK -> RESOLVED или NEW -> RESOLVED. При переполнении вытесняется
+// самое старое разрешённое оповещение, а без разрешённых - самое старое
+// оповещение самого многочисленного кода (evict): поток оповещений одного
+// условия (PLAN_MISSING по тысячам дат от трекера со сбитыми часами,
+// telemetry-03) вытесняет сам себя, а не действующие оповещения других
+// кодов и адресатов (TRIP_NOT_STARTED, NEEDS_NEW_DECISION). Безопасна для
 // конкурентного использования; блокировка не берётся под e.mu наоборот,
 // поэтому её можно вызывать и под e.mu.
 type alertBook struct {
@@ -60,7 +65,7 @@ func (b *alertBook) raise(a ports.Alert) (ports.Alert, bool) {
 		if a.Count == 0 {
 			a.Count = 1
 		}
-		b.evict(list)
+		b.evict(list, a.Code)
 	case cur.State == ports.AlertResolved:
 		a.State, a.RaisedAt = ports.AlertNew, cur.RaisedAt
 		if a.Count == 0 {
@@ -114,15 +119,15 @@ func (b *alertBook) resolve(tenantID, id string, at time.Time) (ports.Alert, boo
 	return cloneAlert(a), true
 }
 
-// ack подтверждает оповещение id арендатора исполнителем by в момент at.
-// Повтор и подтверждение разрешённого оповещения возвращают прежнее
-// состояние без изменения (changed = false); false во втором значении -
-// оповещения нет.
-func (b *alertBook) ack(tenantID, id, by string, at time.Time) (ports.Alert, bool, bool) {
+// ack подтверждает оповещение id арендатора исполнителем by в момент at,
+// если его адресат допускает allowed. Повтор и подтверждение разрешённого
+// оповещения возвращают прежнее состояние без изменения (changed = false);
+// false во втором значении - оповещения нет или адресат не допущен.
+func (b *alertBook) ack(tenantID, id, by string, at time.Time, allowed func(audience string) bool) (ports.Alert, bool, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	a, ok := b.by[tenantID][id]
-	if !ok {
+	if !ok || !allowed(a.Audience) {
 		return ports.Alert{}, false, false
 	}
 	if a.State != ports.AlertNew {
@@ -143,7 +148,8 @@ func (b *alertBook) list(tenantID string, q ports.AlertQuery) []ports.Alert {
 		case q.State != "" && a.State != q.State,
 			q.Audience != "" && a.Audience != q.Audience,
 			q.Code != "" && a.Code != q.Code,
-			q.TripID != "" && a.TripID != q.TripID:
+			q.TripID != "" && a.TripID != q.TripID,
+			q.ID != "" && a.ID != q.ID:
 			continue
 		}
 		out = append(out, cloneAlert(a))
@@ -161,19 +167,41 @@ func (b *alertBook) list(tenantID string, q ports.AlertQuery) []ports.Alert {
 	return out
 }
 
-// evict освобождает место под новое оповещение, если у арендатора уже
-// limit оповещений: удаляется самое старое разрешённое, а без разрешённых -
-// самое старое. Вызывается под b.mu.
-func (b *alertBook) evict(list map[string]ports.Alert) {
+// evict освобождает место под новое оповещение с кодом code, если у
+// арендатора уже limit оповещений: удаляется самое старое разрешённое, а без
+// разрешённых - самое старое оповещение самого многочисленного кода (при
+// равенстве - кода нового оповещения, затем меньшего кода), поэтому
+// переполнение одним условием не вытесняет оповещения других условий
+// (R5-08). Вызывается под b.mu.
+func (b *alertBook) evict(list map[string]ports.Alert, code string) {
 	if len(list) < b.limit {
 		return
 	}
-	victim, resolved := "", false
-	var at time.Time
+	count := map[string]int{}
+	resolved := false
+	best := 0
+	for _, a := range list {
+		count[a.Code]++
+		best = max(best, count[a.Code])
+		resolved = resolved || a.State == ports.AlertResolved
+	}
+	group := code
+	if count[code] != best {
+		group = ""
+		for c, n := range count {
+			if n == best && (group == "" || c < group) {
+				group = c
+			}
+		}
+	}
+	victim := ""
+	var older ports.Alert
 	for id, a := range list {
-		r := a.State == ports.AlertResolved
-		if victim == "" || (r && !resolved) || (r == resolved && a.RaisedAt.Before(at)) {
-			victim, resolved, at = id, r, a.RaisedAt
+		if (resolved && a.State != ports.AlertResolved) || (!resolved && a.Code != group) {
+			continue
+		}
+		if victim == "" || a.RaisedAt.Before(older.RaisedAt) || (a.RaisedAt.Equal(older.RaisedAt) && id < victim) {
+			victim, older = id, a
 		}
 	}
 	delete(list, victim)
@@ -202,26 +230,62 @@ func (e *Engine) Alerts(ctx context.Context, tenantID string, q ports.AlertQuery
 }
 
 // AckAlert реализует ports.AlertSource: перевод оповещения в ACK от имени
-// actor, запись аудита alert.ack и уведомление о смене состояния; повтор
-// возвращает прежнее состояние без новой записи. Ошибки: ErrNotFound
-// (оповещения нет у арендатора), ErrInvalid (пустой исполнитель).
+// actor, запись аудита alert.ack и уведомление о смене состояния.
+// Диспетчер (роль actor, кроме инженера и пустой) подтверждает только
+// оповещения диспетчера: оповещение инженера для него не существует (R5-07).
+// Повтор возвращает прежнее состояние без новой записи; если оповещение уже
+// подтвердил тот же исполнитель, а записи alert.ack о нём нет (первая
+// попытка не записала аудит), запись дописывается (R5-05). Ошибки:
+// ErrNotFound (оповещения нет у арендатора или его адресат закрыт роли),
+// ErrInvalid (пустой исполнитель).
 func (e *Engine) AckAlert(ctx context.Context, tenantID, alertID string, actor ports.Actor) (ports.Alert, error) {
 	if actor.ID == "" {
 		return ports.Alert{}, fmt.Errorf("%w: не указан исполнитель", ports.ErrInvalid)
 	}
-	a, ok, changed := e.alerts.ack(tenantID, alertID, actor.ID, e.clock())
+	allowed := func(audience string) bool {
+		return actor.Role == "" || actor.Role == roleEngineer || audience == ports.AudienceDispatcher
+	}
+	a, ok, changed := e.alerts.ack(tenantID, alertID, actor.ID, e.clock(), allowed)
 	if !ok {
 		return ports.Alert{}, fmt.Errorf("%w: оповещение %s", ports.ErrNotFound, alertID)
 	}
+	rec := ports.AuditRecord{
+		TenantID: tenantID, Actor: actor.ID, Role: actor.Role, Action: ports.AuditAlertAcknowledged, TripID: a.TripID,
+		Detail: alertDetail(a),
+	}
 	if !changed {
+		if a.State == ports.AlertAcked && a.AckedBy == actor.ID {
+			return a, e.repairAckAudit(ctx, a, rec)
+		}
 		return a, nil
 	}
 	e.publish([]ports.Notification{alertNote(a)})
-	_, err := e.recordChange(ctx, ports.AuditRecord{
-		TenantID: tenantID, Actor: actor.ID, Role: actor.Role, Action: ports.AuditAlertAcknowledged, TripID: a.TripID,
-		Detail: "alert=" + a.ID + " code=" + a.Code,
-	})
+	_, err := e.recordChange(ctx, rec)
 	return a, err
+}
+
+// alertDetail - пояснение записи аудита alert.ack: идентификатор и код
+// оповещения.
+func alertDetail(a ports.Alert) string {
+	return "alert=" + a.ID + " code=" + a.Code
+}
+
+// repairAckAudit дописывает запись alert.ack rec об оповещении a, если среди
+// записей alert.ack арендатора с момента подтверждения нет записи того же
+// исполнителя об этом оповещении (повтор после сбоя записи аудита).
+func (e *Engine) repairAckAudit(ctx context.Context, a ports.Alert, rec ports.AuditRecord) error {
+	got, err := e.audit.Audit(ctx, rec.TenantID, ports.AuditQuery{Action: ports.AuditAlertAcknowledged, TripID: a.TripID, From: a.AckedAt.Add(-time.Second)})
+	if err != nil {
+		return err
+	}
+	for _, r := range got {
+		if r.Actor == rec.Actor && (r.Detail == rec.Detail || strings.HasPrefix(r.Detail, rec.Detail+";")) {
+			return nil
+		}
+	}
+	rec.Detail = joinDetail(rec.Detail, auditRepairNote)
+	_, err = e.recordChange(ctx, rec)
+	return err
 }
 
 // noShowAlerts проверяет рейсы quiet (с планового начала прошло больше

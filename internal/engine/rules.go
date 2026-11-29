@@ -17,6 +17,12 @@ import (
 // переоценки, сутки.
 const maxReEvaluationDays = 31
 
+// reEvaluateTimeout - срок применения переоценки (не пробного прогона).
+// Применение идёт с контекстом, который не отменяется вместе с запросом:
+// срок запроса API (30 с) или закрытая вкладка не должны оборвать запись
+// окончательных вердиктов на середине отбора (R5-04).
+const reEvaluateTimeout = 10 * time.Minute
+
 // triggerReEvaluate - повод ревизии переоценки (по-русски: клиент
 // показывает его как есть).
 const triggerReEvaluate = "переоценка"
@@ -101,14 +107,21 @@ func rulesLabel(id string, version int, sha, algorithm string) string {
 // «переоценка», причиной инженера и описанием смены правил, а действующее
 // ручное решение сохраняет итог, меняется только автоматический итог, и
 // поднимается NeedsDecision. Рейс без изменения решения ревизию не
-// получает. Пишется запись аудита reevaluate.run или reevaluate.dry_run.
+// получает. Применение (не пробный прогон) идёт с контекстом, который не
+// отменяется вместе с запросом, со сроком reEvaluateTimeout. Запись аудита
+// reevaluate.run или reevaluate.dry_run пишется и тогда, когда отбор
+// оборвался ошибкой хранилища или сроком: в ней рейсы, ревизии которых уже
+// записаны, и пояснение ошибки, поэтому изменения оплачиваемых итогов не
+// остаются без записи (R5-04). Арендатор без плана в этом ядре получает
+// пустой итог без правил ядра и запись в собственный журнал (R5-06).
 // Ошибки: ErrReasonRequired (пустая причина), ErrInvalid (неверные даты,
 // пустой отбор, непечатная причина), ErrNotFound (рейса из TripIDs нет у
 // арендатора).
-func (e *Engine) ReEvaluate(ctx context.Context, req ports.ReEvaluationRequest, actor ports.Actor) (ports.ReEvaluationResult, error) {
-	res := ports.ReEvaluationResult{
-		DryRun: req.DryRun, From: req.From, To: req.To, PolicyID: e.pol.PolicyID, PolicyVersion: e.pol.Version,
-		PolicySHA256: e.polSHA, AlgorithmVersion: e.algorithm, Changed: []ports.ReEvaluationChange{},
+func (e *Engine) ReEvaluate(ctx context.Context, req ports.ReEvaluationRequest, actor ports.Actor) (res ports.ReEvaluationResult, err error) {
+	res = ports.ReEvaluationResult{DryRun: req.DryRun, From: req.From, To: req.To, Changed: []ports.ReEvaluationChange{}}
+	own := req.TenantID == e.tenant
+	if own {
+		res.PolicyID, res.PolicyVersion, res.PolicySHA256, res.AlgorithmVersion = e.pol.PolicyID, e.pol.Version, e.polSHA, e.algorithm
 	}
 	if strings.TrimSpace(req.Reason) == "" {
 		return res, fmt.Errorf("%w: переоценке нужна причина, например «переоценка v1->v2»", ports.ErrReasonRequired)
@@ -124,9 +137,20 @@ func (e *Engine) ReEvaluate(ctx context.Context, req ports.ReEvaluationRequest, 
 	if err != nil {
 		return res, err
 	}
+	run := ctx
+	if !req.DryRun {
+		var cancel context.CancelFunc
+		run, cancel = context.WithTimeout(context.WithoutCancel(ctx), reEvaluateTimeout)
+		defer cancel()
+	}
+	defer func() {
+		if aerr := e.recordReEvaluation(ctx, req, reason, actor, own, res, err); aerr != nil && err == nil {
+			err = aerr
+		}
+	}()
 	mark := dirtyMark{person: actor.ID, reason: reason}
 	for _, id := range ids {
-		ch, considered, err := e.reEvaluateTrip(ctx, id, mark, req.DryRun)
+		ch, considered, err := e.reEvaluateTrip(run, id, mark, req.DryRun)
 		if err != nil {
 			return res, err
 		}
@@ -140,26 +164,37 @@ func (e *Engine) ReEvaluate(ctx context.Context, req ports.ReEvaluationRequest, 
 		}
 		res.Changed = append(res.Changed, *ch)
 	}
+	return res, nil
+}
+
+// recordReEvaluation пишет запись аудита переоценки req с причиной reason
+// по итогу res: reevaluate.run (рейсы с записанной ревизией) или
+// reevaluate.dry_run, правила ядра (для арендатора плана, own) и, если
+// отбор оборвался ошибкой runErr, её пояснение. Запись идёт в журнал
+// арендатора запроса.
+func (e *Engine) recordReEvaluation(ctx context.Context, req ports.ReEvaluationRequest, reason string, actor ports.Actor, own bool, res ports.ReEvaluationResult, runErr error) error {
 	action := ports.AuditReEvaluate
 	if req.DryRun {
 		action = ports.AuditReEvaluateDryRun
 	}
-	rec := ports.AuditRecord{
-		TenantID: e.tenant, Actor: actor.ID, Role: actor.Role, Action: action, Reason: reason, Revised: []string{},
-		Detail: fmt.Sprintf("trips=%d changed=%d unchanged=%d rules=%s", res.Trips, len(res.Changed), res.Unchanged, rulesLabel(e.pol.PolicyID, e.pol.Version, e.polSHA, e.algorithm)),
+	detail := fmt.Sprintf("trips=%d changed=%d unchanged=%d", res.Trips, len(res.Changed), res.Unchanged)
+	if own {
+		detail += " rules=" + rulesLabel(e.pol.PolicyID, e.pol.Version, e.polSHA, e.algorithm)
 	}
+	if runErr != nil {
+		detail += "; re-evaluation not finished: " + runErr.Error()
+	}
+	rec := ports.AuditRecord{TenantID: req.TenantID, Actor: actor.ID, Role: actor.Role, Action: action, Reason: reason, Revised: []string{}, Detail: detail}
 	if f, t, ok := dateBounds(req.From, req.To, e.loc); ok {
 		rec.From, rec.To = &f, &t
 	}
-	if !req.DryRun {
-		for _, c := range res.Changed {
+	for _, c := range res.Changed {
+		if !req.DryRun && c.ToRevision > 0 {
 			rec.Revised = append(rec.Revised, c.TripID)
 		}
 	}
-	if _, err := e.recordChange(ctx, rec); err != nil {
-		return res, err
-	}
-	return res, nil
+	_, err := e.recordChange(ctx, rec)
+	return err
 }
 
 // reEvaluationTrips возвращает рейсы отбора переоценки req по возрастанию
@@ -222,6 +257,7 @@ func (e *Engine) reEvaluateTrip(ctx context.Context, id string, mark dirtyMark, 
 		now := e.clock().UTC()
 		v := e.evaluate(trip, in, true, now)
 		v.InputMaxOffset = max(in.maxOffset, latest.InputMaxOffset)
+		v.BeaconMaxOffset = max(in.beaconMax, latest.BeaconMaxOffset)
 		v.Actor = mark.person
 		if latest.FinishTrigger != "" {
 			v.FinishTrigger, v.FinishedAt = latest.FinishTrigger, latest.FinishedAt

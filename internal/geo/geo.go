@@ -241,6 +241,25 @@ func (l *Polyline) project(i int, px, py, fromM, toM float64) (Location, float64
 	return Location{DistanceM: math.Hypot(px-cx, py-cy), AlongM: s0 + t*segLen, Segment: i}, cx, cy
 }
 
+// Side возвращает сторону точки pt относительно направления ломаной в месте
+// привязки loc (Location этой ломаной): положительное значение - слева по
+// ходу линии, отрицательное - справа, 0 - на прямой сегмента или сегмент
+// привязки неизвестен; модуль - расстояние от точки до прямой сегмента
+// loc.Segment в метрах.
+func (l *Polyline) Side(pt domain.LatLon, loc Location) float64 {
+	i := loc.Segment
+	if i < 0 || i >= len(l.xs)-1 {
+		return 0
+	}
+	dx, dy := l.xs[i+1]-l.xs[i], l.ys[i+1]-l.ys[i]
+	n := math.Hypot(dx, dy)
+	if n == 0 {
+		return 0
+	}
+	px, py := l.proj.Forward(pt)
+	return (dx*(py-l.ys[i]) - dy*(px-l.xs[i])) / n
+}
+
 // PointAt возвращает точку ломаной на расстоянии alongM метров от начала.
 // Значение ограничивается диапазоном [0, Length].
 func (l *Polyline) PointAt(alongM float64) domain.LatLon {

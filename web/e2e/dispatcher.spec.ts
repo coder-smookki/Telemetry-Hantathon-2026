@@ -49,6 +49,13 @@ async function signIn(page: Page, key: string): Promise<void> {
   await page.getByRole('button', { name: 'Войти' }).click();
 }
 
+/** Ждёт работающего потока изменений и измеренной задержки до сервера в индикаторе связи верхней полосы. */
+async function expectLive(page: Page): Promise<void> {
+  const conn = page.locator('.topbar .conn');
+  await expect(conn).toHaveAttribute('data-stream', 'up');
+  await expect(conn.getByRole('button', { name: /^Задержка до сервера .+ мс/ })).toBeVisible();
+}
+
 test.beforeEach(async ({ page }) => {
   await page.route('https://tile.openstreetmap.org/**', (route) => route.fulfill({ status: 200, contentType: 'image/png', body: EMPTY_PNG }));
 });
@@ -68,7 +75,7 @@ test('overview shows live counters, vehicles and trips that need attention', asy
   await signIn(page, env('E2E_DISPATCHER_KEY'));
   await expect(page.getByRole('heading', { level: 1, name: 'Город в движении' })).toBeVisible();
   await expect(page.getByTestId('role-badge')).toHaveText('Диспетчер');
-  await expect(page.locator('.freshness__label')).toHaveText('В реальном времени');
+  await expectLive(page);
   const metrics = page.getByRole('group', { name: 'Сводка' });
   await expect(metrics.locator('.metric').filter({ hasText: 'Завершено' }).locator('.metric__value')).toHaveText('4');
   await expect(metrics.locator('.metric').filter({ hasText: 'Требуют внимания' }).locator('.metric__value')).toHaveText('1');
@@ -161,7 +168,7 @@ async function fitsViewport(page: Page): Promise<boolean> {
 test('overview opens the full-screen board: read-only widgets with live counters and the attention list', async ({ page }) => {
   const errors = trackErrors(page);
   await signIn(page, env('E2E_DISPATCHER_KEY'));
-  await expect(page.locator('.freshness__label')).toHaveText('В реальном времени');
+  await expectLive(page);
   await expect(page.getByRole('navigation', { name: 'Основная навигация' }).getByRole('link', { name: 'Табло' })).toHaveCount(0);
   await page.getByRole('button', { name: 'Во весь экран' }).click();
   const board = page.getByRole('main', { name: 'Обзор во весь экран' });
@@ -169,7 +176,12 @@ test('overview opens the full-screen board: read-only widgets with live counters
   await expect(board.locator('[data-kind="kpi-failing"] .wb-kpi__value')).toHaveText('1');
   await expect(board.locator('[data-kind="kpi-passed"] .wb-kpi__value')).toHaveText('3/4');
   await expect(board.locator('[data-kind="clock"]')).toContainText(/\d{2}:\d{2}/);
-  await expect(board.locator('.wb-head .wb-status--good .wb-status__dot')).toHaveCount(1);
+  const conn = board.locator('.wb-head .conn--dark.conn--compact');
+  await expect(conn).toHaveCount(1);
+  await expect(conn).toHaveAttribute('data-stream', 'up');
+  const boardPill = conn.getByRole('button', { name: /^Задержка до сервера .+ мс, связь в норме\. Открыть статистику связи$/ });
+  await expect(boardPill).toHaveText(/^<?\d+(,\d)? мс$/);
+  await expect(conn.locator('.conn__dot--ok')).toHaveCount(1);
   await expect(board.locator('.wb-head .wb-fresh')).toHaveCount(0);
   const attention = board.locator('[data-kind="list-attention"]');
   await expect(attention).toContainText('SYN-V1-01F');
@@ -181,6 +193,15 @@ test('overview opens the full-screen board: read-only widgets with live counters
   await expect(board.locator('.wb-edit')).toHaveCount(0);
   await expect(board.getByRole('button', { name: /Убрать виджет|Зачесть|Ручной|Пересчитать/ })).toHaveCount(0);
   await expect(attention.getByRole('link')).toHaveCount(0);
+  await boardPill.click();
+  const panel = page.getByRole('dialog', { name: 'Связь с сервером' });
+  await expect(panel).toBeVisible();
+  await expect(panel.locator('.conn-bar')).toHaveCount(60);
+  expect(await panel.evaluate((el) => el.getBoundingClientRect().left >= 0 && el.getBoundingClientRect().right <= window.innerWidth)).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(board).toBeVisible();
+  await expect(boardPill).toBeFocused();
   expect(await fitsViewport(page)).toBe(true);
   await page.setViewportSize({ width: 1920, height: 1080 });
   await expect.poll(() => fitsViewport(page)).toBe(true);
@@ -270,14 +291,50 @@ test('board is configured by keyboard and drag and drop, saved on the device, re
 test('offline state is shown and cleared, keyboard reaches the content', async ({ page, context }) => {
   const errors = trackErrors(page);
   await signIn(page, env('E2E_DISPATCHER_KEY'));
-  await expect(page.locator('.freshness__label')).toHaveText('В реальном времени');
+  await expectLive(page);
   await context.setOffline(true);
-  await expect(page.locator('.freshness__label')).toHaveText('Нет сети');
+  await expect(page.locator('.topbar .conn').getByRole('button', { name: /^Нет связи с сервером: устройство не в сети/ })).toBeVisible();
+  await expect(page.locator('.topbar .conn__pill')).toContainText('нет связи');
   await context.setOffline(false);
-  await expect(page.locator('.freshness__label')).toHaveText('В реальном времени');
+  await expectLive(page);
   await page.keyboard.press('Tab');
   await expect(page.getByRole('link', { name: 'К содержимому' })).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(page.locator('main#main')).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
+test('connection status shows the server delay and the history of the last hour', async ({ page }) => {
+  const errors = trackErrors(page);
+  await signIn(page, env('E2E_DISPATCHER_KEY'));
+  await expectLive(page);
+  const pill = page.locator('.topbar .conn__pill');
+  await expect(pill).toHaveAccessibleName(/^Задержка до сервера .+ мс, связь в норме\. Открыть статистику связи$/);
+  await expect(pill).toContainText(/\d мс$/);
+  await pill.click();
+  const panel = page.getByRole('dialog', { name: 'Связь с сервером' });
+  await expect(panel).toBeVisible();
+  const bars = panel.locator('.conn-bar');
+  await expect(bars).toHaveCount(60);
+  await expect(bars.first()).toHaveClass(/conn-bar--empty/);
+  await expect(bars.last()).toHaveClass(/conn-bar--ok/);
+  await bars.last().focus();
+  await expect(panel.locator('.conn-tip')).toContainText(/^\d\d:\d\d-\d\d:\d\d · Всё в порядке, задержка .+ мс$/);
+  await page.keyboard.press('ArrowLeft');
+  await expect(bars.nth(58)).toBeFocused();
+  await page.keyboard.press('End');
+  await expect(bars.last()).toBeFocused();
+  await snapshot(page, 'connection-panel');
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(pill).toBeFocused();
+  await page.route('**/healthz', (route) => route.abort());
+  await expect(page.locator('.topbar .conn').getByRole('button', { name: /^Нет связи с сервером/ })).toBeVisible();
+  await page.unroute('**/healthz');
+  await expectLive(page);
+  await pill.click();
+  await expect(panel.locator('.conn-bar--warn, .conn-bar--bad')).not.toHaveCount(0);
+  await page.mouse.click(4, 4);
+  await expect(panel).toBeHidden();
   expect(errors).toEqual([]);
 });

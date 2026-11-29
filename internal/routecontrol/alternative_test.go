@@ -131,8 +131,11 @@ func zone(reason string, from, to time.Time) domain.InterferenceZone {
 // критерий C - UNKNOWN с причиной GNSS_INTERFERENCE (GNSS_GROUP_SPOOF для
 // зоны групповой подмены), разрыв помечен, событие качества
 // GNSS_INTERFERENCE; недействующая зона ничего не меняет; точки счисления
-// пути на трассе в тот же интервал - доказательство, и критерий C
-// выполняется; реальный сход вне зоны остаётся незачётом.
+// пути на трассе в тот же интервал - доказательство без разрыва, но они
+// одни доказывают 30 % рейса, поэтому по решению заказчика 7 критерий C
+// выполняется автоматически только при разрешённом виде источника
+// (AltAutoPassKinds), а по умолчанию - UNKNOWN с причиной ALT_EVIDENCE_ONLY
+// (ручное решение); реальный сход вне зоны остаётся незачётом.
 func TestInterferenceZoneMakesSectionUnknown(t *testing.T) {
 	line := straightLine(t)
 	pol := domain.DefaultPolicy("t", 100)
@@ -168,8 +171,13 @@ func TestInterferenceZoneMakesSectionUnknown(t *testing.T) {
 	teleport("inactive zone", DetectTrace(in))
 	in.Zones = []domain.InterferenceZone{active}
 	in.Obs = sortedObs(obs, withKind(drive("d", 205, 405, 10, 5), domain.SourceKindDeadReckoning, 30))
-	if res := DetectTrace(in); res.Trace != domain.TriPass || len(res.Gaps) != 0 {
-		t.Fatalf("dead reckoning covers the zone: trace=%s reasons=%v gaps=%d", res.Trace, res.Reasons, len(res.Gaps))
+	if res := DetectTrace(in); res.Trace != domain.TriUnknown || strings.Join(res.Reasons, ",") != domain.ReasonAltEvidenceOnly || len(res.Gaps) != 0 {
+		t.Fatalf("dead reckoning covers the zone, default policy: trace=%s reasons=%v gaps=%d", res.Trace, res.Reasons, len(res.Gaps))
+	}
+	allowed := in
+	allowed.Policy.AltAutoPassKinds = []string{domain.SourceKindDeadReckoning}
+	if res := DetectTrace(allowed); res.Trace != domain.TriPass || len(res.Gaps) != 0 {
+		t.Fatalf("dead reckoning covers the zone, source allowed: trace=%s reasons=%v gaps=%d", res.Trace, res.Reasons, len(res.Gaps))
 	}
 	in.Obs = sortedObs(drive("g", 0, 90, 10, 0), drive("x", 100, 160, 10, 250), drive("k", 170, 200, 10, 0), spoofedSection(), drive("h", 410, 700, 10, 0))
 	if res := DetectTrace(in); res.Trace != domain.TriFail || strings.Join(res.Reasons, ",") != domain.ReasonOffRoute {
@@ -577,14 +585,24 @@ func TestBeaconStayConnectionsStayWithTheirPass(t *testing.T) {
 
 // TestAltEvidenceOnlyDecision7 проверяет решение заказчика 7: спутники
 // вместе с работающей альтернативой - основание для автоматического
-// результата, а трасса, доказанная только точками счисления пути или Wi-Fi,
-// автоматически не выполняется (C UNKNOWN с причиной ALT_EVIDENCE_ONLY),
-// пока вид источника не разрешён Policy.AltAutoPassKinds; сход, доказанный
-// альтернативными точками в пределах точности, остаётся сходом.
+// результата (альтернатива подтверждает участки, где спутники отказали:
+// Wi-Fi на 90 с из 700 с, счисление пути в тоннеле на 310 с, без которого
+// критерий C был бы неизвестен по разрыву длиннее 300 с), а трасса, доказанная в основном
+// точками счисления пути или Wi-Fi, автоматически не выполняется (C UNKNOWN
+// с причиной ALT_EVIDENCE_ONLY), пока вид источника не разрешён
+// Policy.AltAutoPassKinds. Правило по покрытию, а не по наличию точки
+// (находка проверки волны 5): одна спутниковая точка у конечной среди 180
+// точек счисления пути и спутники на 43 % отрезка оценки - тоже ручное
+// решение. Сход, доказанный альтернативными точками в пределах точности,
+// остаётся сходом.
 func TestAltEvidenceOnlyDecision7(t *testing.T) {
 	line := straightLine(t)
 	whole := withKind(drive("d", 0, 700, 10, 0), domain.SourceKindDeadReckoning, 20)
-	mixed := sortedObs(drive("g", 0, 300, 10, 0), withKind(drive("d", 310, 700, 10, 0), domain.SourceKindWiFi, 20))
+	mixed := sortedObs(drive("g", 0, 600, 10, 0), withKind(drive("w", 610, 700, 10, 0), domain.SourceKindWiFi, 20))
+	mostlyWiFi := sortedObs(drive("g", 0, 300, 10, 0), withKind(drive("w", 310, 700, 10, 0), domain.SourceKindWiFi, 20))
+	oneFix := sortedObs(drive("g", 0, 0, 10, 0), withKind(drive("d", 10, 1800, 10, 0), domain.SourceKindDeadReckoning, 20))
+	tunnel := sortedObs(drive("g", 0, 300, 10, 0), withKind(drive("d", 310, 610, 10, 0), domain.SourceKindDeadReckoning, 20), drive("h", 620, 1900, 10, 0))
+	noTunnelData := sortedObs(drive("g", 0, 300, 10, 0), drive("h", 620, 1900, 10, 0))
 	detour := sortedObs(withKind(drive("a", 0, 300, 10, 0), domain.SourceKindDeadReckoning, 20),
 		withKind(drive("b", 310, 400, 10, 130), domain.SourceKindDeadReckoning, 20), withKind(drive("c", 410, 700, 10, 0), domain.SourceKindDeadReckoning, 20))
 	cases := []struct {
@@ -598,6 +616,11 @@ func TestAltEvidenceOnlyDecision7(t *testing.T) {
 		{"dead reckoning allowed by the source setting", whole, []string{domain.SourceKindDeadReckoning}, domain.TriPass, ""},
 		{"another kind allowed", whole, []string{domain.SourceKindWiFi}, domain.TriUnknown, domain.ReasonAltEvidenceOnly},
 		{"satellites plus Wi-Fi", mixed, nil, domain.TriPass, ""},
+		{"Wi-Fi carries most of the trip", mostlyWiFi, nil, domain.TriUnknown, domain.ReasonAltEvidenceOnly},
+		{"Wi-Fi allowed by the source setting", mostlyWiFi, []string{domain.SourceKindWiFi}, domain.TriPass, ""},
+		{"one satellite fix among dead reckoning", oneFix, nil, domain.TriUnknown, domain.ReasonAltEvidenceOnly},
+		{"dead reckoning in a tunnel", tunnel, nil, domain.TriPass, ""},
+		{"the same tunnel without data", noTunnelData, nil, domain.TriUnknown, domain.ReasonObservationGap},
 		{"deviation proven by dead reckoning", detour, nil, domain.TriFail, domain.ReasonOffRoute},
 	}
 	for _, c := range cases {
