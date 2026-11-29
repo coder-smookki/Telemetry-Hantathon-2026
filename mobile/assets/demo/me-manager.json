@@ -1,1 +1,1 @@
-{"role": "manager", "tenant_id": "default", "name": "manager", "permissions": ["read", "self", "summary"]}
+{"role":"manager","tenant_id":"default","name":"Олег Ким","permissions":["read","summary","self"]}

@@ -168,6 +168,7 @@ class FilterPill extends StatelessWidget {
 /// Нижний лист выбора значения (как в AppSelect), null - отмена.
 Future<T?> pickOption<T>(BuildContext context, {required String title, required Map<T, String> items, required T current}) {
   return showModalBottomSheet<T>(
+    useRootNavigator: true,
     context: context,
     showDragHandle: true,
     isScrollControlled: true,

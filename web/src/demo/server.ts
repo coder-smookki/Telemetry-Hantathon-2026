@@ -1,8 +1,8 @@
 /**
  * Демо-сервер Transit Lab в браузере: тот же контракт REST и потока
  * изменений, что у transitlab-api, поверх генератора движения ТС по
- * действующим маршрутам пяти городов и модуля контроля. Точки доставляются
- * по времени приёма (досланные после потери связи - пачкой), решения
+ * маршрутам городов Югры, Москвы и Петербурга и модуля контроля. Точки
+ * доставляются по времени приёма (досланные после потери связи - пачкой), решения
  * рейсов пересчитываются по новым данным и становятся ревизиями с причиной
  * пересмотра, поток рассылает снимок, положения ТС и новые ревизии.
  * Реализованы и предлагаемые расширения контракта: варианты маршрутов,
@@ -40,7 +40,7 @@ import type { SocketLike } from '../live/stream';
 import { evaluate, type ControlPolicy, type ControlResult, type ControlZone } from './control';
 import { DEFAULT_CONFIG, type DemoConfig, type DemoHandle, type DemoStats, type QaReport, type QaRow, type TruthKind, type TruthTrip } from './handle';
 import { CITIES, patternById, routeCity, ROUTE_NUMBERS } from './network';
-import { World, type Obs, type WorldTrip } from './world';
+import { TRUTH_THRESHOLD_M, World, type Obs, type WorldTrip } from './world';
 
 /** Миллисекунд в секунде. */
 const S = 1000;
@@ -984,8 +984,8 @@ export class DemoServer implements DemoHandle {
   }
 
   /** Города демо-сети с номерами их маршрутов. */
-  cities(): { name: string; routes: string[] }[] {
-    return CITIES.map((c) => ({ name: c.name, routes: ROUTE_NUMBERS.filter((r) => routeCity(r)?.code === c.code) }));
+  cities(): { code: string; name: string; routes: string[] }[] {
+    return CITIES.map((c) => ({ code: c.code, name: c.name, routes: ROUTE_NUMBERS.filter((r) => routeCity(r)?.code === c.code) }));
   }
 
   /** Перезапускает генерацию с параметрами config: все подписчики получат новый снимок. */
@@ -1067,13 +1067,13 @@ export class DemoServer implements DemoHandle {
   }
 
   /**
-   * Ожидаемый итог рейса по эталону: сход или опоздание - незачёт; потеря
-   * ГЛОНАСС/GPS дольше 300 с или рейс, больше пятой части которого прошло
-   * без своих точек (потеря сигнала, позднее начало после опоздания на
-   * предыдущем рейсе), - неизвестно; иначе зачёт.
+   * Ожидаемый итог рейса по эталону: сход, срезка дальше порога или
+   * опоздание - незачёт; потеря ГЛОНАСС/GPS дольше 300 с или рейс, больше
+   * пятой части которого прошло без своих точек (потеря сигнала, позднее
+   * начало после опоздания на предыдущем рейсе), - неизвестно; иначе зачёт.
    */
   private expected(trip: WorldTrip): Tri {
-    if (trip.truth.some((e) => e.kind === 'deviation' || e.kind === 'delay')) {
+    if (trip.truth.some((e) => e.kind === 'deviation' || e.kind === 'delay' || (e.kind === 'shortcut' && e.distanceM > TRUTH_THRESHOLD_M))) {
       return 'FAIL';
     }
     const losses = trip.truth.filter((e) => e.kind === 'gps_loss');
@@ -1104,13 +1104,13 @@ export class DemoServer implements DemoHandle {
       events: st.trip.truth,
       expected: this.expected(st.trip),
       actual: this.actual(st),
-      detected: found.map((d) => ({ kind: d.kind, label: d.label, matched: st.trip.truth.some((t) => t.kind === d.kind && overlaps(t, d)) })),
+      detected: found.map((d) => ({ kind: d.kind, label: d.label, matched: st.trip.truth.some((t) => (t.kind === d.kind || (t.kind === 'shortcut' && d.kind === 'deviation')) && overlaps(t, d)) })),
     };
   }
 
   /** Сверка обнаруженных событий и решений с эталоном по завершённым рейсам. */
   qa(): QaReport {
-    const labels: Record<TruthKind, string> = { deviation: 'Сходы с маршрута', delay: 'Опоздания вне окна', gps_loss: 'Потери ГЛОНАСС/GPS', outage: 'Потери связи с досылкой', spike: 'Выбросы координат', dwell: 'Длительные стоянки' };
+    const labels: Record<TruthKind, string> = { deviation: 'Сходы с маршрута', shortcut: 'Срезки', delay: 'Опоздания вне окна', gps_loss: 'Потери ГЛОНАСС/GPS', outage: 'Потери связи с досылкой', spike: 'Выбросы координат', dwell: 'Длительные стоянки' };
     const rows = new Map<TruthKind, QaRow>(Object.entries(labels).map(([k, label]) => [k as TruthKind, { kind: k as TruthKind, label, injected: 0, detected: 0, matched: 0, missed: 0, extra: 0 }]));
     const finished = [...this.states.values()].filter((st) => st.lifecycle === 'FINISHED' && st.revisions.length > 0);
     const overlaps = (a: { start: number; end: number }, b: { start: number; end: number }) => a.start <= b.end + 60 * S && b.start <= a.end + 60 * S;
@@ -1121,13 +1121,13 @@ export class DemoServer implements DemoHandle {
       const found = this.detected(st);
       for (const row of rows.values()) {
         const truth = st.trip.truth.filter((e) => e.kind === row.kind);
-        const det = found.filter((d) => d.kind === row.kind);
+        const det = found.filter((d) => d.kind === row.kind || (row.kind === 'shortcut' && d.kind === 'deviation' && truth.some((t) => overlaps(t, d))));
         row.injected += truth.length;
         row.detected += det.length;
         const hit = truth.filter((t) => det.some((d) => overlaps(t, d))).length;
         row.matched += hit;
         row.missed += truth.length - hit;
-        row.extra += det.filter((d) => !truth.some((t) => overlaps(t, d))).length;
+        row.extra += det.filter((d) => !truth.some((t) => overlaps(t, d)) && !(d.kind === 'deviation' && st.trip.truth.some((t) => t.kind === 'shortcut' && overlaps(t, d)))).length;
       }
       const expected = this.expected(st.trip);
       const actual = this.actual(st) ?? 'UNKNOWN';

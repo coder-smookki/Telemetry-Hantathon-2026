@@ -6,8 +6,8 @@ import '../theme/tokens.dart';
 import '../widgets/components.dart' show BadgeKind;
 import 'models.dart';
 
-/// Смещение часов сети (Казань, UTC+3, поле timezone рейсов на сервере).
-const networkOffset = Duration(hours: 3);
+/// Смещение часов сети (Ханты-Мансийск, UTC+5, пояс плана на сервере и в демо-пространстве).
+const networkOffset = Duration(hours: 5);
 
 /// Момент времени на часах сети, независимо от часового пояса устройства.
 DateTime networkTime(DateTime t) => t.toUtc().add(networkOffset);

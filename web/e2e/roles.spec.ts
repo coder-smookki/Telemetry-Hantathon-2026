@@ -357,3 +357,13 @@ test('dispatcher opens settings and profile from the rail and from «Ещё» on
   await snapshot(page, 'profile-phone');
   expect(errors).toEqual([]);
 });
+
+test('a link to a trip that the plan does not have names the trip once and says it is not found', async ({ page }) => {
+  const errors = trackErrors(page);
+  await signIn(page, env('E2E_MANAGER_KEY'));
+  await expect(page.getByTestId('role-badge')).toHaveText('Руководитель');
+  await page.goto('/#/trips/NO-SUCH-TRIP');
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Рейс NO-SUCH-TRIP');
+  await expect(page.getByText('Запрошенные данные не найдены.')).toBeVisible();
+  expect(errors).toEqual([]);
+});

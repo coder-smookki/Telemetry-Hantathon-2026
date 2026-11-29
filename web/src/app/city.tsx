@@ -4,7 +4,7 @@
  * город его варианта маршрута по координатам (domain/cities.ts), пока
  * вариант не загружен - город последнего положения его ТС; город ТС - по
  * его последнему положению. Пока пользователь не выбрал город, экраны
- * открываются на Ханты-Мансийске (город демонстрации); выбор «Все города»
+ * открываются на Сургуте (город по умолчанию); выбор «Все города»
  * тоже сохраняется. Выбор показывается, когда в данных больше одного
  * города; выбранный город, которого нет в данных, не фильтрует.
  */
@@ -44,6 +44,11 @@ export function CityProvider({ children }: { children: ReactNode }) {
   }, []);
   const value = useMemo(() => ({ city, setCity }), [city, setCity]);
   return <CityContext.Provider value={value}>{children}</CityContext.Provider>;
+}
+
+/** Выбранный город ("" - все города) и его смена; вне поставщика - все города без смены. */
+export function useCityChoice(): CityChoice {
+  return useContext(CityContext) ?? { city: '', setCity: () => undefined };
 }
 
 /** Фильтр по городу на экране: действующий город, города в данных и проверки рейса, события и положения. */
@@ -86,5 +91,5 @@ export function CitySelect({ scope }: { scope: CityScope }) {
   if (scope.cities.length < 2) {
     return null;
   }
-  return <FilterSelect label="Город" value={scope.city} onChange={scope.setCity} keepCase={scope.city !== ''} options={[{ value: '', label: 'Все города' }, ...scope.cities.map((c) => ({ value: c.id, label: c.name }))]} />;
+  return <FilterSelect label="Город" value={scope.city} onChange={scope.setCity} keepCase={scope.city !== ''} options={[...scope.cities.map((c) => ({ value: c.id, label: c.name })), { value: '', label: 'Все города' }]} />;
 }

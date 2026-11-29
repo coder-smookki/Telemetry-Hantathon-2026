@@ -1,6 +1,8 @@
 /**
- * Сборка демо-сети: действующие маршруты пяти городов, та же сеть, что у
- * живой демонстрации (ai/live-demo/build_network.py).
+ * Сборка демо-сети: Сургут (город по умолчанию), все города ХМАО-Югры,
+ * Москва и Санкт-Петербург. Города Югры без отношений маршрутов в OSM
+ * получают наши линии (osrmCity): путь OSRM по улицам OSM между двумя
+ * реальными остановками и остановки OSM вдоль него.
  *
  * - Ханты-Мансийск (город демонстрации по умолчанию) - линия заказчика
  *   CTRL-RZV из data/customer: трассы прямого и обратного направления
@@ -60,18 +62,55 @@
  * Запуск: node scripts/build-demo-network.mjs
  * Адреса Overpass API заменяет переменная OVERPASS_URL (через запятую).
  */
-import { readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
 
 /** Города сети: код, название, пояс, источник; у городов OSM - префикс номера, прямоугольник (юг, запад, север, восток) и номера маршрутов. */
 const CITIES = [
+  { code: 'SGT', name: 'Сургут', tz: '+05:00', kind: 'osrm', prefix: 'СУ', centre: [61.2419, 73.3953], radiusKm: 9, lines: 3 },
   { code: 'HMS', name: 'Ханты-Мансийск', tz: '+05:00', kind: 'ctrl', route: 'RZV', prefix: 'ХМ' },
+  { code: 'NVR', name: 'Нижневартовск', tz: '+05:00', kind: 'osrm', prefix: 'НВ', centre: [60.9384, 76.5591], radiusKm: 8, lines: 2 },
+  { code: 'NFT', name: 'Нефтеюганск', tz: '+05:00', kind: 'osrm', prefix: 'НФ', centre: [61.0903, 72.6101], radiusKm: 6, lines: 2 },
+  { code: 'KGL', name: 'Когалым', tz: '+05:00', kind: 'osrm', prefix: 'КГ', centre: [62.268, 74.4889], radiusKm: 5, lines: 2 },
+  { code: 'NYA', name: 'Нягань', tz: '+05:00', kind: 'osrm', prefix: 'НЯ', centre: [62.1446, 65.4349], radiusKm: 6, lines: 2 },
   { code: 'MGN', name: 'Мегион', tz: '+05:00', kind: 'rnis', route: '5' },
+  { code: 'LNG', name: 'Лангепас', tz: '+05:00', kind: 'osrm', prefix: 'ЛГ', centre: [61.2473, 75.1893], radiusKm: 4, lines: 2 },
+  { code: 'RDZ', name: 'Радужный', tz: '+05:00', kind: 'osrm', prefix: 'РД', centre: [62.1353, 77.4626], radiusKm: 4, lines: 2 },
+  { code: 'PYH', name: 'Пыть-Ях', tz: '+05:00', kind: 'osrm', prefix: 'ПЯ', centre: [60.7551, 72.84], radiusKm: 6, lines: 2 },
+  { code: 'URA', name: 'Урай', tz: '+05:00', kind: 'osrm', prefix: 'УР', centre: [60.1291, 64.8036], radiusKm: 4, lines: 2 },
+  { code: 'LNT', name: 'Лянтор', tz: '+05:00', kind: 'osrm', prefix: 'ЛТ', centre: [61.6225, 72.1651], radiusKm: 4, lines: 2 },
+  { code: 'SOV', name: 'Советский', tz: '+05:00', kind: 'osrm', prefix: 'СВ', centre: [61.3621, 63.5735], radiusKm: 4, lines: 2 },
+  { code: 'BLR', name: 'Белоярский', tz: '+05:00', kind: 'osrm', prefix: 'БЛ', centre: [63.7156, 66.6668], radiusKm: 4, lines: 2 },
+  { code: 'YGR', name: 'Югорск', tz: '+05:00', kind: 'osrm', prefix: 'ЮГ', centre: [61.315, 63.3316], radiusKm: 4, lines: 2 },
+  { code: 'PKC', name: 'Покачи', tz: '+05:00', kind: 'osrm', prefix: 'ПК', centre: [61.7441, 75.5968], radiusKm: 3, lines: 2 },
   { code: 'PRB', name: 'Приобье', tz: '+05:00', kind: 'rnis', route: '2' },
   { code: 'MSK', name: 'Москва', tz: '+03:00', kind: 'osm', prefix: 'М', bbox: [55.72, 37.55, 55.79, 37.7], refs: ['74', '119', '220', '379'] },
   { code: 'SPB', name: 'Санкт-Петербург', tz: '+03:00', kind: 'osm', prefix: 'СПб', bbox: [59.915, 30.28, 59.95, 30.38], refs: ['3', '10', '24', '50'] },
 ];
+
+/** Буквы номеров наших линий в городе. */
+const LETTERS = [
+  ['А', 'A'],
+  ['Б', 'B'],
+  ['В', 'V'],
+];
+
+/** Конечные наших линий не ближе этого расстояния к конечным уже выбранных линий, м. */
+const TERMINAL_SPREAD_M = 1500;
+
+/** Наименьшее число остановок в направлении нашей линии. */
+const MIN_LINE_STOPS = 2;
+
+/** Наименьшая длина нашей линии, м. */
+const MIN_LINE_M = 2000;
+
+/** Название остановки, у которой в OSM нет названия. */
+const UNNAMED_STOP = 'Остановка без названия в OSM';
+
+/** Каталог кэша ответов Overpass API и OSRM (переменная BUILD_CACHE); пусто - без кэша. */
+const CACHE = process.env.BUILD_CACHE ?? '';
 
 /** Каталог данных заказчика. */
 const CUSTOMER = fileURLToPath(new URL('../../data/customer/', import.meta.url));
@@ -107,7 +146,7 @@ const HMS_BUILT = [
 const BUILT_STOP_M = 30;
 
 /** Атрибуция данных сети. */
-const ATTRIBUTION = '© OpenStreetMap contributors, ODbL (Москва, Санкт-Петербург, остановки и улицы Ханты-Мансийска); маршруты Югры - данные заказчика';
+const ATTRIBUTION = '© OpenStreetMap contributors, ODbL (маршруты Москвы и Санкт-Петербурга, улицы и остановки городов Югры); маршруты заказчика - CTRL-RZV, 5, 2';
 
 /** Число кругов обращения ко всем зеркалам. */
 const ROUNDS = 6;
@@ -426,6 +465,19 @@ function pause(ms) {
  * в remark считается неудачным.
  */
 async function overpass(query) {
+  const file = CACHE ? `${CACHE}/overpass-${createHash('sha256').update(query).digest('hex').slice(0, 12)}.json` : '';
+  if (file && existsSync(file)) {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  }
+  const body = await overpassFetch(query);
+  if (file) {
+    writeFileSync(file, JSON.stringify(body));
+  }
+  return body;
+}
+
+/** Ответ Overpass API без кэша: зеркала по очереди с повторами. */
+async function overpassFetch(query) {
   let wait = FIRST_PAUSE_MS;
   for (let round = 1; round <= ROUNDS; round += 1) {
     for (const url of MIRRORS) {
@@ -633,8 +685,23 @@ function ctrlCity(city) {
 
 /** Путь [широта, долгота] по дорогам OSM через точки points от OSRM (профиль driving) с повторами. */
 async function osrm(points) {
+  const key = points.map(([lat, lon]) => `${lon.toFixed(6)},${lat.toFixed(6)}`).join(';');
+  const file = CACHE ? `${CACHE}/osrm-${createHash('sha256').update(key).digest('hex').slice(0, 12)}.json` : '';
+  if (file && existsSync(file)) {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  }
+  const shape = await osrmFetch(points);
+  if (file) {
+    writeFileSync(file, JSON.stringify(shape));
+  }
+  return shape;
+}
+
+/** Путь OSRM без кэша. */
+async function osrmFetch(points) {
   const url = `${OSRM}${points.map(([lat, lon]) => `${lon.toFixed(6)},${lat.toFixed(6)}`).join(';')}?overview=full&geometries=geojson&continue_straight=true`;
   let wait = FIRST_PAUSE_MS;
+  await pause(1000);
   for (let round = 1; round <= ROUNDS; round += 1) {
     try {
       const res = await fetch(url, { headers: { 'User-Agent': USER_AGENT }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
@@ -703,42 +770,134 @@ out body;`);
   process.stdout.write(`${city.name} route ${city.prefix}${String(rel.tags.ref)}: ${report(loop, `, stops of relation ${String(rel.id)} (${String(rel.tags.name ?? '')}), path OSRM`)}\n`);
   const routes = [{ number: `${city.prefix}${String(rel.tags.ref)}`, city: city.code, source: `OpenStreetMap: остановки маршрута ${String(rel.tags.ref)} (отношение ${String(rel.id)}), путь OSRM`, patterns: [loop] }];
   for (const [letter, code, a, b] of HMS_BUILT) {
-    const patterns = [];
-    for (const [suffix, direction, x, y] of [
-      ['F', 'forward', a, b],
-      ['R', 'reverse', b, a],
-    ]) {
-      const ends = [nodes.get(x), nodes.get(y)];
-      const shape = await osrm(ends.map((n) => [n.lat, n.lon]));
-      const cum = cumulative(shape);
-      const near = [];
-      for (const n of nodes.values()) {
-        const hits = candidates(shape, cum, [n.lat, n.lon], -Infinity).filter((c) => c[0] <= BUILT_STOP_M);
-        if (hits.length > 0 || n.id === x || n.id === y) {
-          near.push([n.id === x ? 0 : n.id === y ? cum.at(-1) : Math.min(...hits.map((h) => h[1])), n]);
-        }
-      }
-      near.sort((p, q) => p[0] - q[0]);
-      const chosen = [];
-      for (const [along, n] of near) {
-        const stop = stopOf(n);
-        const last = chosen.at(-1);
-        if (last && last[1].name === stop.name && along - last[0] < 300) {
-          const a0 = pointAt(shape, cum, Math.max(0, along - 30));
-          const a1 = pointAt(shape, cum, Math.min(cum.at(-1), along + 30));
-          if (n.id === y || (last[1].id !== `OSM-N${String(x)}` && rightOf(a0, a1, stop.pos) > rightOf(a0, a1, last[1].pos))) {
-            chosen[chosen.length - 1] = [along, stop];
-          }
-          continue;
-        }
-        chosen.push([along, stop]);
-      }
-      const stops = placeStops(shape, cum, chosen.map((c) => c[1]));
-      const p = pattern(`${city.code}-${code}-${suffix}`, direction, false, { from: stops[0].name, to: stops.at(-1).name }, shape, cum, stops);
-      process.stdout.write(`${city.name} route ${city.prefix}-${letter}: ${report(p, ', built: OSRM path between two stops, OSM stops along it')}\n`);
-      patterns.push(p);
+    const built = await builtLine(city, nodes, a, b, letter, code);
+    if (built) {
+      routes.push(built);
     }
-    routes.push({ number: `${city.prefix}-${letter}`, city: city.code, source: 'построен: путь OSRM по улицам OSM между двумя остановками и остановки OSM вдоль него', patterns });
+  }
+  return { routes, osmBase: String(body.osm3s?.timestamp_osm_base ?? '') };
+}
+
+/**
+ * Наша линия города city между остановками OSM x и y (узлы из nodes): путь
+ * OSRM в каждую сторону и все остановки OSM с названием не дальше
+ * BUILT_STOP_M от пути в порядке прохода (из одноимённых ближе 300 м -
+ * правая по ходу); null, если в каком-то направлении меньше MIN_LINE_STOPS
+ * остановок.
+ */
+async function builtLine(city, nodes, a, b, letter, code) {
+  const stopOf = (n) => ({ id: `OSM-N${String(n.id)}`, name: cleanName(n.tags.name), pos: [n.lat, n.lon] });
+  const patterns = [];
+  for (const [suffix, direction, x, y] of [
+    ['F', 'forward', a, b],
+    ['R', 'reverse', b, a],
+  ]) {
+    const ends = [nodes.get(x), nodes.get(y)];
+    const shape = await osrm(ends.map((n) => [n.lat, n.lon]));
+    const cum = cumulative(shape);
+    const near = [];
+    for (const n of nodes.values()) {
+      const hits = candidates(shape, cum, [n.lat, n.lon], -Infinity).filter((c) => c[0] <= BUILT_STOP_M);
+      if (hits.length > 0 || n.id === x || n.id === y) {
+        near.push([n.id === x ? 0 : n.id === y ? cum.at(-1) : Math.min(...hits.map((h) => h[1])), n]);
+      }
+    }
+    near.sort((p, q) => p[0] - q[0]);
+    const chosen = [];
+    for (const [along, n] of near) {
+      const stop = stopOf(n);
+      const last = chosen.at(-1);
+      if (last && last[1].name === stop.name && along - last[0] < 300) {
+        const a0 = pointAt(shape, cum, Math.max(0, along - 30));
+        const a1 = pointAt(shape, cum, Math.min(cum.at(-1), along + 30));
+        if (n.id === y || (last[1].id !== `OSM-N${String(x)}` && rightOf(a0, a1, stop.pos) > rightOf(a0, a1, last[1].pos))) {
+          chosen[chosen.length - 1] = [along, stop];
+        }
+        continue;
+      }
+      chosen.push([along, stop]);
+    }
+    if (chosen.length < MIN_LINE_STOPS || cum.at(-1) < MIN_LINE_M) {
+      process.stdout.write(`${city.name} line ${city.prefix}-${letter}: ${String(chosen.length)} stops, ${(cum.at(-1) / 1000).toFixed(2)} km, skipped\n`);
+      return null;
+    }
+    const stops = placeStops(shape, cum, chosen.map((c) => c[1]));
+    const p = pattern(`${city.code}-${code}-${suffix}`, direction, false, { from: stops[0].name, to: stops.at(-1).name }, shape, cum, stops);
+    process.stdout.write(`${city.name} route ${city.prefix}-${letter}: ${report(p, ', built: OSRM path between two stops, OSM stops along it')}\n`);
+    patterns.push(p);
+  }
+  return { number: `${city.prefix}-${letter}`, city: city.code, source: 'наша линия: путь OSRM по улицам OSM между двумя остановками и остановки OSM вдоль него', patterns };
+}
+
+/**
+ * Наши линии города без маршрутов OSM: остановки OSM с названием не дальше
+ * city.radiusKm от центра, конечные первой линии - самая далёкая пара
+ * остановок, второй - крайние остановки поперёк первой, третьей - самая
+ * далёкая пара среди остановок дальше TERMINAL_SPREAD_M от прежних
+ * конечных; путь каждой линии строит OSRM (builtLine).
+ */
+async function osrmCity(city) {
+  const [lat, lon] = city.centre;
+  const dLat = city.radiusKm / 111;
+  const dLon = city.radiusKm / (111 * Math.cos(lat * RAD));
+  const box = [lat - dLat, lon - dLon, lat + dLat, lon + dLon].map((v) => v.toFixed(4)).join(',');
+  const body = await overpass(`[out:json][timeout:120];
+(node["highway"="bus_stop"](${box});node["public_transport"="platform"](${box}););
+out body;`);
+  const inside = body.elements.filter((e) => e.type === 'node' && dist([e.lat, e.lon], city.centre) <= city.radiusKm * 1000);
+  const named = inside.filter((e) => typeof e.tags?.name === 'string');
+  const usable = named.length >= 6 ? named : inside.map((e) => (typeof e.tags?.name === 'string' ? e : { ...e, tags: { ...e.tags, name: UNNAMED_STOP } }));
+  const nodes = new Map(usable.map((e) => [e.id, e]));
+  const list = [...nodes.values()];
+  const ends = [];
+  const far = (n) => ends.every((e) => dist([n.lat, n.lon], [e.lat, e.lon]) >= TERMINAL_SPREAD_M);
+  const pairs = [];
+  if (list.length >= 2) {
+    let best = null;
+    for (const p of list) {
+      for (const q of list) {
+        const d = dist([p.lat, p.lon], [q.lat, q.lon]);
+        if (p.id < q.id && (!best || d > best[2])) {
+          best = [p, q, d];
+        }
+      }
+    }
+    pairs.push([best[0], best[1]]);
+    ends.push(best[0], best[1]);
+    const k = Math.cos(lat * RAD);
+    const ax = (best[1].lon - best[0].lon) * k;
+    const ay = best[1].lat - best[0].lat;
+    const side = (n) => -ay * (n.lon - lon) * k + ax * (n.lat - lat);
+    const free = list.filter(far);
+    if (city.lines >= 2 && free.length >= 2) {
+      const lo = free.reduce((m, n) => (side(n) < side(m) ? n : m));
+      const hi = free.reduce((m, n) => (side(n) > side(m) ? n : m));
+      if (lo.id !== hi.id) {
+        pairs.push([lo, hi]);
+        ends.push(lo, hi);
+      }
+    }
+    const rest = list.filter(far);
+    if (city.lines >= 3 && rest.length >= 2) {
+      let third = null;
+      for (const p of rest) {
+        for (const q of rest) {
+          const d = dist([p.lat, p.lon], [q.lat, q.lon]);
+          if (p.id < q.id && (!third || d > third[2])) {
+            third = [p, q, d];
+          }
+        }
+      }
+      pairs.push([third[0], third[1]]);
+    }
+  }
+  const routes = [];
+  for (const [i, [a, b]] of pairs.entries()) {
+    const [letter, code] = LETTERS[i] ?? ['Г', 'G'];
+    const built = await builtLine(city, nodes, a.id, b.id, letter, code);
+    if (built) {
+      routes.push(built);
+    }
   }
   return { routes, osmBase: String(body.osm3s?.timestamp_osm_base ?? '') };
 }
@@ -809,6 +968,10 @@ for (const city of CITIES) {
     const built = await osmCity(city, skipped);
     own = built.routes;
     osmBase[city.code] = built.osmBase;
+  } else if (city.kind === 'osrm') {
+    const built = await osrmCity(city);
+    own = built.routes;
+    osmBase[city.code] = built.osmBase;
   } else if (city.kind === 'ctrl') {
     const extra = await hmsExtra(city);
     own = [...ctrlCity(city), ...extra.routes];
@@ -820,7 +983,7 @@ for (const city of CITIES) {
     skipped.push(`${city.name}: no routes`);
     continue;
   }
-  cities.push({ code: city.code, name: city.name, tz: city.tz, source: city.kind === 'osm' ? 'OpenStreetMap' : 'данные заказчика', centre: centre(own) });
+  cities.push({ code: city.code, name: city.name, tz: city.tz, source: city.kind === 'osm' ? 'OpenStreetMap' : city.kind === 'osrm' ? 'наши линии по улицам и остановкам OSM' : 'данные заказчика', centre: centre(own) });
   routes.push(...own);
 }
 for (const s of skipped) {

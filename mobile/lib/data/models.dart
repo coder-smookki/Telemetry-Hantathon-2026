@@ -82,8 +82,8 @@ class TripListItem {
   final int revision;
   final List<String> reasonCodes;
 
-  /// Номер маршрута из варианта маршрута ("22-F" -> "22").
-  String get routeNumber => patternId.split('-').first;
+  /// Номер маршрута из варианта маршрута ("22-F" -> "22", "HMS-A-F" -> "ХМ-А").
+  String get routeNumber => routeOfPattern(patternId);
   factory TripListItem.fromJson(Map<String, dynamic> j) => TripListItem(
         tripId: _s(j['trip_id']),
         patternId: _s(j['pattern_id']),
@@ -463,4 +463,20 @@ class RecomputeResult {
   final bool revised;
   final TripDetail? trip;
   factory RecomputeResult.fromJson(Map<String, dynamic> j) => RecomputeResult(_b(j['revised']), j['trip'] is Map ? TripDetail.fromJson(_m(j['trip'])) : null);
+}
+
+/// Названия маршрутов сети пяти городов по коду варианта без направления (как route_number в вариантах маршрутов).
+const _cityRoutes = {'HMS-1': 'ХМ1', 'HMS-A': 'ХМ-А', 'HMS-B': 'ХМ-Б', 'HMS-RZV': 'RZV', 'MGN-5': '5', 'PRB-2': '2'};
+
+/// Номер маршрута по варианту маршрута: «22-F» -> «22», «HMS-A-F» -> «ХМ-А», «MSK-74-R» -> «М74», «SPB-3-F» -> «СПб3».
+String routeOfPattern(String patternId) {
+  final parts = patternId.split('-');
+  if (parts.length >= 3 && RegExp(r'^[A-Z]{3}$').hasMatch(parts.first)) {
+    final base = parts.sublist(0, parts.length - 1).join('-');
+    final known = _cityRoutes[base];
+    if (known != null) return known;
+    final number = parts.sublist(1, parts.length - 1).join('-');
+    return switch (parts.first) { 'MSK' => 'М$number', 'SPB' => 'СПб$number', _ => number };
+  }
+  return parts.first;
 }

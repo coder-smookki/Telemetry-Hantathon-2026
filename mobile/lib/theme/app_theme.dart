@@ -59,7 +59,11 @@ ThemeData buildAppTheme() {
       enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(AppRadii.base), borderSide: const BorderSide(color: AppColors.line2)),
       focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(AppRadii.base), borderSide: const BorderSide(color: AppColors.focus, width: 1.5)),
     ),
-    snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating, backgroundColor: AppColors.dark),
+    snackBarTheme: const SnackBarThemeData(
+      behavior: SnackBarBehavior.floating,
+      backgroundColor: AppColors.dark,
+      insetPadding: EdgeInsets.fromLTRB(AppSpacing.gutter, 5, AppSpacing.gutter, AppSpacing.tabBarHeight + AppSpacing.tabBarBottomGap + 8),
+    ),
     pageTransitionsTheme: const PageTransitionsTheme(builders: {
       TargetPlatform.android: CupertinoPageTransitionsBuilder(),
       TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),

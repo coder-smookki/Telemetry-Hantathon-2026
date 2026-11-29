@@ -6,7 +6,7 @@ import 'package:flutter/services.dart';
 import 'models.dart';
 import 'transit_repository.dart';
 
-/// Демо-пространство: настоящие ответы сервера из assets/demo без ключа.
+/// Демо-пространство: ответы в формате сервера из assets/demo без ключа (парк Ханты-Мансийска, маршруты ХМ1, ХМ-А и ХМ-Б по данным OpenStreetMap).
 /// Ручные решения хранятся в памяти до выхода.
 class DemoRepository implements TransitRepository {
   DemoRepository({this.role = 'dispatcher', AssetBundle? bundle}) : _bundle = bundle ?? rootBundle;
@@ -48,7 +48,15 @@ class DemoRepository implements TransitRepository {
   }
 
   @override
-  Future<TripDetail> trip(String tripId) async => _decided[tripId] ?? TripDetail.fromJson(await _load('trips/$tripId.json'));
+  Future<TripDetail> trip(String tripId) async {
+    final decided = _decided[tripId];
+    if (decided != null) return decided;
+    try {
+      return TripDetail.fromJson(await _load('trips/$tripId.json'));
+    } on ApiFailure {
+      throw const ApiFailure(FailureKind.notAvailable, statusCode: 404, code: 'TRIP_NOT_FOUND');
+    }
+  }
 
   @override
   Future<RevisionList> revisions(String tripId) async => RevisionList.fromJson(await _load('trips/$tripId.revisions.json'));
@@ -69,13 +77,19 @@ class DemoRepository implements TransitRepository {
   Future<RoutePattern> pattern(String patternId) async => RoutePattern.fromJson(await _load('patterns/$patternId.json'));
 
   @override
-  Future<List<Map<String, dynamic>>> events() async => throw const ApiFailure(FailureKind.notAvailable, statusCode: 404, code: 'NOT_FOUND');
+  Future<List<Map<String, dynamic>>> events() async => _items(await _load('events.json'));
 
   @override
-  Future<Map<String, dynamic>> policy() async => throw const ApiFailure(FailureKind.notAvailable, statusCode: 404, code: 'NOT_FOUND');
+  Future<Map<String, dynamic>> policy() => _load('policy.json');
 
   @override
-  Future<List<Map<String, dynamic>>> track(String tripId) async => throw const ApiFailure(FailureKind.notAvailable, statusCode: 404, code: 'NOT_FOUND');
+  Future<List<Map<String, dynamic>>> track(String tripId) async => _items(await _load('trips/$tripId.track.json'));
+
+  /// Элементы списка items ответа.
+  static List<Map<String, dynamic>> _items(Map<String, dynamic> j) => [
+        for (final e in j['items'] is List ? j['items'] as List : const [])
+          if (e is Map) e.cast<String, dynamic>(),
+      ];
 
   @override
   Future<TripDetail> decide(String tripId, {required Tri result, required String reason}) async {

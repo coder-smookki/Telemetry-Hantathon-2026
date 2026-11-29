@@ -3,7 +3,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:go_router/go_router.dart';
 
-import '../session/session.dart';
 import '../theme/tokens.dart';
 
 /// Иконка TL2 из assets/icons по имени файла без расширения, например 'icon-bus'.
@@ -78,45 +77,6 @@ class RoundIconButton extends StatelessWidget {
       );
 }
 
-/// Пунктирная плашка «Демо» в демо-пространстве.
-class DemoPill extends StatelessWidget {
-  const DemoPill({super.key});
-  @override
-  Widget build(BuildContext context) => CustomPaint(
-        painter: _DashedPillPainter(),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-          child: Row(mainAxisSize: MainAxisSize.min, children: [
-            const AppIcon('icon-flask', size: 14, color: AppColors.text2),
-            const SizedBox(width: 4),
-            Text('Демо', style: AppText.small.copyWith(color: AppColors.text)),
-          ]),
-        ),
-      );
-}
-
-class _DashedPillPainter extends CustomPainter {
-  @override
-  void paint(Canvas canvas, Size size) {
-    final r = RRect.fromRectAndRadius(Offset.zero & size, Radius.circular(size.height / 2));
-    final path = Path()..addRRect(r);
-    final paint = Paint()
-      ..color = AppColors.text3
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1;
-    for (final metric in path.computeMetrics()) {
-      var d = 0.0;
-      while (d < metric.length) {
-        canvas.drawPath(metric.extractPath(d, d + 4), paint);
-        d += 7;
-      }
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
-}
-
 /// Логотип «Transit lab».
 class TransitLogo extends StatelessWidget {
   const TransitLogo({super.key});
@@ -131,7 +91,7 @@ class TransitLogo extends StatelessWidget {
       ]);
 }
 
-/// Верхняя панель: кнопка «назад» или логотип, плашка «Демо», колокольчик.
+/// Верхняя панель: кнопка «назад» или логотип, колокольчик.
 class TopBar extends ConsumerWidget {
   const TopBar({super.key, this.showBack = false, this.onBack, this.showBell = true, this.trailing});
   final bool showBack;
@@ -140,14 +100,12 @@ class TopBar extends ConsumerWidget {
   final Widget? trailing;
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final demo = ref.watch(sessionProvider.select((s) => s.isDemo));
     return Padding(
       padding: const EdgeInsets.fromLTRB(AppSpacing.gutter, 8, AppSpacing.gutter, 8),
       child: Row(children: [
         if (showBack) ...[
           RoundIconButton(icon: 'icon-arrow-left', tooltip: 'Назад', onTap: onBack ?? () => context.canPop() ? context.pop() : context.go('/overview')),
           const Spacer(),
-          if (demo) ...[const DemoPill(), const SizedBox(width: 10)],
         ] else
           Expanded(
             child: Align(
@@ -155,7 +113,7 @@ class TopBar extends ConsumerWidget {
               child: FittedBox(
                 fit: BoxFit.scaleDown,
                 alignment: Alignment.centerLeft,
-                child: Row(mainAxisSize: MainAxisSize.min, children: [const TransitLogo(), if (demo) ...[const SizedBox(width: 10), const DemoPill()]]),
+                child: Row(mainAxisSize: MainAxisSize.min, children: const [TransitLogo()]),
               ),
             ),
           ),

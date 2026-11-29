@@ -6,11 +6,11 @@ import { cityOf } from '../domain/cities';
 import { DEFAULT_CITY as WEB_DEFAULT_CITY } from '../domain/cities';
 import { ATTRIBUTION, CITIES, DEFAULT_CITY, PATTERNS, ROUTE_NUMBERS, routeCity, routeRing, routeSource } from './network';
 import { DemoServer, demoFetcher } from './server';
-import { apportion, launches, World, type WorldTrip } from './world';
+import { apportion, launches, SCENARIO_KINDS, World, type WorldTrip } from './world';
 
 const policy = { combine: 'OR' as const, checkpointEnabled: true, stopEnabled: true, earlyS: 600, lateS: 900, stopMinPct: 50, radiusM: 200, thresholdM: 100, holdS: 15, minPoints: 2, gapS: 60 };
 
-const quiet = { delayPct: 0, gpsLossPct: 0, outagePct: 0, spikePct: 0, deviationPct: 0, dwellPct: 0 };
+const quiet = { delayPct: 0, gpsLossPct: 0, outagePct: 0, spikePct: 0, deviationPct: 0, shortcutPct: 0, dwellPct: 0 };
 
 const now = Date.UTC(2026, 10, 29, 10, 0, 0);
 
@@ -28,15 +28,15 @@ function finished(w: World): WorldTrip[] {
 describe('demo network', () => {
   it('has the five cities with unique route numbers and a ring of variants on every route', () => {
     expect(ATTRIBUTION).toContain('OpenStreetMap');
-    expect(CITIES.map((c) => c.code)).toEqual(['HMS', 'MGN', 'PRB', 'MSK', 'SPB']);
+    expect(CITIES.map((c) => c.code)).toEqual(['SGT', 'HMS', 'NVR', 'NFT', 'KGL', 'NYA', 'MGN', 'LNG', 'RDZ', 'PYH', 'URA', 'LNT', 'SOV', 'BLR', 'YGR', 'PKC', 'PRB', 'MSK', 'SPB']);
     expect(new Set(ROUTE_NUMBERS).size).toBe(ROUTE_NUMBERS.length);
     expect(new Set(PATTERNS.map((p) => p.id)).size).toBe(PATTERNS.length);
-    expect(DEFAULT_CITY).toBe('HMS');
+    expect(DEFAULT_CITY).toBe('SGT');
     expect(WEB_DEFAULT_CITY).toBe(DEFAULT_CITY);
     expect(ROUTE_NUMBERS.filter((r) => routeCity(r)?.code === 'HMS')).toEqual(['RZV', 'ХМ1', 'ХМ-А', 'ХМ-Б']);
     expect(routeSource('RZV')).toBe('данные заказчика');
     expect(routeSource('ХМ1')).toContain('16035818');
-    expect(routeSource('ХМ-А')).toContain('построен');
+    expect(routeSource('ХМ-А')).toContain('наша линия');
     for (const number of ROUTE_NUMBERS) {
       const ring = routeRing(number);
       expect(ring.length).toBeGreaterThanOrEqual(1);
@@ -140,8 +140,13 @@ describe('demo fleet', () => {
   it('splits the park across routes in proportion to round-trip time', () => {
     const w = new World(DEFAULT_CONFIG, now);
     const speed = DEFAULT_CONFIG.planSpeedKmh / 3.6;
-    const cycles = ROUTE_NUMBERS.map((r) => routeRing(r).reduce((s, p) => s + p.line.length / speed + DEFAULT_CONFIG.layoverMin * 60, 0));
+    const raw = ROUTE_NUMBERS.map((r) => routeRing(r).reduce((s, p) => s + (p.stops.at(-1)?.offset ?? p.line.length / speed) + (p.layover ?? DEFAULT_CONFIG.layoverMin * 60), 0));
+    const inFocus = ROUTE_NUMBERS.map((r) => routeCity(r)?.code === DEFAULT_CONFIG.focus);
+    const own = raw.reduce((s, c, i) => s + (inFocus[i] ? c : 0), 0);
+    const scale = (raw.reduce((s, c) => s + c, 0) - own) / own;
+    const cycles = raw.map((c, i) => (inFocus[i] ? c * scale : c));
     const total = cycles.reduce((s, c) => s + c, 0);
+    expect(w.vehicles.filter((v) => routeCity(v.route)?.code === DEFAULT_CONFIG.focus).length).toBeGreaterThanOrEqual(DEFAULT_CONFIG.vehicles / 2 - 3);
     expect(w.vehicles).toHaveLength(DEFAULT_CONFIG.vehicles);
     ROUTE_NUMBERS.forEach((r, i) => {
       const count = w.vehicles.filter((v) => v.route === r).length;
@@ -195,8 +200,22 @@ describe('demo world', () => {
     }
   });
 
+  it('gives every city each kind of scenario over the plan', () => {
+    const w = new World({ ...DEFAULT_CONFIG, historyMin: 150, seed: 3 }, now);
+    w.extendUntil(now);
+    const kinds = new Map<string, Set<string>>();
+    for (const trip of w.trips.values()) {
+      const own = kinds.get(trip.pattern.city) ?? new Set<string>();
+      trip.truth.forEach((e) => own.add(e.kind));
+      kinds.set(trip.pattern.city, own);
+    }
+    for (const c of CITIES) {
+      expect({ city: c.code, kinds: [...(kinds.get(c.code) ?? [])].sort() }).toEqual({ city: c.code, kinds: [...SCENARIO_KINDS].sort() });
+    }
+  });
+
   it('gives every finished trip in every city a track from start to end with gaps only inside planted losses', () => {
-    const cfg = { ...DEFAULT_CONFIG, vehicles: 60, historyMin: 150, seed: 5 };
+    const cfg = { ...DEFAULT_CONFIG, historyMin: 150, seed: 5 };
     const w = new World(cfg, now);
     w.extendUntil(now);
     const maxGap = cfg.emissionMaxS * 1000;
@@ -244,11 +263,11 @@ describe('demo world', () => {
   });
 
   it('injects every kind of event and fails late trips', () => {
-    const w = new World({ ...DEFAULT_CONFIG, vehicles: 40, historyMin: 150, seed: 11, scenario: { delayPct: 15, gpsLossPct: 15, outagePct: 15, spikePct: 15, deviationPct: 15, dwellPct: 15 } }, now);
+    const w = new World({ ...DEFAULT_CONFIG, vehicles: 40, historyMin: 150, seed: 11, scenario: { delayPct: 15, gpsLossPct: 15, outagePct: 15, spikePct: 15, deviationPct: 15, shortcutPct: 15, dwellPct: 15 } }, now);
     w.extendUntil(now);
     const trips = finished(w);
     const kinds = new Set(trips.flatMap((t) => t.truth.map((e) => e.kind)));
-    expect([...kinds].sort()).toEqual(['delay', 'deviation', 'dwell', 'gps_loss', 'outage', 'spike']);
+    expect([...kinds].sort()).toEqual(['delay', 'deviation', 'dwell', 'gps_loss', 'outage', 'shortcut', 'spike']);
     const late = trips.filter((t) => t.truth.some((e) => e.kind === 'delay'));
     expect(late.length).toBeGreaterThan(3);
     const failed = late.filter((t) => {

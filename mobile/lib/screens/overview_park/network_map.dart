@@ -21,27 +21,65 @@ ll.LatLng _ll(LatLon p) => ll.LatLng(p.lat, p.lon);
 /// Карта сети с несколькими линиями и подписанными маркерами ТС.
 /// Перемещение одним пальцем отключено, чтобы карта не мешала прокрутке страницы;
 /// масштаб и сдвиг - двумя пальцами или двойным касанием.
-class NetworkMap extends StatelessWidget {
+class NetworkMap extends StatefulWidget {
   const NetworkMap({super.key, this.lines = const [], this.vehicles = const [], this.height = 240, this.onVehicleTap});
   final List<MapLine> lines;
   final List<MapVehicle> vehicles;
   final double height;
   final ValueChanged<String>? onVehicleTap;
 
-  static const _kazan = ll.LatLng(55.7963, 49.1088);
+  @override
+  State<NetworkMap> createState() => _NetworkMapState();
+}
+
+/// Карта создаётся один раз: при пересоздании по ключу подложка OpenStreetMap не успевала загрузиться.
+/// При смене состава линий и ТС камера подгоняется заново через контроллер.
+class _NetworkMapState extends State<NetworkMap> {
+  static const _center = ll.LatLng(61.0042, 69.0019);
+  final _controller = MapController();
+  bool _ready = false;
+
+  List<MapLine> get lines => widget.lines;
+  List<MapVehicle> get vehicles => widget.vehicles;
+  ValueChanged<String>? get onVehicleTap => widget.onVehicleTap;
+
+  /// Состав карты в числах: линии, ТС и первая точка первой линии.
+  static String _shapeKey(NetworkMap w) {
+    final first = w.lines.isNotEmpty && w.lines.first.points.isNotEmpty ? w.lines.first.points.first : null;
+    return '${w.lines.length}/${w.vehicles.length}/${first?.lat.toStringAsFixed(4)}/${first?.lon.toStringAsFixed(4)}';
+  }
+
+  CameraFit? _fit() {
+    final points = [for (final l in lines) ...l.points, for (final v in vehicles) v.pos].map(_ll).toList();
+    return points.length >= 2 ? CameraFit.coordinates(coordinates: points, padding: const EdgeInsets.all(24), maxZoom: 16) : null;
+  }
+
+  @override
+  void didUpdateWidget(NetworkMap old) {
+    super.didUpdateWidget(old);
+    final fit = _fit();
+    if (_ready && fit != null && _shapeKey(old) != _shapeKey(widget)) _controller.fitCamera(fit);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     final points = [for (final l in lines) ...l.points, for (final v in vehicles) v.pos].map(_ll).toList();
-    final fit = points.length >= 2 ? CameraFit.coordinates(coordinates: points, padding: const EdgeInsets.all(24), maxZoom: 16) : null;
+    final fit = _fit();
     return ClipRRect(
       borderRadius: BorderRadius.circular(AppRadii.base + 4),
       child: SizedBox(
-        height: height,
+        height: widget.height,
         child: FlutterMap(
-          key: ValueKey(Object.hashAll([lines.length, vehicles.length, if (points.isNotEmpty) points.first])),
+          mapController: _controller,
           options: MapOptions(
-            initialCenter: points.isEmpty ? _kazan : points.first,
+            onMapReady: () => _ready = true,
+            initialCenter: points.isEmpty ? _center : points.first,
             initialZoom: 12,
             initialCameraFit: fit,
             backgroundColor: AppColors.mapBg,

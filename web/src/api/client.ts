@@ -88,6 +88,14 @@ export function isMissingEndpoint(err: unknown): boolean {
   return err instanceof ApiError && err.status === 404 && err.code === ROUTE_NOT_FOUND;
 }
 
+/**
+ * Пути предлагаемых расширений контракта, которые сервер может не обслуживать:
+ * после ответа 404 NOT_FOUND клиент до конца сеанса не запрашивает их снова,
+ * а сразу возвращает ту же ошибку (экраны показывают отсутствие раздела без
+ * повторных запросов и ошибок в консоли браузера).
+ */
+const OPTIONAL_PATHS: ReadonlySet<string> = new Set(['/api/v1/policy', '/api/v1/events']);
+
 /** Функция HTTP-запроса; в тестах подменяется. */
 export type Fetcher = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -121,6 +129,7 @@ export class ApiClient {
   private readonly baseUrl: string;
   private readonly fetcher: Fetcher;
   private readonly failureListeners = new Set<ApiFailureListener>();
+  private readonly missingPaths = new Map<string, ApiError>();
 
   constructor(apiKey: string, baseUrl = '', fetcher: Fetcher = (input, init) => fetch(input, init)) {
     this.apiKey = apiKey;
@@ -167,7 +176,20 @@ export class ApiClient {
 
   /** Выполняет GET path и возвращает JSON ответа; ошибки - ApiError. */
   get<T>(path: string, signal?: AbortSignal): Promise<T> {
-    return this.request<T>('GET', path, undefined, signal);
+    const base = path.split('?')[0] ?? path;
+    if (!OPTIONAL_PATHS.has(base)) {
+      return this.request<T>('GET', path, undefined, signal);
+    }
+    const known = this.missingPaths.get(base);
+    if (known) {
+      return Promise.reject(known);
+    }
+    return this.request<T>('GET', path, undefined, signal).catch((err: unknown) => {
+      if (isMissingEndpoint(err)) {
+        this.missingPaths.set(base, err as ApiError);
+      }
+      throw err;
+    });
   }
 
   /** Выполняет POST path с телом body в JSON; ответ без тела даёт null. */

@@ -23,7 +23,7 @@
  */
 import type { LatLon } from '../api/types';
 import { shift, type Line } from './geo';
-import type { DemoConfig, TruthEvent } from './handle';
+import type { DemoConfig, TruthEvent, TruthKind } from './handle';
 import { ROUTE_NUMBERS, routeRing, type NetPattern } from './network';
 import { chance, derive, gauss, int, makeRng, uniform, type Rng } from './rng';
 
@@ -87,6 +87,14 @@ interface Lateral {
   north: number;
 }
 
+/** Срезка: интервал (мс эпохи), за который ТС едет напрямую от точки from до точки to трассы. */
+interface Shortcut {
+  start: number;
+  end: number;
+  from: LatLon;
+  to: LatLon;
+}
+
 /** Выброс координат: момент, смещение на восток и север (м) и сколько точек ещё будет смещено. */
 interface Spike {
   t: number;
@@ -113,6 +121,7 @@ export interface WorldTrip {
   legs: Leg[];
   truth: TruthEvent[];
   lateral: Lateral | null;
+  shortcut: Shortcut | null;
   spikes: Spike[];
   loss: { start: number; end: number } | null;
   outage: { start: number; end: number } | null;
@@ -305,6 +314,46 @@ function placeLateral(line: Line, legs: Leg[], r: Rng): (Lateral & { dist: numbe
   return null;
 }
 
+/** Виды событий, которые каждый город получает за план хотя бы по разу. */
+export const SCENARIO_KINDS: TruthKind[] = ['deviation', 'shortcut', 'spike', 'gps_loss', 'outage', 'delay', 'dwell'];
+
+/**
+ * Срезка для рейса с движением legs по трассе line: ТС проезжает участок
+ * трассы длиной 700-3000 м по прямой между его концами. Берётся первый
+ * участок, где прямая уходит от трассы дальше порога эталонного схода с
+ * запасом 30 м; если трасса почти прямая и такого нет, - участок с самым
+ * дальним уходом (тогда это срезка без схода). null - трасса короче 600 м.
+ */
+function placeShortcut(line: Line, legs: Leg[], r: Rng): { start: number; end: number; from: LatLon; to: LatLon; lengthM: number; offM: number } | null {
+  let best: { a0: number; a1: number; offM: number } | null = null;
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    const a0 = line.length * uniform(r, 0.1, 0.7);
+    const a1 = Math.min(line.length - 30, a0 + uniform(r, 700, 3000));
+    if (a1 - a0 < 500) {
+      continue;
+    }
+    const from = line.pointAt(a0);
+    const to = line.pointAt(a1);
+    let offM = 0;
+    for (let k = 1; k < 20; k += 1) {
+      const q = { lat: from.lat + (k / 20) * (to.lat - from.lat), lon: from.lon + (k / 20) * (to.lon - from.lon) };
+      offM = Math.max(offM, line.projectWithin(q, a0 - PROGRESS_WINDOW_M, a1 + PROGRESS_WINDOW_M).dist);
+    }
+    if (!best || offM > best.offM) {
+      best = { a0, a1, offM };
+    }
+    if (offM > TRUTH_THRESHOLD_M + 30) {
+      break;
+    }
+  }
+  if (!best) {
+    return null;
+  }
+  const start = Math.round(timeAtAlong(legs, best.a0));
+  const end = Math.round(timeAtAlong(legs, best.a1));
+  return end > start ? { start, end, from: line.pointAt(best.a0), to: line.pointAt(best.a1), lengthM: Math.round(best.a1 - best.a0), offM: Math.round(best.offM) } : null;
+}
+
 /** Мир демо-режима: ТС, рейсы, очередь точек к доставке и эталон. */
 export class World {
   readonly config: DemoConfig;
@@ -315,6 +364,7 @@ export class World {
   generated = 0;
   generatedUntil: number;
   private obsSeq = 0;
+  private readonly cityKinds = new Map<string, Set<TruthKind>>();
 
   /**
    * Мир с параметрами config, история которого начинается за historyMin
@@ -336,9 +386,13 @@ export class World {
     const speed = config.planSpeedKmh / 3.6;
     const layover = config.layoverMin * 60;
     const turns = chosen.map(({ ring }) => ring.map((p) => (p.stops.at(-1)?.offset ?? p.line.length / speed) + (p.layover ?? layover)));
+    const cycles = turns.map((legs) => legs.reduce((s, x) => s + x, 0));
+    const own = cycles.reduce((s, x, j) => s + (chosen[j]?.ring[0]?.city === config.focus ? x : 0), 0);
+    const rest = cycles.reduce((s, x) => s + x, 0) - own;
+    const scale = own > 0 && rest > 0 ? rest / own : 1;
     const counts = apportion(
       config.vehicles,
-      turns.map((legs) => legs.reduce((s, x) => s + x, 0)),
+      cycles.map((x, j) => (chosen[j]?.ring[0]?.city === config.focus ? x * scale : x)),
     );
     chosen.forEach(({ number, ring }, j) => {
       const legs = turns[j] ?? [];
@@ -383,6 +437,30 @@ export class World {
     this.pending.sort((a, b) => a.rx - b.rx || a.t - b.t);
   }
 
+  /**
+   * Виды событий, которые следующий рейс города city получает обязательно:
+   * до двух видов SCENARIO_KINDS, которых в городе ещё не было, чтобы
+   * каждый город за план получил все виды; сход и срезка в один рейс не
+   * ставятся. Задано пользователем со всеми долями 0 - ничего.
+   */
+  private forcedKinds(city: string): Set<TruthKind> {
+    const sc = this.config.scenario;
+    if (Object.values(sc).every((v) => v === 0)) {
+      return new Set();
+    }
+    const seen = this.cityKinds.get(city) ?? new Set<TruthKind>();
+    const out = new Set<TruthKind>();
+    for (const k of SCENARIO_KINDS) {
+      if (out.size >= 2) {
+        break;
+      }
+      if (!seen.has(k) && !(k === 'deviation' && out.has('shortcut')) && !(k === 'shortcut' && out.has('deviation'))) {
+        out.add(k);
+      }
+    }
+    return out;
+  }
+
   /** Планирует следующий рейс ТС v с истинным движением и событиями сценария. */
   private planTrip(v: WorldVehicle): void {
     const c = this.config;
@@ -396,13 +474,16 @@ export class World {
     const plannedStart = v.nextPlanned;
     const stopTimes = plannedStops(pattern, plannedStart, c.planSpeedKmh / 3.6);
     const plannedEnd = stopTimes.at(-1) ?? plannedStart;
-    const late = chance(r, c.scenario.delayPct);
+    const forced = this.forcedKinds(pattern.city);
+    const late = forced.has('delay') || chance(r, c.scenario.delayPct);
     const delayS = late ? uniform(r, 16, 22) * 60 : uniform(r, -20, 90);
     const actualStart = Math.max(plannedStart + Math.round(delayS) * S, v.available);
     const pace = uniform(r, 0.97, 1.04);
     const cruise = uniform(r, CRUISE_KMH[0], CRUISE_KMH[1]) / 3.6;
     const dwellCandidates = stops.flatMap((s, i) => (i > 0 && i < stops.length - 1 && s.dist >= DWELL_EDGE_M && s.dist <= pattern.line.length - DWELL_EDGE_M ? [i] : []));
-    const dwellStop = chance(r, c.scenario.dwellPct) && dwellCandidates.length > 0 ? (dwellCandidates[int(r, 0, dwellCandidates.length - 1)] ?? -1) : -1;
+    const wantDwell = forced.has('dwell') || chance(r, c.scenario.dwellPct);
+    const dwellStop = wantDwell && dwellCandidates.length > 0 ? (dwellCandidates[int(r, 0, dwellCandidates.length - 1)] ?? -1) : -1;
+    const dwellMid = wantDwell && dwellCandidates.length === 0 && pattern.line.length >= 2 * DWELL_EDGE_M;
     const legs: Leg[] = [];
     const reached = [actualStart];
     let t = actualStart;
@@ -413,6 +494,16 @@ export class World {
       const target = actualStart + ((stopTimes[i] ?? plannedEnd) - plannedStart) * pace;
       const natural = t + ((a1 - a0) / cruise) * S;
       const t1 = Math.round(natural > target ? Math.max(t + ((a1 - a0) / CATCH_UP_MPS) * S, target) : Math.max(natural, target - AHEAD_S * S));
+      if (dwellMid && i === stops.length - 1) {
+        const am = (a0 + a1) / 2;
+        const tm = Math.round(t + (t1 - t) / 2);
+        const pauseMs = Math.round(uniform(r, 380, 520) * S);
+        legs.push({ t0: t, t1: tm, a0, a1: am }, { t0: tm, t1: tm + pauseMs, a0: am, a1: am }, { t0: tm + pauseMs, t1: t1 + pauseMs, a0: am, a1 });
+        dwellTruth = { kind: 'dwell', start: tm, end: tm + pauseMs, distanceM: 0, label: `Стоянка ${String(Math.round(pauseMs / 60_000))} мин между остановками` };
+        reached.push(t1 + pauseMs);
+        t = t1 + pauseMs;
+        continue;
+      }
       legs.push({ t0: t, t1, a0, a1 });
       reached.push(t1);
       t = t1;
@@ -439,7 +530,15 @@ export class World {
     const span = actualEnd - actualStart;
     const at = (lo: number, hi: number) => actualStart + Math.round(span * uniform(r, lo, hi));
     let lateral: Lateral | null = null;
-    if (chance(r, c.scenario.deviationPct)) {
+    let shortcut: Shortcut | null = null;
+    if (forced.has('shortcut') || (!forced.has('deviation') && chance(r, c.scenario.shortcutPct))) {
+      const placed = placeShortcut(pattern.line, legs, r);
+      if (placed) {
+        shortcut = { start: placed.start, end: placed.end, from: placed.from, to: placed.to };
+        truth.push({ kind: 'shortcut', start: placed.start, end: placed.end, distanceM: placed.offM, label: `Срезка ${String(placed.lengthM)} м, удаление до ${String(placed.offM)} м` });
+      }
+    }
+    if (!shortcut && (forced.has('deviation') || chance(r, c.scenario.deviationPct))) {
       const placed = placeLateral(pattern.line, legs, r);
       if (placed) {
         lateral = { start: placed.start, end: placed.end, east: placed.east, north: placed.north };
@@ -448,7 +547,7 @@ export class World {
       }
     }
     const spikes: Spike[] = [];
-    if (chance(r, c.scenario.spikePct)) {
+    if (forced.has('spike') || chance(r, c.scenario.spikePct)) {
       const ts = at(0.15, 0.85);
       const angle = uniform(r, 0, 2 * Math.PI);
       const jump = uniform(r, 400, 900);
@@ -457,7 +556,7 @@ export class World {
       truth.push({ kind: 'spike', start: ts, end: ts + 40 * S, distanceM: Math.round(jump), label: `Выброс ${String(Math.round(jump))} м, точек: ${String(points)}` });
     }
     let loss: WorldTrip['loss'] = null;
-    if (chance(r, c.scenario.gpsLossPct)) {
+    if (forced.has('gps_loss') || chance(r, c.scenario.gpsLossPct)) {
       let start = at(0.2, 0.7);
       const dur = Math.round(uniform(r, 200, 420));
       const hides = lateral !== null && start < lateral.end + 60 * S && start + dur * S > lateral.start - 60 * S;
@@ -470,7 +569,7 @@ export class World {
       }
     }
     let outage: WorldTrip['outage'] = null;
-    if (chance(r, c.scenario.outagePct)) {
+    if (forced.has('outage') || chance(r, c.scenario.outagePct)) {
       const start = at(0.15, 0.75);
       const dur = Math.round(uniform(r, 150, 420));
       outage = { start, end: start + dur * S };
@@ -480,7 +579,10 @@ export class World {
     const id = `${v.id}-${String(v.tripSeq).padStart(2, '0')}${pattern.id.slice(pattern.id.lastIndexOf('-') + 1)}`;
     const prevEnd = v.trips.at(-1)?.actualEnd ?? -Infinity;
     const observedFrom = Math.max(prevEnd + LINGER_S * S, Math.min(plannedStart, actualStart) - LINGER_S * S);
-    const trip: WorldTrip = { id, vehicle: v.id, pattern, plannedStart, plannedEnd, stopTimes, actualStart, actualEnd, observedFrom, legs, truth, lateral, spikes, loss, outage, delivered: [] };
+    const trip: WorldTrip = { id, vehicle: v.id, pattern, plannedStart, plannedEnd, stopTimes, actualStart, actualEnd, observedFrom, legs, truth, lateral, shortcut, spikes, loss, outage, delivered: [] };
+    const seen = this.cityKinds.get(pattern.city) ?? new Set<TruthKind>();
+    truth.forEach((e) => seen.add(e.kind));
+    this.cityKinds.set(pattern.city, seen);
     v.trips.push(trip);
     this.trips.set(id, trip);
     v.available = actualEnd + 2 * 60 * S;
@@ -507,6 +609,11 @@ export class World {
         const along = alongAt(trip.legs, t);
         let pos = trip.pattern.line.pointAt(along);
         const [dx, dy] = trip.pattern.line.directionAt(along);
+        const cut = trip.shortcut;
+        if (cut && t > cut.start && t < cut.end) {
+          const k = (t - cut.start) / (cut.end - cut.start);
+          pos = { lat: cut.from.lat + k * (cut.to.lat - cut.from.lat), lon: cut.from.lon + k * (cut.to.lon - cut.from.lon) };
+        }
         const lat = trip.lateral;
         if (lat && t > lat.start && t < lat.end) {
           const ramp = Math.min(1, (t - lat.start) / (RAMP_S * S), (lat.end - t) / (RAMP_S * S));

@@ -12,8 +12,11 @@ class ApiFailure implements Exception {
   final String? message;
   final String? requestId;
 
+  /// Рейс без ревизий вердикта: сервер отвечает 404 TRIP_NOT_FOUND, пока по нему нет данных.
+  bool get tripNotEvaluated => code == 'TRIP_NOT_FOUND';
+
   /// Короткое объяснение для пользователя на русском.
-  String get title => switch (kind) {
+  String get title => tripNotEvaluated ? 'Рейс ещё не оценён' : switch (kind) {
         FailureKind.unauthorized => 'Ключ доступа не принят',
         FailureKind.forbidden => 'Нет доступа',
         FailureKind.notAvailable => 'Раздел пока недоступен',
@@ -24,7 +27,7 @@ class ApiFailure implements Exception {
       };
 
   /// Подробность для экрана ошибки.
-  String get hint => switch (kind) {
+  String get hint => tripNotEvaluated ? 'Карточка появится, когда по рейсу придут первые данные ГЛОНАСС/GPS.' : switch (kind) {
         FailureKind.unauthorized => 'Проверьте ключ и войдите снова.',
         FailureKind.forbidden => 'Для вашей роли этот раздел закрыт.',
         FailureKind.notAvailable => 'Сервер ещё не поддерживает этот раздел.',
