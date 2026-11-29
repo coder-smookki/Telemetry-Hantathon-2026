@@ -1,1 +1,1 @@
-{"role": "engineer", "tenant_id": "default", "name": "engineer", "permissions": ["audit", "ingest", "read", "recompute", "review", "self"]}
+{"role":"engineer","tenant_id":"default","name":"Илья Волков","permissions":["read","recompute","audit","review","self","advance"]}

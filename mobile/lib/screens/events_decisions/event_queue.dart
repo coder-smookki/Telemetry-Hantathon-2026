@@ -236,7 +236,7 @@ List<QueueEvent> eventsFromServer(List<Map<String, dynamic>> items) => [
             id: '${m['id'] ?? ''}',
             tripId: '${m['trip_id'] ?? ''}',
             vehicle: '${m['vehicle_id'] ?? ''}',
-            route: '${m['pattern_id'] ?? ''}'.split('-').first,
+            route: routeOfPattern('${m['pattern_id'] ?? ''}'),
             serverInWork: m['state'] == 'in_progress',
           ),
     ];

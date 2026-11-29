@@ -18,6 +18,7 @@ class ReportsScreen extends ConsumerWidget {
 
   Future<void> _create(BuildContext context) async {
     final kind = await showModalBottomSheet<ReportKind>(
+      useRootNavigator: true,
       context: context,
       showDragHandle: true,
       isScrollControlled: true,

@@ -89,10 +89,27 @@ class RemoteRepository implements TransitRepository {
   @override
   Future<Me> me() async => Me.fromJson(await _getMap('/api/v1/me'));
 
+  /// Сколько страниц рейсов догружать по next_cursor, когда курсор не задан.
+  static const _maxTripPages = 10;
+
+  /// Без курсора - все рейсы по фильтру: страницы по limit догружаются по next_cursor (не больше _maxTripPages).
   @override
-  Future<TripPage> trips({Map<String, String> filter = const {}, String? cursor, int limit = 200}) async {
-    final q = {...filter, 'limit': '$limit', if (cursor != null) 'cursor': cursor};
-    return TripPage.fromJson(await _getMap('/api/v1/trips?${Uri(queryParameters: q).query}'));
+  Future<TripPage> trips({Map<String, String> filter = const {}, String? cursor, int limit = 1000}) async {
+    Future<TripPage> page(String? c) {
+      final q = {...filter, 'limit': '$limit', 'cursor': ?c};
+      return _getMap('/api/v1/trips?${Uri(queryParameters: q).query}').then(TripPage.fromJson);
+    }
+
+    if (cursor != null) return page(cursor);
+    final items = <TripListItem>[];
+    String? next;
+    for (var i = 0; i < _maxTripPages; i++) {
+      final p = await page(next);
+      items.addAll(p.items);
+      next = p.nextCursor;
+      if (next == null || p.items.isEmpty) break;
+    }
+    return TripPage(items, next);
   }
 
   @override

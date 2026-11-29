@@ -100,6 +100,7 @@ class _EventsScreenState extends ConsumerState<EventsScreen> {
   Future<void> _openActions(QueueEvent e) async {
     final taken = ref.read(inWorkProvider).contains(e.id);
     await showModalBottomSheet<void>(
+      useRootNavigator: true,
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
@@ -149,6 +150,7 @@ class _EventsScreenState extends ConsumerState<EventsScreen> {
   Future<void> _openFilter(List<QueueEvent> all) async {
     final routes = {for (final e in all) e.routeNumber}.where((r) => r.isNotEmpty).toList()..sort((a, b) => (int.tryParse(a) ?? 1 << 30).compareTo(int.tryParse(b) ?? 1 << 30));
     await showModalBottomSheet<void>(
+      useRootNavigator: true,
       context: context,
       showDragHandle: true,
       isScrollControlled: true,

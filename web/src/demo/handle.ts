@@ -6,7 +6,7 @@
  * только в демо-режиме и никогда не участвует в решении по рейсу.
  */
 import type { Tri } from '../api/types';
-import { ROUTE_NUMBERS } from './network';
+import { DEFAULT_CITY, ROUTE_NUMBERS } from './network';
 
 /** Доли рейсов со сценариями событий, проценты. */
 export interface DemoScenario {
@@ -15,6 +15,7 @@ export interface DemoScenario {
   outagePct: number;
   spikePct: number;
   deviationPct: number;
+  shortcutPct: number;
   dwellPct: number;
 }
 
@@ -34,6 +35,7 @@ export interface DemoConfig {
   noiseM: number;
   historyMin: number;
   seed: number;
+  focus: string;
   scenario: DemoScenario;
 }
 
@@ -53,7 +55,7 @@ export interface DemoStats {
 }
 
 /** Вид события эталонной разметки. */
-export type TruthKind = 'deviation' | 'delay' | 'gps_loss' | 'outage' | 'spike' | 'dwell';
+export type TruthKind = 'deviation' | 'shortcut' | 'delay' | 'gps_loss' | 'outage' | 'spike' | 'dwell';
 
 /** Событие, заложенное генератором в рейс: вид, интервал (мс эпохи) и параметры. */
 export interface TruthEvent {
@@ -106,7 +108,7 @@ export interface QaReport {
 export interface DemoHandle {
   config(): DemoConfig;
   routes(): string[];
-  cities(): { name: string; routes: string[] }[];
+  cities(): { code: string; name: string; routes: string[] }[];
   restart(config: DemoConfig): void;
   stats(): DemoStats;
   qa(): QaReport;
@@ -114,12 +116,12 @@ export interface DemoHandle {
 }
 
 /**
- * Параметры генерации по умолчанию: 100 ТС на всех маршрутах сети,
- * средняя плановая скорость 20 км/ч с учётом стоянок, отстой 6 мин,
- * передача раз в 5-30 с.
+ * Параметры генерации по умолчанию: 150 ТС на всех маршрутах сети,
+ * половина из них - в городе focus (по умолчанию Сургут), средняя плановая
+ * скорость 20 км/ч с учётом стоянок, отстой 6 мин, передача раз в 5-30 с.
  */
 export const DEFAULT_CONFIG: DemoConfig = {
-  vehicles: 100,
+  vehicles: 150,
   routes: [...ROUTE_NUMBERS],
   layoverMin: 6,
   planSpeedKmh: 20,
@@ -128,5 +130,6 @@ export const DEFAULT_CONFIG: DemoConfig = {
   noiseM: 6,
   historyMin: 150,
   seed: 20261128,
-  scenario: { delayPct: 3, gpsLossPct: 4, outagePct: 5, spikePct: 8, deviationPct: 6, dwellPct: 3 },
+  focus: DEFAULT_CITY,
+  scenario: { delayPct: 3, gpsLossPct: 4, outagePct: 5, spikePct: 8, deviationPct: 6, shortcutPct: 3, dwellPct: 3 },
 };

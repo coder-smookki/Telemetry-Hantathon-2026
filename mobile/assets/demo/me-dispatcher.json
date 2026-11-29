@@ -1,1 +1,1 @@
-{"role": "dispatcher", "tenant_id": "default", "name": "dispatcher", "permissions": ["advance", "audit", "decide", "read", "self", "summary", "zones"]}
+{"role":"dispatcher","tenant_id":"default","name":"Анна Кузнецова","permissions":["read","decide","zones","summary","audit","review","self"]}

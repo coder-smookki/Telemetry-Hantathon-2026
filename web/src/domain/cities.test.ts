@@ -13,7 +13,8 @@ describe('cities', () => {
     expect(cityOf({ lat: Number.NaN, lon: 37 })).toBeNull();
     expect(cityOf({ lat: 55.7961, lon: 49.1064 })).toBeNull();
     expect(CITIES[0]?.id).toBe(DEFAULT_CITY);
-    expect(CITIES.find((c) => c.id === DEFAULT_CITY)?.name).toBe('Ханты-Мансийск');
+    expect(CITIES.find((c) => c.id === DEFAULT_CITY)?.name).toBe('Сургут');
+    expect(CITIES).toHaveLength(19);
   });
 
   it('takes the city of a pattern from its first stop, then from its path', () => {

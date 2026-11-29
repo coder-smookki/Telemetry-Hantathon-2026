@@ -62,6 +62,19 @@ describe('api client', () => {
     expect(isMissingEndpoint(await trip.trip('x').catch((e: unknown) => e))).toBe(false);
   });
 
+  it('asks an unserved contract extension once per session', async () => {
+    const calls: Call[] = [];
+    const c = new ApiClient('key', '', fakeFetch(404, { code: 'NOT_FOUND', message: 'no route' }, calls));
+    await expect(c.policy()).rejects.toSatisfy(isMissingEndpoint);
+    await expect(c.policy()).rejects.toSatisfy(isMissingEndpoint);
+    await expect(c.events('')).rejects.toSatisfy(isMissingEndpoint);
+    await expect(c.events('new')).rejects.toSatisfy(isMissingEndpoint);
+    expect(calls.map((x) => x.url)).toEqual(['/api/v1/policy', '/api/v1/events']);
+    await expect(c.trip('T1')).rejects.toBeInstanceOf(ApiError);
+    await expect(c.trip('T1')).rejects.toBeInstanceOf(ApiError);
+    expect(calls).toHaveLength(4);
+  });
+
   it('builds the stream address with key and cursor', () => {
     const c = new ApiClient('secret-key-value', '');
     expect(c.streamUrl({ protocol: 'https:', host: 'example.test' }, 'e1.5')).toBe('wss://example.test/api/v1/ws?api_key=secret-key-value&cursor=e1.5');

@@ -54,6 +54,7 @@ class AppSelect<T> extends StatelessWidget {
             borderRadius: BorderRadius.circular(AppRadii.base),
             onTap: () async {
               final picked = await showModalBottomSheet<T>(
+                useRootNavigator: true,
                 context: context,
                 showDragHandle: true,
                 backgroundColor: AppColors.surface,

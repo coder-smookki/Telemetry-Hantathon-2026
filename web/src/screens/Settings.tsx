@@ -278,7 +278,7 @@ export function SettingsScreen({ section }: { section: SettingsSection | '' }) {
               </div>
               <div>
                 <dt>Режим</dt>
-                <dd>{demo ? 'Маршруты пяти городов, по умолчанию Ханты-Мансийск' : `Сервер ${window.location.host}`}</dd>
+                <dd>{demo ? 'Маршруты городов Югры, Москвы и Санкт-Петербурга, по умолчанию Сургут' : `Сервер ${window.location.host}`}</dd>
               </div>
               <div>
                 <dt>Сервер API (/healthz)</dt>

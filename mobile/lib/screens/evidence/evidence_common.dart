@@ -19,8 +19,8 @@ String seqNo(int n) => n.toString().padLeft(2, '0');
 /// Вариант маршрута рейса: из сводки, иначе из вердикта.
 String patternIdOf(TripDetail t) => t.summary.patternId.isNotEmpty ? t.summary.patternId : t.verdict.patternId;
 
-/// Номер маршрута: «12-F» -> «12».
-String routeNoOf(TripDetail t) => patternIdOf(t).split('-').first;
+/// Номер маршрута: «12-F» -> «12», «HMS-A-F» -> «ХМ-А».
+String routeNoOf(TripDetail t) => routeOfPattern(patternIdOf(t));
 
 /// Номер ТС рейса.
 String vehicleOf(TripDetail t) => t.summary.vehicleId.isNotEmpty ? t.summary.vehicleId : t.verdict.vehicleId;

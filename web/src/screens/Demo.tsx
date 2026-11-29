@@ -1,14 +1,17 @@
 /**
- * Генератор демо-данных (только демо-режим): параметры моделирования
- * движения ТС по действующим маршрутам пяти городов (число ТС, маршруты
- * по городам, расписание, интервалы передачи, шум) и доли сценариев (опоздания,
- * потери ГЛОНАСС/GPS, связь с досылкой, выбросы, сходы, стоянки),
- * перезапуск генерации в реальном времени, счётчики и сверка обнаруженных
- * модулем контроля событий и решений с эталонной разметкой генератора.
- * Эталон в решение рейса не входит. Перезапуск подтверждается
- * всплывающим уведомлением.
+ * Генератор демо-данных (только демо-режим, для любой роли): выбор города
+ * генерации (Сургут первым; городу достаётся половина ТС, и он же
+ * становится городом обзора, рейсов и событий), параметры моделирования
+ * движения ТС (число ТС, маршруты города, расписание, интервалы передачи,
+ * шум) и доли сценариев (опоздания, потери ГЛОНАСС/GPS, связь с досылкой,
+ * выбросы, сходы, срезки, стоянки; каждый город за план получает все
+ * виды), перезапуск генерации в реальном времени, счётчики и сверка
+ * обнаруженных модулем контроля событий и решений с эталонной разметкой
+ * генератора. Эталон в решение рейса не входит. Перезапуск
+ * подтверждается всплывающим уведомлением.
  */
 import { useState } from 'react';
+import { useCityChoice } from '../app/city';
 import { useLive, useSession } from '../app/context';
 import { formatRoute, tripRoute } from '../app/router';
 import { useToast } from '../components/Toasts';
@@ -21,6 +24,7 @@ import { resultView } from '../domain/verdict';
 /** Поля сценария с подписями. */
 const SCENARIO: { key: keyof DemoScenario; label: string }[] = [
   { key: 'deviationPct', label: 'Сходы с маршрута' },
+  { key: 'shortcutPct', label: 'Срезки' },
   { key: 'delayPct', label: 'Опоздания вне окна' },
   { key: 'gpsLossPct', label: 'Потери ГЛОНАСС/GPS' },
   { key: 'outagePct', label: 'Потери связи с досылкой' },
@@ -39,11 +43,14 @@ export function DemoScreen() {
   const { now } = useLive();
   const notify = useToast();
   const [cfg, setCfg] = useState<DemoConfig | null>(() => demo?.config() ?? null);
+  const { setCity } = useCityChoice();
   if (!demo || !cfg) {
     return <Empty title="Генератор доступен только в демо-режиме" />;
   }
   const stats = demo.stats();
   const qa = demo.qa();
+  const cities = demo.cities();
+  const focus = cities.find((c) => c.code === cfg.focus) ?? cities[0];
   const num = (v: string, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.round(Number(v) || lo)));
   return (
     <>
@@ -66,20 +73,36 @@ export function DemoScreen() {
               <input className="input" type="number" min={30} max={240} value={cfg.historyMin} onChange={(e) => { setCfg({ ...cfg, historyMin: num(e.target.value, 30, 240) }); }} />
             </label>
           </div>
+          <label className="field">
+            <span className="field__label">Город генерации</span>
+            <select
+              className="input"
+              value={cfg.focus}
+              onChange={(e) => {
+                setCfg({ ...cfg, focus: e.target.value });
+                setCity(e.target.value);
+              }}
+            >
+              {cities.map((c) => (
+                <option key={c.code} value={c.code}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </label>
           <fieldset className="presets">
-            <legend className="field__label">Маршруты</legend>
-            {demo.cities().map((c) => (
-              <div key={c.name}>
-                <p className="caption">{c.name}</p>
+            <legend className="field__label">Маршруты города: {focus?.name ?? ''}</legend>
+            {focus ? (
+              <div>
                 <div className="presets__list">
-                  {c.routes.map((r) => (
+                  {focus.routes.map((r) => (
                     <button key={r} type="button" className="toggle-chip" aria-pressed={cfg.routes.includes(r)} onClick={() => { setCfg({ ...cfg, routes: cfg.routes.includes(r) ? cfg.routes.filter((x) => x !== r) : [...cfg.routes, r] }); }}>
                       № {r}
                     </button>
                   ))}
                 </div>
               </div>
-            ))}
+            ) : null}
           </fieldset>
           <div className="form__row">
             <label className="field">

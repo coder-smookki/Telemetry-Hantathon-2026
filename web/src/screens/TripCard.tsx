@@ -155,7 +155,7 @@ export function TripScreen({ tripId, view, at }: { tripId: string; view: TripVie
         },
         pattern,
       )
-    : `Рейс ${tripId}`;
+    : tripId;
   const vehicle = card.data?.vehicle_id || summary?.vehicle_id || '';
   const subtitle = [vehicle || 'ТС не назначено', terminals(pattern), start ? new Date(start).toLocaleDateString('ru-RU') : '', tripId, `время местное, ${timeZoneLabel(new Date(now))}`].filter((s) => s !== '').join(' · ');
   const head = (

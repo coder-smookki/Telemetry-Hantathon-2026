@@ -47,6 +47,7 @@ class _ParkPerformanceScreenState extends ConsumerState<ParkPerformanceScreen> {
   }
 
   Future<T?> _pick<T>(String title, Map<T, String> items, T current) => showModalBottomSheet<T>(
+        useRootNavigator: true,
         context: context,
         showDragHandle: true,
         isScrollControlled: true,
