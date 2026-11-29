@@ -630,3 +630,59 @@ func TestBucketFollowsDecidingCriterionProduct06(t *testing.T) {
 		t.Fatalf("A|B fail: bucket %q, want failed_proven", b)
 	}
 }
+
+// TestTemporarySchemeRoute06 проверяет route-06: рейс варианта F с плановым
+// началом в интервале временной схемы F-tmp (объезд 250 м) оценивается по
+// линии схемы, поэтому автобус, прошедший по схеме, получает «Зачёт»; тот
+// же трек без схемы - «Незачёт» OFF_ROUTE (detouredDay).
+func TestTemporarySchemeRoute06(t *testing.T) {
+	h := newHarnessWith(t, func(c *Config) {
+		base, _ := c.Plan.Pattern("F")
+		tmp := clonePattern(base)
+		tmp.PatternID, tmp.ReplacesPatternID = "F-tmp", "F"
+		tmp.ValidFrom, tmp.ValidTo = t1Start.Add(-time.Hour), t1Start.Add(2*time.Hour)
+		tmp.Shape = nil
+		for _, p := range detourFwd {
+			tmp.Shape = append(tmp.Shape, ll(p[0], p[1]))
+		}
+		c.Plan.Patterns = append(c.Plan.Patterns, tmp)
+	})
+	h.ingest(tripMessages(drive(t1Start, detourFwd, randomDts(51, 64), 30*time.Second), "T1", true), t1End.Add(time.Minute))
+	h.ingest(tripMessages(drive(t2Start, detourRev, randomDts(52, 64), 30*time.Second), "T2", true), t2End.Add(time.Minute))
+	h.advance(afterAll())
+	if v := h.latest("T1"); v.Result != domain.TriPass || hasReason(v, domain.ReasonOffRoute) {
+		t.Fatalf("T1 on the temporary scheme: %s %v", v.Result, v.ReasonCodes)
+	}
+	if v := h.latest("T2"); v.Result != domain.TriFail || !hasReason(v, domain.ReasonOffRoute) {
+		t.Fatalf("T2 outside the scheme: %s %v", v.Result, v.ReasonCodes)
+	}
+}
+
+// TestStaleRevokeRefusedR509 проверяет находку R5-09: диспетчер 1 засчитал
+// рейс (ревизия r1), диспетчер 2 заменил решение на «Незачёт» (ревизия r2);
+// отмена с устаревшей карточки (ожидаемая ревизия r1) не снимает решение
+// коллеги - ErrRevisionChanged, ревизия и итог те же; отмена по текущей
+// ревизии r2 снимает его.
+func TestStaleRevokeRefusedR509(t *testing.T) {
+	ctx := context.Background()
+	h, _ := detouredDay(t)
+	first, err := h.eng.Decide(ctx, domain.ManualDecision{TenantID: tenant, TripID: "T1", Result: domain.TriPass, Reason: "объезд согласован"}, dispatcherActor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := ports.Actor{ID: "disp-2", Role: dispatcherActor.Role}
+	second, err := h.eng.Decide(ctx, domain.ManualDecision{TenantID: tenant, TripID: "T1", Result: domain.TriFail, Reason: "объезд не согласован", BaseRevision: first.Revision}, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.eng.RevokeDecisionAt(ctx, tenant, "T1", first.Revision, dispatcherActor); !errors.Is(err, ports.ErrRevisionChanged) {
+		t.Fatalf("stale revocation: %v", err)
+	}
+	if v := h.latest("T1"); v.Revision != second.Revision || v.Manual == nil || v.Manual.Result != domain.TriFail {
+		t.Fatalf("colleague's decision revoked from a stale card: rev %d %+v", v.Revision, v.Manual)
+	}
+	v, err := h.eng.RevokeDecisionAt(ctx, tenant, "T1", second.Revision, dispatcherActor)
+	if err != nil || v.Manual != nil || v.Revision != second.Revision+1 {
+		t.Fatalf("revocation on the current revision: rev %d %+v %v", v.Revision, v.Manual, err)
+	}
+}

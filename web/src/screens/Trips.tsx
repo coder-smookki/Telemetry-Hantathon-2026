@@ -1,20 +1,21 @@
 /**
- * Рейсы (D02): поиск по автобусу, рейсу и маршруту, фильтры периода
- * (сегодня, вчера, последние 7 и 30 дней, свой период, все дни плана),
- * маршрута, решения и причины, вкладки с числом рейсов (все, в пути,
- * завершены, недостаточно данных, ручные решения, ждут решения) и таблица
- * рейсов: время и маршрут, ТС и конечные, ход по остановкам, решение
- * (окончательное - заливка, предварительное - пунктир), причина, ревизия и
- * быстрые действия по роли. Все рейсы арендатора приходят в снимке потока
- * изменений, строки обновляются по сообщениям trip.revised; подробности
- * строк берутся из карточек рейсов. Период отбирает рейсы по дню
- * обслуживания (местная дата планового начала), и вкладки, счётчики и
- * списки маршрутов и причин считаются по рейсам периода. Если в плане нет
- * рейсов на сегодня, период по умолчанию показывает все дни плана и
- * говорит об этом.
+ * Рейсы (D02): поиск по автобусу, рейсу и маршруту, фильтры города
+ * (app/city.tsx), периода (сегодня, вчера, последние 7 и 30 дней, свой
+ * период, все дни плана), маршрута, решения и причины, вкладки с числом
+ * рейсов (все, в пути, завершены, недостаточно данных, ручные решения,
+ * ждут решения) и таблица рейсов: время и маршрут, ТС и конечные, ход по
+ * остановкам, решение (окончательное - заливка, предварительное -
+ * пунктир), причина, ревизия и быстрые действия по роли. Все рейсы
+ * арендатора приходят в снимке потока изменений, строки обновляются по
+ * сообщениям trip.revised; подробности строк берутся из карточек рейсов.
+ * Период отбирает рейсы по дню обслуживания (местная дата планового
+ * начала), и вкладки, счётчики и списки маршрутов и причин считаются по
+ * рейсам периода. Если в плане нет рейсов на сегодня, период по умолчанию
+ * показывает все дни плана и говорит об этом.
  */
 import { useMemo, useState } from 'react';
 import type { TripSummary } from '../api/types';
+import { CitySelect, useCityScope } from '../app/city';
 import { useLive, useSession } from '../app/context';
 import { usePatterns, useTripCards } from '../app/data';
 import { formatRoute, navigate, tripRoute, type TripsQuery } from '../app/router';
@@ -57,6 +58,7 @@ export function Trips({ query }: { query: TripsQuery }) {
   const [limit, setLimit] = useState(PAGE);
   const all = useMemo(() => sortedTrips(state.trips), [state.trips]);
   const { patterns } = usePatterns(all.map((t) => t.pattern_id));
+  const scope = useCityScope(patterns);
   const setQuery = (patch: Partial<TripsQuery>) => {
     setLimit(PAGE);
     navigate({ name: 'trips', query: { ...query, ...patch } });
@@ -64,7 +66,7 @@ export function Trips({ query }: { query: TripsQuery }) {
   const today = localDate(now);
   const days = useMemo(() => new Map(all.map((t) => [t.trip_id, tripDay(t)])), [all]);
   const { period, fallback } = useMemo(() => tripsPeriod(query, today, days.values()), [query, today, days]);
-  const scoped = useMemo(() => all.filter((t) => inRange(days.get(t.trip_id) ?? '', period.range)), [all, days, period]);
+  const scoped = useMemo(() => all.filter((t) => inRange(days.get(t.trip_id) ?? '', period.range) && scope.matches(t)), [all, days, period, scope]);
   const base = useMemo(
     () => filterTrips(scoped, 'all', query.route, now, patterns).filter((t) => (query.result === '' || t.result === query.result) && (query.reason === '' || t.reason_codes.includes(query.reason)) && tripMatches(t, patterns[t.pattern_id], query.q)),
     [scoped, query.route, query.result, query.reason, query.q, now, patterns],
@@ -73,7 +75,7 @@ export function Trips({ query }: { query: TripsQuery }) {
   const rows = useMemo(() => sortRows(base.filter((t) => tab?.test(t) ?? true)), [base, tab]);
   const shown = rows.slice(0, limit);
   const cards = useTripCards(shown.filter((t) => t.revision > 0));
-  const routes = [...new Set([...scoped.map((t) => patterns[t.pattern_id]?.route_number ?? ''), query.route])].filter((r) => r !== '').sort((a, b) => Number(a) - Number(b));
+  const routes = [...new Set([...scoped.map((t) => patterns[t.pattern_id]?.route_number ?? ''), query.route])].filter((r) => r !== '').sort((a, b) => a.localeCompare(b, 'ru', { numeric: true }));
   const reasons = [...new Set([...scoped.flatMap((t) => t.reason_codes), query.reason])].filter((r) => r !== '').sort();
   const span = daySpan(days.values());
   const label = period.range ? periodLabel(period) : `${ALL_DAYS_LABEL}${span ? `, ${rangeLabel(span)}` : ''}`;
@@ -109,6 +111,7 @@ export function Trips({ query }: { query: TripsQuery }) {
           />
         </label>
         <div className="toolbar__group">
+          <CitySelect scope={scope} />
           <PeriodControl
             period={period}
             today={today}

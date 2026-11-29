@@ -58,6 +58,7 @@ export type Route =
   | { name: 'zones' }
   | { name: 'summary'; query: PeriodQuery }
   | { name: 'audit' }
+  | { name: 'help' }
   | { name: 'board' }
   | { name: 'demo' }
   | { name: 'not-found'; path: string };
@@ -172,6 +173,8 @@ export function parseRoute(hash: string): Route {
       return { name: 'summary', query: parsePeriod(q, true) };
     case '/audit':
       return { name: 'audit' };
+    case '/help':
+      return { name: 'help' };
     case '/board':
       return { name: 'board' };
     case '/demo':
@@ -244,6 +247,8 @@ export function formatRoute(r: Route): string {
       return `#/summary${queryString(r.query, PERIOD_KEYS)}`;
     case 'audit':
       return '#/audit';
+    case 'help':
+      return '#/help';
     case 'board':
       return '#/board';
     case 'demo':

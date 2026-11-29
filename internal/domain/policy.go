@@ -36,17 +36,35 @@ const (
 // TraceConfirmMode определяет, по какой длительности подтверждается сход.
 type TraceConfirmMode string
 
-// Режимы подтверждения схода. Оба режима требуют не меньше двух независимых
-// наблюдений за порогом.
+// Режимы подтверждения схода. Каждый режим требует не меньше
+// TraceMinPoints независимых наблюдений за порогом (по умолчанию двух).
 const (
 	// ConfirmObservedSpan - наблюдённая длительность между первой и последней
-	// точкой схода не меньше TraceHoldS (режим по умолчанию: время без
-	// наблюдений не считается доказательством).
+	// точкой схода не меньше TraceHoldS (пустой режим: время без наблюдений
+	// не считается доказательством).
 	ConfirmObservedSpan TraceConfirmMode = "OBSERVED_SPAN"
 	// ConfirmEstimatedDuration - оценка длительности (середина интервала между
 	// наблюдённой и максимальной длительностью) не меньше TraceHoldS; повышает
 	// полноту при редкой телеметрии.
 	ConfirmEstimatedDuration TraceConfirmMode = "ESTIMATED_DURATION"
+	// ConfirmInterpolatedSpan - время за порогом по линейной интерполяции
+	// расстояния до трассы между последней точкой до схода и первой точкой
+	// схода и между последней точкой за порогом и следующей точкой (момент
+	// пересечения порога) не меньше TraceHoldS; режим по умолчанию после
+	// исследования точности (правило «i15p2|pre|kr20|mz2|br300»).
+	ConfirmInterpolatedSpan TraceConfirmMode = "INTERPOLATED_SPAN"
+)
+
+// Значения по умолчанию правила схода из исследования точности (см. Policy).
+const (
+	DefaultTraceMinPoints      = 2
+	StudyTraceMinPoints        = 2
+	StudyTraceArtifactMaxMps   = 20.0
+	StudyTraceArtifactNoiseK   = 2.0
+	StudyTraceEpisodeMeanZ     = 2.0
+	TraceNoiseDefaultM         = 5.0
+	TraceNoiseMinM             = 2.0
+	TraceNoiseMinOnRoutePoints = 10
 )
 
 // Policy - версионированная политика зачёта рейса. Опубликованная версия
@@ -121,8 +139,30 @@ const (
 //   - AssignAutoAccept - принимать такое предложение без диспетчера
 //     (выключено: решение заказчика 4 - без наряда только предложение).
 //
-// Единицы: расстояния в метрах, интервалы в секундах, скорости в км/ч,
-// доли в процентах.
+// Правило схода из исследования точности (ai/research/accuracy-report.md;
+// нулевые значения выключают условие, DefaultPolicy включает правило):
+//   - TraceMinPoints - наименьшее число точек за порогом для подтверждения
+//     схода (0 - 2). Лучшее в среднем правило исследования
+//     «i15p1|pre|kr20|mz2|br300» подтверждает сход от одной точки, но на
+//     стенде симулятора оно засчитывает одиночные выбросы при шаге 30 с
+//     (точность 0,902) и 5-30 с (0,988), поэтому по умолчанию - 2 точки
+//     (правило «i15p2|pre|kr20|mz2|br300», точность 1,000 во всех режимах);
+//   - TraceArtifactMaxMps и TraceArtifactNoiseK - физическая
+//     правдоподобность: эпизод, у которого вход, выход или шаг внутри
+//     меняет расстояние до всей линии быстрее TraceArtifactMaxMps +
+//     TraceArtifactNoiseK × √2 × σ / Δt м/с (σ - шум ГЛОНАСС/GPS рейса по
+//     точкам на трассе), - выброс положения, а не сход (20 м/с и 2);
+//   - TraceEpisodeMeanZ - проверка среднего: сход подтверждается, только
+//     если среднее расстояние всех точек эпизода (с полосой гистерезиса)
+//     минус TraceEpisodeMeanZ × σ / √n больше порога (2).
+//
+// Условие «br300» исследования (сход продолжается через разрыв до 300 с,
+// если точка после разрыва тоже вне трассы) - правило схода с разрывом
+// внутри route-12 с пределом TraceMaxGapS (300 с), действующее всегда; своей
+// настройки у него нет.
+//
+// Единицы: расстояния в метрах, интервалы в секундах, скорости в км/ч
+// (TraceArtifactMaxMps - в м/с), доли в процентах.
 type Policy struct {
 	PolicyID             string           `json:"policy_id"`
 	Version              int              `json:"version"`
@@ -172,6 +212,40 @@ type Policy struct {
 	AssignSuggestMinScore      float64  `json:"assign_suggest_min_score"`
 	AssignSuggestMinMargin     float64  `json:"assign_suggest_min_margin"`
 	AssignAutoAccept           bool     `json:"assign_auto_accept"`
+
+	TraceMinPoints      int     `json:"trace_min_points,omitempty"`
+	TraceArtifactMaxMps float64 `json:"trace_artifact_max_mps,omitempty"`
+	TraceArtifactNoiseK float64 `json:"trace_artifact_noise_k,omitempty"`
+	TraceEpisodeMeanZ   float64 `json:"trace_episode_mean_z,omitempty"`
+}
+
+// WithStudyDeviationRule возвращает политику p с правилом схода из
+// исследования точности «i15p2|pre|kr20|mz2|br300»: подтверждение по
+// интерполированному времени за порогом (INTERPOLATED_SPAN) от двух точек,
+// отбраковка эпизодов с невозможной для автобуса скоростью изменения
+// расстояния до всей линии (20 м/с плюс 2 шума), проверка среднего
+// расстояния эпизода (z = 2). Условия «pre» (сход только после движения
+// вдоль трассы, RouteMovementMinS) и «br300» (сход с разрывом внутри до
+// TraceMaxGapS, route-12) действуют всегда.
+func (p Policy) WithStudyDeviationRule() Policy {
+	p.TraceConfirmMode = ConfirmInterpolatedSpan
+	p.TraceMinPoints = StudyTraceMinPoints
+	p.TraceArtifactMaxMps = StudyTraceArtifactMaxMps
+	p.TraceArtifactNoiseK = StudyTraceArtifactNoiseK
+	p.TraceEpisodeMeanZ = StudyTraceEpisodeMeanZ
+	return p
+}
+
+// WithoutStudyDeviationRule возвращает политику p с правилом схода волны 5:
+// подтверждение по наблюдённой длительности от двух точек, без отбраковки по
+// скорости и проверки среднего.
+func (p Policy) WithoutStudyDeviationRule() Policy {
+	p.TraceConfirmMode = ConfirmObservedSpan
+	p.TraceMinPoints = 0
+	p.TraceArtifactMaxMps = 0
+	p.TraceArtifactNoiseK = 0
+	p.TraceEpisodeMeanZ = 0
+	return p
 }
 
 // Значения по умолчанию настроек волны 5 (см. Policy).
@@ -185,7 +259,8 @@ const (
 )
 
 // DefaultPolicy возвращает политику с подтверждёнными заказчиком параметрами и
-// стартовыми инженерными настройками. traceThresholdM - порог схода в метрах.
+// стартовыми инженерными настройками, включая правило схода из исследования
+// точности (WithStudyDeviationRule). traceThresholdM - порог схода в метрах.
 func DefaultPolicy(policyID string, traceThresholdM float64) Policy {
 	return Policy{
 		PolicyID:             policyID,
@@ -214,7 +289,7 @@ func DefaultPolicy(policyID string, traceThresholdM float64) Policy {
 		VehicleMaxKmh:        100,
 		TraceBacktrackM:      150,
 		TraceSkipToleranceM:  500,
-		TraceConfirmMode:     ConfirmObservedSpan,
+		TraceConfirmMode:     ConfirmInterpolatedSpan,
 
 		AltMaxAccuracyM:          150,
 		OdometerDetourRatio:      1.3,
@@ -235,5 +310,10 @@ func DefaultPolicy(policyID string, traceThresholdM float64) Policy {
 		AssignSuggestMinScore:      DefaultAssignSuggestMinScore,
 		AssignSuggestMinMargin:     DefaultAssignSuggestMinMargin,
 		AssignAutoAccept:           false,
+
+		TraceMinPoints:      StudyTraceMinPoints,
+		TraceArtifactMaxMps: StudyTraceArtifactMaxMps,
+		TraceArtifactNoiseK: StudyTraceArtifactNoiseK,
+		TraceEpisodeMeanZ:   StudyTraceEpisodeMeanZ,
 	}
 }

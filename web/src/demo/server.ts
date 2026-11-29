@@ -1,13 +1,14 @@
 /**
  * Демо-сервер Transit Lab в браузере: тот же контракт REST и потока
  * изменений, что у transitlab-api, поверх генератора движения ТС по
- * действующей маршрутной сети Казани и модуля контроля. Точки доставляются
+ * действующим маршрутам пяти городов и модуля контроля. Точки доставляются
  * по времени приёма (досланные после потери связи - пачкой), решения
  * рейсов пересчитываются по новым данным и становятся ревизиями с причиной
  * пересмотра, поток рассылает снимок, положения ТС и новые ревизии.
  * Реализованы и предлагаемые расширения контракта: варианты маршрутов,
  * трек рейса, правила зачёта с согласованием, очередь событий с
- * обработкой. Маршруты и остановки взяты из OpenStreetMap, движение ТС и
+ * обработкой. Маршруты и остановки Москвы и Санкт-Петербурга взяты из
+ * OpenStreetMap, маршруты Югры - из данных заказчика; движение ТС и
  * события смоделированы и помечены в интерфейсе как демо.
  */
 import type { Fetcher } from '../api/client';
@@ -38,7 +39,7 @@ import { isDay, localDate } from '../domain/period';
 import type { SocketLike } from '../live/stream';
 import { evaluate, type ControlPolicy, type ControlResult, type ControlZone } from './control';
 import { DEFAULT_CONFIG, type DemoConfig, type DemoHandle, type DemoStats, type QaReport, type QaRow, type TruthKind, type TruthTrip } from './handle';
-import { patternById, ROUTE_NUMBERS } from './network';
+import { CITIES, patternById, routeCity, ROUTE_NUMBERS } from './network';
 import { World, type Obs, type WorldTrip } from './world';
 
 /** Миллисекунд в секунде. */
@@ -967,6 +968,11 @@ export class DemoServer implements DemoHandle {
   /** Номера маршрутов демо-сети. */
   routes(): string[] {
     return ROUTE_NUMBERS;
+  }
+
+  /** Города демо-сети с номерами их маршрутов. */
+  cities(): { name: string; routes: string[] }[] {
+    return CITIES.map((c) => ({ name: c.name, routes: ROUTE_NUMBERS.filter((r) => routeCity(r)?.code === c.code) }));
   }
 
   /** Перезапускает генерацию с параметрами config: все подписчики получат новый снимок. */

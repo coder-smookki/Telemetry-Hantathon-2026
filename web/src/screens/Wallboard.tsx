@@ -450,55 +450,59 @@ export function Wallboard() {
     <main className={`wb ${editing ? 'wb--edit' : ''} ${dim ? 'wb--stale' : ''}`} id="main" aria-label="Обзор во весь экран">
       {editing ? (
         <header className="wb-head wb-head--edit">
-          <h1 className="wb-head__title">Настройка табло</h1>
-          <label className="wb-select">
-            <span>Набор</span>
-            <select
-              value={layout.preset}
-              onChange={(e) => {
-                choosePreset(e.target.value);
+          <div className="wb-head__lead">
+            <h1 className="wb-head__title">Настройка табло</h1>
+            <p className={`wb-head__note ${overflow || !saved ? 'wb-head__note--warn' : ''}`}>{note}</p>
+          </div>
+          <div className="wb-head__tools">
+            <label className="wb-select">
+              <span>Набор</span>
+              <select
+                value={layout.preset}
+                onChange={(e) => {
+                  choosePreset(e.target.value);
+                }}
+              >
+                {PRESET_IDS.map((id: PresetId) => (
+                  <option key={id} value={id}>
+                    {PRESETS[id].label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              className="wb-btn"
+              data-action="add"
+              onClick={() => {
+                setCatalogOpen(true);
               }}
             >
-              {PRESET_IDS.map((id: PresetId) => (
-                <option key={id} value={id}>
-                  {PRESETS[id].label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <button
-            type="button"
-            className="wb-btn"
-            data-action="add"
-            onClick={() => {
-              setCatalogOpen(true);
-            }}
-          >
-            <Icon name="layers" size={20} />
-            Добавить виджет
-          </button>
-          <button
-            type="button"
-            className="wb-btn"
-            data-action="reset"
-            onClick={() => {
-              commit(presetLayout(layout.preset), `Раскладка сброшена к набору «${PRESETS[layout.preset].label}»`, true);
-            }}
-          >
-            <Icon name="refresh" size={20} />
-            Сбросить
-          </button>
-          {undo ? (
-            <button type="button" className="wb-btn" data-action="undo" onClick={restore}>
-              <Icon name="back" size={20} />
-              Вернуть
+              <Icon name="layers" size={20} />
+              Добавить виджет
             </button>
-          ) : null}
-          <p className={`wb-head__note ${overflow || !saved ? 'wb-head__note--warn' : ''}`}>{note}</p>
-          <button type="button" className="wb-btn wb-btn--primary" data-action="done" onClick={finishEdit}>
-            <Icon name="check" size={20} />
-            Готово
-          </button>
+            <button
+              type="button"
+              className="wb-btn"
+              data-action="reset"
+              onClick={() => {
+                commit(presetLayout(layout.preset), `Раскладка сброшена к набору «${PRESETS[layout.preset].label}»`, true);
+              }}
+            >
+              <Icon name="refresh" size={20} />
+              Сбросить
+            </button>
+            {undo ? (
+              <button type="button" className="wb-btn" data-action="undo" onClick={restore}>
+                <Icon name="back" size={20} />
+                Вернуть
+              </button>
+            ) : null}
+            <button type="button" className="wb-btn wb-btn--primary" data-action="done" onClick={finishEdit}>
+              <Icon name="check" size={20} />
+              Готово
+            </button>
+          </div>
         </header>
       ) : (
         <header className="wb-head">

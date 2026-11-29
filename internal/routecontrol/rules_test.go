@@ -151,8 +151,8 @@ func TestEventIDsStableWhenEarlierDeviationAppears(t *testing.T) {
 	base := append(append([]domain.Observation{}, head...), tail...)
 	full := append(append(append([]domain.Observation{}, head...), early...), tail...)
 	telemetry.SortByEventTime(full)
-	before := DetectTrace(input(base, straightLine(t), 15))
-	after := DetectTrace(input(full, straightLine(t), 15))
+	before := DetectTrace(wave5Rule(input(base, straightLine(t), 15)))
+	after := DetectTrace(wave5Rule(input(full, straightLine(t), 15)))
 	if len(before.Deviations) != 1 || len(after.Deviations) != 2 {
 		t.Fatalf("deviations before=%d after=%d", len(before.Deviations), len(after.Deviations))
 	}
@@ -192,7 +192,7 @@ func TestConfirmModes(t *testing.T) {
 	steps := append(irregular(10, 0), step{10, 0}, step{10, 200}, step{10, 200}, step{10, 0})
 	steps = append(steps, irregular(10, 0)...)
 	obs := track(steps, 8)
-	in := input(obs, straightLine(t), 15)
+	in := wave5Rule(input(obs, straightLine(t), 15))
 	if res := DetectTrace(in); len(res.Deviations) != 0 || len(res.Unconfirmed) != 1 {
 		t.Fatalf("observed span: deviations=%d candidates=%d", len(res.Deviations), len(res.Unconfirmed))
 	}
@@ -203,7 +203,7 @@ func TestConfirmModes(t *testing.T) {
 	}
 	single := append(irregular(10, 0), step{10, 0}, step{10, 200}, step{10, 0})
 	single = append(single, irregular(10, 0)...)
-	in = input(track(single, 8), straightLine(t), 15)
+	in = wave5Rule(input(track(single, 8), straightLine(t), 15))
 	in.Policy.TraceConfirmMode = domain.ConfirmEstimatedDuration
 	if res := DetectTrace(in); len(res.Deviations) != 0 {
 		t.Fatalf("one observation must not confirm a deviation: %+v", res.Deviations)

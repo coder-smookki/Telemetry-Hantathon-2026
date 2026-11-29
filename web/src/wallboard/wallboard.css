@@ -128,6 +128,42 @@ html[data-contrast='high'] .wb {
   color: var(--wb-unknown);
 }
 
+/* Полоса настройки: слева заголовок и пояснение, справа одна группа элементов управления одной высоты; на узком или вертикальном экране группа целиком переносится на вторую строку */
+.wb-head--edit {
+  --wb-ctl: max(32px, 2.3em);
+  height: auto;
+  min-height: var(--wb-head);
+  flex-wrap: wrap;
+  column-gap: calc(var(--u) * 1.6);
+  row-gap: calc(var(--u) * 0.7);
+}
+
+.wb-head__lead {
+  flex: 1 1 18em;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 0.9em;
+}
+
+.wb-head__tools {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.6em;
+}
+
+.wb-head__tools .wb-btn,
+.wb-head__tools .wb-select select {
+  box-sizing: border-box;
+  height: var(--wb-ctl);
+  line-height: 1;
+}
+
 .wb-demo {
   flex: none;
   display: inline-flex;
@@ -1042,28 +1078,18 @@ html[data-contrast='high'] .wb {
     display: none;
   }
 
-  .wb-head--edit {
-    height: auto;
-    min-height: var(--wb-head);
-    flex-wrap: wrap;
-  }
-
   .wb-head--edit .wb-head__title {
     font-size: 1.2em;
   }
 
-  .wb-head--edit .wb-select > span {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
-    white-space: nowrap;
+  .wb-head__lead,
+  .wb-head__tools {
+    flex-basis: 100%;
   }
 
-  .wb-head--edit .wb-head__note {
-    order: 1;
-    flex-basis: 100%;
+  .wb-head__tools {
+    margin-left: 0;
+    justify-content: flex-start;
   }
 }
 

@@ -77,7 +77,7 @@ func TestTwoSeparateDeviations(t *testing.T) {
 	steps = append(steps, irregular(10, 0)...)
 	steps = append(steps, step{20, 300}, step{20, 350})
 	steps = append(steps, irregular(5, 0)...)
-	res := DetectTrace(input(track(steps, 8), straightLine(t), 15))
+	res := DetectTrace(wave5Rule(input(track(steps, 8), straightLine(t), 15)))
 	if len(res.Deviations) != 2 {
 		t.Fatalf("deviations = %d, want 2: %+v", len(res.Deviations), res.Deviations)
 	}
@@ -138,7 +138,7 @@ func TestSpikeDoesNotCreateDeviation(t *testing.T) {
 func TestGapClosesDeviation(t *testing.T) {
 	steps := append(irregular(5, 0), step{10, 300}, step{10, 300}, step{10, 300}, step{120, 0})
 	steps = append(steps, irregular(5, 0)...)
-	res := DetectTrace(input(track(steps, 8), straightLine(t), 15))
+	res := DetectTrace(wave5Rule(input(track(steps, 8), straightLine(t), 15)))
 	if len(res.Gaps) != 1 || len(res.Deviations) != 1 {
 		t.Fatalf("gaps=%d deviations=%d", len(res.Gaps), len(res.Deviations))
 	}

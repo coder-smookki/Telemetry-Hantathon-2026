@@ -140,7 +140,7 @@ export function PoliciesScreen() {
   return (
     <>
       <PageHeader title="Правила зачёта" subtitle={draft ? `Версия v${String(draft.version)} ${draft.state === 'review' ? 'на согласовании' : 'в черновике'} и сравнение с действующей v${String(active.version)} на тех же ГЛОНАСС/GPS-данных` : `Действующая версия v${String(active.version)}`} />
-      <div className="grid-policy">
+      <div className="grid-policy grid-policy--sticky">
         <Card title={`v${String(view.version)} · ${view.author} · ${formatDateTime(view.created_at).slice(0, 11)}${view.effective_from ? ` · с ${new Date(view.effective_from).toLocaleDateString('ru-RU')}` : ''}`} titleId="policy-title">
           <div className="row">
             <Badge tone={view.state === 'review' ? 'warning' : view.state === 'active' ? 'success' : 'neutral'}>{stateLabel(view)}</Badge>

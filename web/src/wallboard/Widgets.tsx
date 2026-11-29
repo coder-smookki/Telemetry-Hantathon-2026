@@ -569,7 +569,7 @@ function eventLook(e: ControlEvent): { icon: IconName; tone: Line['tone'] } {
   if (eventKind(e.type).category === 'violation') {
     return { icon: e.type.includes('LATE') || e.type.includes('EARLY') ? 'clock' : 'alert', tone: 'fail' };
   }
-  return { icon: 'signal', tone: 'warn' };
+  return { icon: 'locate', tone: 'warn' };
 }
 
 /** Подписи состояний обработки события, кроме нового. */

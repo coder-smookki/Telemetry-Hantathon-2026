@@ -7,9 +7,8 @@
  * экран запрашивает каждый день периода (не больше 31 дня, по четыре
  * запроса одновременно), складывает счётчики и перечисляет дни без ответа.
  * Таблицы по маршрутам и по дням выгружаются в CSV; итог выгрузки -
- * одна строка состояния экрана (setExported), чтобы при сборке её можно
- * было заменить всплывающим уведомлением. Только просмотр: кнопок,
- * меняющих решения, здесь нет.
+ * всплывающее уведомление, которое закрывается само. Только просмотр:
+ * кнопок, меняющих решения, здесь нет.
  */
 import { useState } from 'react';
 import { useLive, useSession } from '../app/context';
@@ -18,7 +17,8 @@ import { useAsync } from '../app/useAsync';
 import { DayChart } from '../components/DayChart';
 import { Icon } from '../components/Icon';
 import { PeriodControl } from '../components/PeriodControl';
-import { ActionStatus, Card, Empty, ErrorState, Loading, Metric, Notice, PageHeader } from '../components/ui';
+import { useToast } from '../components/Toasts';
+import { Card, Empty, ErrorState, Loading, Metric, Notice, PageHeader } from '../components/ui';
 import { formatClock, plural, timeZoneLabel } from '../domain/format';
 import { dayCount, daysText, formatDay, formatDayShort, localDate, periodLabel, rangeError, rangeLabel, resolvePeriod, type PeriodQuery } from '../domain/period';
 import { breakdown, daysCsv, decidedShare, fromServerSummary, loadPeriodSummary, MAX_SUMMARY_DAYS, percent, routesCsv, type SummaryCounts } from '../domain/summary';
@@ -126,7 +126,7 @@ export function SummaryScreen({ query }: { query: PeriodQuery }) {
   const tooLong = rangeError(range, { maxDays: MAX_SUMMARY_DAYS });
   const key = tooLong ? 'summary:too-long' : `summary:${range.from}:${range.to}`;
   const [progress, setProgress] = useState<{ key: string; done: number; total: number } | null>(null);
-  const [exported, setExported] = useState<{ key: string; tone: 'pass' | 'fail'; text: string } | null>(null);
+  const notify = useToast();
   const data = useAsync(key, (signal) =>
     tooLong
       ? Promise.resolve(null)
@@ -149,9 +149,9 @@ export function SummaryScreen({ query }: { query: PeriodQuery }) {
   const exportCsv = (name: string, text: string) => {
     try {
       downloadCsv(name, text);
-      setExported({ key, tone: 'pass', text: `Сформирован файл ${name}` });
+      notify.success('Файл CSV сформирован', { text: name });
     } catch {
-      setExported({ key, tone: 'fail', text: 'Не удалось сформировать файл CSV. Повторите выгрузку.' });
+      notify.error('Не удалось сформировать файл CSV', { text: 'Повторите выгрузку.' });
     }
   };
   return (
@@ -181,7 +181,6 @@ export function SummaryScreen({ query }: { query: PeriodQuery }) {
           {data.loadedAt ? ` · данные на ${formatClock(new Date(data.loadedAt).toISOString())}` : ''}
         </p>
       </div>
-      <ActionStatus status={exported?.key === key ? exported : null} />
       {tooLong ? (
         <Notice tone="warn">
           Период {rangeLabel(range)} длиннее {MAX_SUMMARY_DAYS} {plural(MAX_SUMMARY_DAYS, 'дня', 'дней', 'дней')}: сервер считает сводку по одному дню, поэтому за раз показываем не больше {MAX_SUMMARY_DAYS} {plural(MAX_SUMMARY_DAYS, 'дня', 'дней', 'дней')}. Выберите период короче.

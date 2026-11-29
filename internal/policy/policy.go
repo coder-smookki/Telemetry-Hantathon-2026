@@ -29,7 +29,9 @@ var ErrManualReason = errors.New("policy: manual decision needs a reason")
 // критерий без КП - ошибка настройки, а не автоматическое выполнение.
 // Настройки привязки с учётом прогресса и скорость автобуса не могут быть
 // отрицательными (ноль - значение по умолчанию); режим подтверждения схода -
-// пустой, OBSERVED_SPAN или ESTIMATED_DURATION. Настройки альтернативных
+// пустой, OBSERVED_SPAN, ESTIMATED_DURATION или INTERPOLATED_SPAN, настройки
+// правила схода из исследования точности не отрицательны (validConfirm).
+// Настройки альтернативных
 // доказательств не отрицательны; отношение объезда по одометру - ноль или
 // не меньше 1; режим объезда - пустой, FAIL, EVENT или OFF; групповая
 // подмена требует не меньше двух устройств (ноль - по умолчанию); явный
@@ -42,8 +44,7 @@ func Validate(p domain.Policy, pattern domain.RoutePattern) error {
 		p.EarlyToleranceS < 0 || p.LateToleranceS < 0 || p.TraceHoldS < 0 || p.ObservationGapS <= 0 ||
 		(p.Combine != domain.CombineOR && p.Combine != domain.CombineAND) ||
 		p.VehicleMaxKmh < 0 || p.TraceBacktrackM < 0 || p.TraceSkipToleranceM < 0 ||
-		(p.TraceConfirmMode != "" && p.TraceConfirmMode != domain.ConfirmObservedSpan && p.TraceConfirmMode != domain.ConfirmEstimatedDuration) ||
-		!validAlternative(p) || (pattern.EndAlongM != nil && *pattern.EndAlongM < 0) {
+		!validConfirm(p) || !validAlternative(p) || (pattern.EndAlongM != nil && *pattern.EndAlongM < 0) {
 		return ErrInvalidParameter
 	}
 	if p.CheckpointEnabled {
@@ -55,6 +56,20 @@ func Validate(p domain.Policy, pattern domain.RoutePattern) error {
 		return ErrNoCheckpoints
 	}
 	return nil
+}
+
+// validConfirm проверяет настройки подтверждения схода: режим пустой,
+// OBSERVED_SPAN, ESTIMATED_DURATION или INTERPOLATED_SPAN; число точек,
+// скорость и коэффициент шума отбраковки и коэффициент проверки среднего не
+// отрицательны.
+func validConfirm(p domain.Policy) bool {
+	switch p.TraceConfirmMode {
+	case "", domain.ConfirmObservedSpan, domain.ConfirmEstimatedDuration, domain.ConfirmInterpolatedSpan:
+	default:
+		return false
+	}
+	return p.TraceMinPoints >= 0 && p.TraceArtifactMaxMps >= 0 && p.TraceArtifactNoiseK >= 0 &&
+		p.TraceEpisodeMeanZ >= 0
 }
 
 // validAlternative проверяет настройки альтернативных доказательств и

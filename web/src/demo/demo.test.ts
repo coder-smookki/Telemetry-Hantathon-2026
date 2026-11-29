@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { evaluate } from './control';
-import { Line } from './geo';
+import { distM, Line } from './geo';
 import { DEFAULT_CONFIG, type DemoConfig } from './handle';
-import { ATTRIBUTION, PATTERNS, ROUTE_NUMBERS, routePatterns } from './network';
+import { cityOf } from '../domain/cities';
+import { DEFAULT_CITY as WEB_DEFAULT_CITY } from '../domain/cities';
+import { ATTRIBUTION, CITIES, DEFAULT_CITY, PATTERNS, ROUTE_NUMBERS, routeCity, routeRing, routeSource } from './network';
 import { DemoServer, demoFetcher } from './server';
 import { apportion, launches, World, type WorldTrip } from './world';
 
@@ -24,14 +26,45 @@ function finished(w: World): WorldTrip[] {
 }
 
 describe('demo network', () => {
-  it('has every route in both directions with ordered stops on the path', () => {
+  it('has the five cities with unique route numbers and a ring of variants on every route', () => {
     expect(ATTRIBUTION).toContain('OpenStreetMap');
-    expect(ROUTE_NUMBERS.length).toBeGreaterThan(0);
+    expect(CITIES.map((c) => c.code)).toEqual(['HMS', 'MGN', 'PRB', 'MSK', 'SPB']);
+    expect(new Set(ROUTE_NUMBERS).size).toBe(ROUTE_NUMBERS.length);
     expect(new Set(PATTERNS.map((p) => p.id)).size).toBe(PATTERNS.length);
-    expect(PATTERNS).toHaveLength(ROUTE_NUMBERS.length * 2);
+    expect(DEFAULT_CITY).toBe('HMS');
+    expect(WEB_DEFAULT_CITY).toBe(DEFAULT_CITY);
+    expect(ROUTE_NUMBERS.filter((r) => routeCity(r)?.code === 'HMS')).toEqual(['RZV', 'ХМ1', 'ХМ-А', 'ХМ-Б']);
+    expect(routeSource('RZV')).toBe('данные заказчика');
+    expect(routeSource('ХМ1')).toContain('16035818');
+    expect(routeSource('ХМ-А')).toContain('построен');
     for (const number of ROUTE_NUMBERS) {
-      expect(routePatterns(number)).not.toBeNull();
+      const ring = routeRing(number);
+      expect(ring.length).toBeGreaterThanOrEqual(1);
+      expect(routeSource(number)).not.toBe('');
+      ring.forEach((p, i) => {
+        const next = ring[(i + 1) % ring.length] ?? p;
+        expect(p.route).toBe(number);
+        expect(p.city).toBe(routeCity(number)?.code);
+        expect(distM(p.line.pointAt(p.line.length), next.line.pointAt(0))).toBeLessThanOrEqual(300);
+      });
     }
+    expect(routeRing('5').map((p) => p.id)).toEqual(['MGN-5-L1', 'MGN-5-L3']);
+    expect(routeRing('ХМ1').map((p) => p.id)).toEqual(['HMS-1-L1']);
+    expect(routeRing('М119').map((p) => p.id)).toEqual(['MSK-119-F', 'MSK-119-R']);
+    const rzv = routeRing('RZV');
+    expect(rzv.map((p) => [p.id, p.layover, p.stops.at(-1)?.offset])).toEqual([
+      ['HMS-RZV-F', 720, 1680],
+      ['HMS-RZV-R', 600, 1800],
+    ]);
+    expect(PATTERNS.filter((p) => p.layover !== null || p.stops.some((st) => st.offset !== null)).map((p) => p.id)).toEqual(['HMS-RZV-F', 'HMS-RZV-R']);
+    for (const p of PATTERNS) {
+      expect(p.id.startsWith(`${p.city}-`)).toBe(true);
+      expect(cityOf(p.stops[0]?.pos)?.id).toBe(p.city);
+      expect(cityOf(p.stops.at(-1)?.pos)?.id).toBe(p.city);
+    }
+  });
+
+  it('has ordered stops on the path of every variant', () => {
     for (const p of PATTERNS) {
       const first = p.stops[0];
       const last = p.stops.at(-1);
@@ -43,7 +76,7 @@ describe('demo network', () => {
       expect(p.stops.filter((s) => s.checkpoint).length).toBeLessThanOrEqual(3);
       p.stops.forEach((s, i) => {
         expect(s.seq).toBe(i + 1);
-        expect(s.id).toMatch(/^OSM-N\d+$/);
+        expect(s.id).toMatch(/^(OSM-N\d+|HMS-[FR]\d{2}|RNIS-[0-9a-f-]+)$/);
         expect(s.name).not.toBe('');
         expect(s.dist).toBeGreaterThanOrEqual(p.stops[i - 1]?.dist ?? 0);
         expect(p.line.project(s.pos).dist).toBeLessThanOrEqual(50);
@@ -78,21 +111,28 @@ describe('demo fleet', () => {
     expect(parts.reduce((s, n) => s + n, 0)).toBe(100);
   });
 
-  it('launches vehicles with an even headway in both directions', () => {
-    const tf = 2400;
-    const tr = 1900;
-    for (const n of [1, 2, 3, 4, 5, 6, 7, 12]) {
-      const runs = launches(n, tf, tr);
-      const forward = runs.map((x) => (x.dir === 0 ? x.offsetS : x.offsetS + tr)).sort((a, b) => a - b);
-      const reverse = runs.map((x) => (x.dir === 1 ? x.offsetS : x.offsetS + tf)).sort((a, b) => a - b);
-      for (const deps of [forward, reverse]) {
-        deps.slice(1).forEach((d, i) => {
-          expect(d - (deps[i] ?? 0)).toBeCloseTo((tf + tr) / n, 6);
+  it('launches vehicles with an even headway on every variant of the ring', () => {
+    for (const legs of [[2400, 1900], [1500, 2400, 1900], [3000]]) {
+      const cycle = legs.reduce((s, x) => s + x, 0);
+      const until = (from: number, to: number) => {
+        let sum = 0;
+        for (let m = from; m !== to; m = (m + 1) % legs.length) {
+          sum += legs[m] ?? 0;
+        }
+        return sum;
+      };
+      for (const n of [1, 2, 3, 4, 5, 6, 7, 12]) {
+        const runs = launches(n, legs);
+        legs.forEach((_, m) => {
+          const deps = runs.map((x) => (x.offsetS + until(x.index, m)) % cycle).sort((a, b) => a - b);
+          deps.slice(1).forEach((d, i) => {
+            expect(d - (deps[i] ?? 0)).toBeCloseTo(cycle / n, 6);
+          });
         });
-      }
-      for (const x of runs) {
-        expect(x.offsetS).toBeGreaterThanOrEqual(0);
-        expect(x.offsetS).toBeLessThan(tf + tr);
+        for (const x of runs) {
+          expect(x.offsetS).toBeGreaterThanOrEqual(0);
+          expect(x.offsetS).toBeLessThan(cycle);
+        }
       }
     }
   });
@@ -100,7 +140,7 @@ describe('demo fleet', () => {
   it('splits the park across routes in proportion to round-trip time', () => {
     const w = new World(DEFAULT_CONFIG, now);
     const speed = DEFAULT_CONFIG.planSpeedKmh / 3.6;
-    const cycles = ROUTE_NUMBERS.map((r) => (routePatterns(r) ?? []).reduce((s, p) => s + p.line.length / speed + DEFAULT_CONFIG.layoverMin * 60, 0));
+    const cycles = ROUTE_NUMBERS.map((r) => routeRing(r).reduce((s, p) => s + p.line.length / speed + DEFAULT_CONFIG.layoverMin * 60, 0));
     const total = cycles.reduce((s, c) => s + c, 0);
     expect(w.vehicles).toHaveLength(DEFAULT_CONFIG.vehicles);
     ROUTE_NUMBERS.forEach((r, i) => {
@@ -109,6 +149,10 @@ describe('demo fleet', () => {
       expect(Math.abs(count - (DEFAULT_CONFIG.vehicles * (cycles[i] ?? 0)) / total)).toBeLessThan(1);
     });
     expect(new Set(w.vehicles.map((v) => v.id)).size).toBe(w.vehicles.length);
+    for (const v of w.vehicles) {
+      expect(v.id).toMatch(new RegExp(`^${routeCity(v.route)?.code ?? '?'}-[0-9A-Z]+-\\d{2}$`));
+    }
+    expect(new Set(w.vehicles.map((v) => routeCity(v.route)?.code)).size).toBe(CITIES.length);
   });
 
   it('plans trips at the average planned speed including dwell', () => {
@@ -119,14 +163,16 @@ describe('demo fleet', () => {
     expect(w.trips.size).toBeGreaterThan(cfg.vehicles);
     for (const trip of w.trips.values()) {
       trip.pattern.stops.forEach((s, i) => {
-        expect(trip.stopTimes[i]).toBe(trip.plannedStart + Math.round(s.dist / speed) * 1000);
+        expect(trip.stopTimes[i]).toBe(trip.plannedStart + (s.offset ?? Math.round(s.dist / speed)) * 1000);
       });
       expect(trip.plannedEnd).toBe(trip.stopTimes.at(-1));
     }
     for (const v of w.vehicles) {
       v.trips.slice(1).forEach((t, i) => {
-        expect(t.plannedStart).toBe((v.trips[i]?.plannedEnd ?? 0) + cfg.layoverMin * 60 * 1000);
-        expect(t.pattern.direction).not.toBe(v.trips[i]?.pattern.direction);
+        const prev = v.trips[i];
+        expect(t.plannedStart).toBe((prev?.plannedEnd ?? 0) + (prev?.pattern.layover ?? cfg.layoverMin * 60) * 1000);
+        expect(t.pattern).toBe(v.ring[(v.ring.indexOf(prev?.pattern ?? t.pattern) + 1) % v.ring.length]);
+        expect(t.id.startsWith(`${v.id}-`)).toBe(true);
       });
     }
     const onLine = w.vehicles.filter((v) => v.trips.some((t) => t.plannedStart < now - 60 * 1000));
@@ -147,6 +193,29 @@ describe('demo world', () => {
       const insidePrevRadius = (seq: number) => (trip.pattern.stops[seq - 1]?.dist ?? 0) - (trip.pattern.stops[seq - 2]?.dist ?? -Infinity) <= policy.radiusM;
       expect(res.stops.filter((s) => s.status !== 'ON_TIME' && !insidePrevRadius(s.seq))).toEqual([]);
     }
+  });
+
+  it('gives every finished trip in every city a track from start to end with gaps only inside planted losses', () => {
+    const cfg = { ...DEFAULT_CONFIG, vehicles: 60, historyMin: 150, seed: 5 };
+    const w = new World(cfg, now);
+    w.extendUntil(now);
+    const maxGap = cfg.emissionMaxS * 1000;
+    const cities = new Set<string>();
+    const trips = finished(w);
+    expect(trips.length).toBeGreaterThan(60);
+    for (const trip of trips) {
+      const pts = w.pending.filter((o) => o.trip === trip.id && o.t >= trip.actualStart && o.t <= trip.actualEnd).map((o) => o.t);
+      expect(pts.length).toBeGreaterThan(2);
+      const span = [trip.actualStart, ...pts.sort((a, b) => a - b), trip.actualEnd];
+      span.slice(1).forEach((t, i) => {
+        const a = span[i] ?? t;
+        if (t - a > maxGap) {
+          expect({ trip: trip.id, inLoss: trip.loss !== null && a >= trip.loss.start - maxGap && t <= trip.loss.end + maxGap }).toEqual({ trip: trip.id, inLoss: true });
+        }
+      });
+      cities.add(trip.pattern.city);
+    }
+    expect([...cities].sort()).toEqual(CITIES.map((c) => c.code).sort());
   });
 
   it('generates a reproducible park and detects injected deviations', () => {

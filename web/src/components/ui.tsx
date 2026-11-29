@@ -395,17 +395,3 @@ export function Dialog({ open, title, onClose, children, wide = false, sheet = f
     </dialog>
   );
 }
-
-/** Сообщение о результате действия: успех или ошибка; объявляется экранным диктором. */
-export function ActionStatus({ status }: { status: { tone: 'pass' | 'fail'; text: string } | null }) {
-  return (
-    <p className={`action-status ${status ? `action-status--${status.tone}` : ''}`} role="status" aria-live="polite">
-      {status ? (
-        <>
-          <Icon name={status.tone === 'pass' ? 'check' : 'alert'} size={18} />
-          {status.text}
-        </>
-      ) : null}
-    </p>
-  );
-}

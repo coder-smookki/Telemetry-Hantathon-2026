@@ -199,7 +199,7 @@ class _PlayerState extends State<_Player> {
     final recorded = t.summary.lifecycle == Lifecycle.finished;
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Wrap(spacing: 8, runSpacing: 8, children: [
-        InfoChip(recorded ? 'Запись · ${DateFormat('dd.MM').format(m.start)}' : 'Идёт рейс · данные до ${fmtTime(t.lastReceivedAt ?? t.coverage.lastReceivedAt)}', highlight: true),
+        InfoChip(recorded ? 'Запись · ${DateFormat('dd.MM').format(networkTime(m.start))}' : 'Идёт рейс · данные до ${fmtTime(t.lastReceivedAt ?? t.coverage.lastReceivedAt)}', highlight: true),
         InfoChip('Скорость ×$_speed'),
         InfoChip('${fmtTimeSec(now)} · ${_mmss(_ms)} из ${_mmss(m.totalMs)}'),
       ]),

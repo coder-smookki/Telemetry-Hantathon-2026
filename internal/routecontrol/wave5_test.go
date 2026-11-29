@@ -2,6 +2,7 @@ package routecontrol
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -111,12 +112,13 @@ func TestNoRouteMovementDecision5(t *testing.T) {
 }
 
 // TestLeftRouteNeverReturnedDecision5 проверяет решение заказчика 5:
-// автобус ехал по трассе, затем ушёл с неё на 400 м и не вернулся до конца
-// окна - это сход (не закрыт к концу окна), критерий C FAIL.
+// автобус ехал по трассе, затем ушёл с неё в сторону со скоростью 4 м/с (до
+// 2,4 км) и не вернулся до конца окна - это сход (не закрыт к концу окна),
+// критерий C FAIL.
 func TestLeftRouteNeverReturnedDecision5(t *testing.T) {
 	line := straightLine(t)
 	on := leg("r", 0, 300, 10, 8, func(s float64) (float64, float64) { return 8 * s, 0 })
-	away := leg("a", 310, 900, 10, 8, func(s float64) (float64, float64) { return 2400, 400 + (s - 310) })
+	away := leg("a", 310, 900, 10, 8, func(s float64) (float64, float64) { return 2400, 4 * (s - 300) })
 	res := DetectTrace(finished(sortedObs(on, away), line, 0, 900))
 	if res.Trace != domain.TriFail || len(res.Deviations) != 1 || !strings.Contains(res.Deviations[0].Note, "не закрыт") {
 		t.Fatalf("trace %s deviations %+v", res.Trace, res.Deviations)
@@ -343,7 +345,8 @@ func TestClockSkewKeepsTripTelemetry01(t *testing.T) {
 
 // TestOutOfSequenceSubtypeRoute14 проверяет route-14: сход вдоль другого
 // участка линии (разворот у входа в петлю, все точки ближе 40 м к линии)
-// получает подтип OUT_OF_SEQUENCE, а обычный сход в стороне от линии - нет.
+// получает подтип OUT_OF_SEQUENCE, а обычный сход в стороне от линии (уход
+// на 300 м и возврат со скоростью 10 м/с) - нет.
 func TestOutOfSequenceSubtypeRoute14(t *testing.T) {
 	res := traceOf(loopLine(t), simulate(along(xy{0, 0}, xy{2000, 0}, xy{2000, 10}, xy{0, 10}), 8, 5, 1))
 	if len(res.Deviations) == 0 || res.Deviations[0].Subtype != domain.SubtypeOutOfSequence {
@@ -351,8 +354,8 @@ func TestOutOfSequenceSubtypeRoute14(t *testing.T) {
 	}
 	line := straightLine(t)
 	away := sortedObs(leg("r", 0, 300, 10, 8, func(s float64) (float64, float64) { return 8 * s, 0 }),
-		leg("a", 310, 400, 10, 8, func(s float64) (float64, float64) { return 8 * s, 300 }),
-		leg("b", 410, 700, 10, 8, func(s float64) (float64, float64) { return 8 * s, 0 }))
+		leg("a", 310, 400, 10, 8, func(s float64) (float64, float64) { return 8 * s, math.Min(300, 10*(s-300)) }),
+		leg("b", 410, 700, 10, 8, func(s float64) (float64, float64) { return 8 * s, math.Max(0, 300-10*(s-400)) }))
 	res = DetectTrace(finished(away, line, 0, 700))
 	if len(res.Deviations) != 1 || res.Deviations[0].Subtype != "" {
 		t.Fatalf("deviation beside the line: %+v", res.Deviations)

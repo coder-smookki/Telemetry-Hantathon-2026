@@ -22,7 +22,7 @@ import { displayName, initials, organizationTitle, permissionLabels, workplace }
 import { Icon, type IconName } from '../components/Icon';
 import { useVisibleNotices } from '../components/Notifications';
 import { useToast } from '../components/Toasts';
-import { Badge, Card, DemoBadge, Empty, ListLink, PageHeader, Tag, type BadgeTone, type TileTone } from '../components/ui';
+import { Badge, Card, Empty, ListLink, PageHeader, Tag, type BadgeTone, type TileTone } from '../components/ui';
 import { formatTime, plural } from '../domain/format';
 import type { AppNotice } from '../live/notify';
 import { unreadCount } from '../live/notify';
@@ -156,7 +156,7 @@ export function ProfileScreen() {
   if (phone) {
     return (
       <>
-        <PageHeader title="Профиль" aside={demo ? <DemoBadge>Демо</DemoBadge> : null} />
+        <PageHeader title="Профиль" />
         <Card label="Профиль" className="profile-m">
           <div className="profile-m__head">
             <span className="profile-m__avatar" aria-hidden="true">
@@ -193,7 +193,7 @@ export function ProfileScreen() {
   }
   return (
     <>
-      <PageHeader title="Профиль и предпочтения" subtitle="Настройки отображения и уведомлений" aside={demo ? <DemoBadge>Демо · синтетические данные</DemoBadge> : null} />
+      <PageHeader title="Профиль и предпочтения" subtitle="Настройки отображения и уведомлений" />
       <div className="grid-policy profile">
         <Card title={profile.name} titleId="profile-title">
           <dl className="facts">
@@ -317,7 +317,7 @@ export function MoreScreen() {
   const unread = unreadCount(notices, state.noticesReadAt);
   return (
     <>
-      <PageHeader title="Ещё" aside={demo ? <DemoBadge>Демо</DemoBadge> : null} />
+      <PageHeader title="Ещё" />
       <Card label="Профиль">
         <a className="more-profile" href={formatRoute({ name: 'profile' })}>
           <span className="profile-m__avatar more-profile__avatar" aria-hidden="true">
