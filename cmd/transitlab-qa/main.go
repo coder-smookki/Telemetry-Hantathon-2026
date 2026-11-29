@@ -35,12 +35,14 @@ type report struct {
 	Stops      *qa.StopReport `json:"stops"`
 }
 
-// inputs - пути входных и выходных файлов команды и режим подтверждения
+// inputs - пути входных и выходных файлов команды, режим подтверждения
 // схода базового контроля и ядра (confirm; пусто - режим политики по
-// умолчанию OBSERVED_SPAN).
+// умолчанию) и JSON с полями политики поверх политики по умолчанию
+// (policyJSON; пусто - без изменений), например правило схода волны 5 для
+// сравнения с правилом исследования точности.
 type inputs struct {
-	truth, truthStops, observed, detected, plan, detectedOut, out string
-	confirm                                                       domain.TraceConfirmMode
+	truth, truthStops, observed, detected, plan, detectedOut, out, policyJSON string
+	confirm                                                                   domain.TraceConfirmMode
 }
 
 func main() {
@@ -59,13 +61,14 @@ func main() {
 	reportIoU := flag.String("report-iou", "0.3,0.5", "пороги IoU сводки через запятую")
 	trips := flag.Int("trips", 0, "число рейсов для нормировки ложных срабатываний; 0 - по истине")
 	minDuration := flag.Float64("min-duration", 0, "минимальная длительность истинного схода, с: более короткий пропуск не считается FN")
-	confirm := flag.String("confirm-mode", "", "режим подтверждения схода: OBSERVED_SPAN (по умолчанию) или ESTIMATED_DURATION (по оценке длительности)")
+	confirm := flag.String("confirm-mode", "", "режим подтверждения схода: INTERPOLATED_SPAN (по умолчанию, правило исследования точности), OBSERVED_SPAN (по наблюдённой длительности) или ESTIMATED_DURATION (по оценке длительности)")
+	flag.StringVar(&in.policyJSON, "policy-json", "", "JSON с полями domain.Policy поверх политики по умолчанию с -threshold, -hold и -confirm-mode (например, правило схода волны 5)")
 	flag.Parse()
 	switch m := domain.TraceConfirmMode(*confirm); m {
-	case "", domain.ConfirmObservedSpan, domain.ConfirmEstimatedDuration:
+	case "", domain.ConfirmObservedSpan, domain.ConfirmEstimatedDuration, domain.ConfirmInterpolatedSpan:
 		in.confirm = m
 	default:
-		log.Fatalf("flag -confirm-mode: %q is not OBSERVED_SPAN or ESTIMATED_DURATION", *confirm)
+		log.Fatalf("flag -confirm-mode: %q is not INTERPOLATED_SPAN, OBSERVED_SPAN or ESTIMATED_DURATION", *confirm)
 	}
 	taus, err := parseIoU(*reportIoU)
 	if err != nil {
@@ -75,6 +78,30 @@ func main() {
 	if err := run(in, *threshold, *hold, *useEngine, cfg); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// qaPolicy возвращает политику базового контроля и ядра: политика по
+// умолчанию с порогом threshold и удержанием hold, режим подтверждения
+// in.confirm и поля из JSON in.policyJSON (неизвестное поле - ошибка).
+func qaPolicy(in inputs, threshold float64, hold int) (domain.Policy, error) {
+	pol := domain.DefaultPolicy("sim-qa", threshold)
+	pol.TraceHoldS = hold
+	if in.confirm != "" {
+		pol.TraceConfirmMode = in.confirm
+	}
+	if in.policyJSON == "" {
+		return pol, nil
+	}
+	raw, err := os.ReadFile(in.policyJSON)
+	if err != nil {
+		return pol, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&pol); err != nil {
+		return pol, fmt.Errorf("%s: %w", in.policyJSON, err)
+	}
+	return pol, nil
 }
 
 // parseIoU разбирает список порогов IoU через запятую; каждый порог в (0, 1].
@@ -153,10 +180,9 @@ func run(in inputs, threshold float64, hold int, useEngine bool, cfg qa.Config) 
 		if err := json.Unmarshal(pb, &plan); err != nil {
 			return fmt.Errorf("%s: %w", in.plan, err)
 		}
-		pol := domain.DefaultPolicy("sim-qa", threshold)
-		pol.TraceHoldS = hold
-		if in.confirm != "" {
-			pol.TraceConfirmMode = in.confirm
+		pol, err := qaPolicy(in, threshold, hold)
+		if err != nil {
+			return err
 		}
 		stopCfg = qa.StopConfig{EarlyToleranceS: pol.EarlyToleranceS, LateToleranceS: pol.LateToleranceS}
 		var doc any

@@ -9,6 +9,7 @@
  */
 import { useMemo, useState } from 'react';
 import type { LivePosition, RoutePattern, TripCard, TripSummary } from '../api/types';
+import { CitySelect, useCityScope } from '../app/city';
 import { useLive, useSession } from '../app/context';
 import { usePatterns, useTripCards } from '../app/data';
 import { formatRoute, navigate, tripRoute } from '../app/router';
@@ -136,9 +137,13 @@ export function Overview() {
   const all = useMemo(() => sortedTrips(state.trips), [state.trips]);
   const fleetAll = useMemo(() => sortedFleet(state.fleet), [state.fleet]);
   const { patterns } = usePatterns(all.map((t) => t.pattern_id));
-  const trips = useMemo(() => filterTrips(all, period, route, now, patterns), [all, period, route, now, patterns]);
+  const scope = useCityScope(patterns);
+  const local = useMemo(() => Object.values(patterns).filter((p) => scope.matches({ pattern_id: p.pattern_id })), [patterns, scope]);
+  const routes = [...new Set(local.map((p) => p.route_number ?? ''))].filter((r) => r !== '').sort((a, b) => a.localeCompare(b, 'ru', { numeric: true }));
+  const shownRoute = routes.includes(route) ? route : '';
+  const trips = useMemo(() => filterTrips(all, period, shownRoute, now, patterns).filter((t) => scope.matches(t)), [all, period, shownRoute, now, patterns, scope]);
   const serverNow = now + state.serverOffsetMs;
-  const fleet = useMemo(() => (route === '' ? fleetAll : fleetAll.filter((p) => trips.some((t) => t.vehicle_id === p.device_id))), [fleetAll, trips, route]);
+  const fleet = useMemo(() => fleetAll.filter((p) => scope.near(p.pos) && (shownRoute === '' || trips.some((t) => t.vehicle_id === p.device_id))), [fleetAll, trips, shownRoute, scope]);
   const counts = overviewCounts(trips, fleet, serverNow);
   const attention = useMemo(() => {
     const live = (t: TripSummary) => (t.lifecycle === 'IN_PROGRESS' && t.result === 'FAIL' ? 0 : needsDecision(t) ? 1 : 2);
@@ -146,18 +151,17 @@ export function Overview() {
   }, [trips]);
   const lostTrips = trips.filter((t) => t.lifecycle === 'IN_PROGRESS' && fleet.some((p) => p.device_id === t.vehicle_id && isPositionStale(p, serverNow)));
   const cards = useTripCards(attention.slice(0, 8));
-  const routes = [...new Set(Object.values(patterns).map((p) => p.route_number ?? ''))].filter((r) => r !== '').sort((a, b) => Number(a) - Number(b));
   const activeZones = (zones.data?.items ?? []).filter((z) => zoneState(z, now) === 'active' && validLatLon(z.center));
   const polygons: PolygonLayer[] = useMemo(() => [{ id: 'zones', polygons: layers.zones ? activeZones.map((z) => circlePolygon(z.center, z.radius_m)) : [], fill: '#C4232F', opacity: 0.14, outline: '#C4232F' }], [activeZones, layers.zones]);
   const lines: LineLayer[] = useMemo(() => {
-    const shown = layers.routes ? Object.values(patterns) : [];
-    const mine = shown.filter((p) => route !== '' && p.route_number === route);
-    const other = shown.filter((p) => !(route !== '' && p.route_number === route));
+    const shown = layers.routes ? local : [];
+    const mine = shown.filter((p) => shownRoute !== '' && p.route_number === shownRoute);
+    const other = shown.filter((p) => !(shownRoute !== '' && p.route_number === shownRoute));
     return [
       { id: 'other-routes', lines: other.map((p) => p.shape.filter(validLatLon).map(toLngLat)), color: '#8C8C8C', width: 2.5, dash: [1.6, 1.4], opacity: 0.7 },
       { id: 'plan-routes', lines: mine.map((p) => p.shape.filter(validLatLon).map(toLngLat)), color: '#175CD3', width: 6, opacity: 0.55 },
     ];
-  }, [patterns, layers.routes, route]);
+  }, [local, layers.routes, shownRoute]);
   const markers: MapMarker[] = useMemo(
     () =>
       fleet
@@ -179,7 +183,7 @@ export function Overview() {
         }),
     [fleet, trips, serverNow],
   );
-  const fit = useMemo(() => markers.map((m) => m.lngLat), [markers]);
+  const fit = useMemo(() => (markers.length > 0 ? markers.map((m) => m.lngLat) : local.flatMap((p) => p.shape.filter(validLatLon).map(toLngLat))), [markers, local]);
   const rows: AttentionRow[] = [
     ...lostTrips.slice(0, 3).map((t) => {
       const p = fleet.find((f) => f.device_id === t.vehicle_id);
@@ -212,8 +216,9 @@ export function Overview() {
     <>
       {head}
       <div className="toolbar__group" role="group" aria-label="Фильтры обзора">
+        <CitySelect scope={scope} />
         <FilterSelect label="Период" value={period} onChange={setPeriod} options={[{ value: '', label: 'Сегодня' }, { value: 'yesterday', label: 'Вчера' }, { value: 'all', label: 'Все дни плана' }]} />
-        <FilterSelect label="Маршрут" value={route} onChange={setRoute} options={[{ value: '', label: 'Все' }, ...routes.map((r) => ({ value: r, label: `№ ${r}` }))]} />
+        <FilterSelect label="Маршрут" value={shownRoute} onChange={setRoute} options={[{ value: '', label: 'Все' }, ...routes.map((r) => ({ value: r, label: `№ ${r}` }))]} />
       </div>
       <div className="metrics" role="group" aria-label="Сводка">
         <Metric variant="dark" label="На линии" value={counts.onLine} note={`Из ${String(counts.vehicles)} ТС с данными`} />
@@ -221,8 +226,8 @@ export function Overview() {
         <Metric label="В пути" value={counts.inProgress} note={`предв. незачёт ${String(counts.provFail)} · неизв. ${String(counts.provUnknown)}`} />
         <Metric label={today ? 'Завершено сегодня' : 'Завершено'} value={counts.finished} note={`зачёт ${String(counts.passed)} · незачёт ${String(counts.failed)}`} />
       </div>
-      <div className="grid-2">
-        <Card title="Транспортная сеть" titleId="network-title" className="card--gap">
+      <div className="grid-2 overview-grid">
+        <Card title="Транспортная сеть" titleId="network-title" className="card--gap card--map-fill">
           <div className="row row--between">
             <Segmented label="Вид" value={mode} onChange={setMode} items={[{ id: 'map', label: 'Карта' }, { id: 'list', label: 'Список' }]} />
             {mode === 'map' ? (
@@ -251,11 +256,11 @@ export function Overview() {
           {mode === 'map' ? (
             markers.length > 0 ? (
               <>
-                <MapCanvas ariaLabel="Карта положения ТС" markers={markers} lines={lines} polygons={polygons} fit={fit} fitKey={fit.length > 0 ? `fleet:${route}` : ''} height={380} pitch={dim === '3d' ? 55 : 0} />
+                <MapCanvas ariaLabel="Карта положения ТС" markers={markers} lines={lines} polygons={polygons} fit={fit} fitKey={fit.length > 0 ? `fleet:${scope.city}:${shownRoute}` : ''} height={380} pitch={dim === '3d' ? 55 : 0} />
                 <Legend
                   items={[
-                    ...(route !== '' ? [{ label: 'План', image: legendPlan }] : []),
-                    ...(Object.keys(patterns).length > 0 && layers.routes ? [{ label: route !== '' ? 'Другие маршруты' : 'Маршруты', image: legendOther }] : []),
+                    ...(shownRoute !== '' ? [{ label: 'План', image: legendPlan }] : []),
+                    ...(local.length > 0 && layers.routes ? [{ label: shownRoute !== '' ? 'Другие маршруты' : 'Маршруты', image: legendOther }] : []),
                     { label: 'ТС на линии', swatch: 'active' },
                     { label: 'Рейс с незачётом', swatch: 'alert' },
                     { label: 'Нет связи на рейсе', swatch: 'lost' },

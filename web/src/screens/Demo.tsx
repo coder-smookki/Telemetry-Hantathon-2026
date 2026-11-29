@@ -1,7 +1,7 @@
 /**
  * Генератор демо-данных (только демо-режим): параметры моделирования
- * движения ТС по действующей маршрутной сети Казани (число ТС, маршруты,
- * расписание, интервалы передачи, шум) и доли сценариев (опоздания,
+ * движения ТС по действующим маршрутам пяти городов (число ТС, маршруты
+ * по городам, расписание, интервалы передачи, шум) и доли сценариев (опоздания,
  * потери ГЛОНАСС/GPS, связь с досылкой, выбросы, сходы, стоянки),
  * перезапуск генерации в реальном времени, счётчики и сверка обнаруженных
  * модулем контроля событий и решений с эталонной разметкой генератора.
@@ -12,7 +12,7 @@ import { useState } from 'react';
 import { useLive, useSession } from '../app/context';
 import { formatRoute, tripRoute } from '../app/router';
 import { useToast } from '../components/Toasts';
-import { Card, DemoBadge, Empty, PageHeader } from '../components/ui';
+import { Card, Empty, PageHeader } from '../components/ui';
 import { formatDateTime, formatDuration } from '../domain/format';
 import type { DemoConfig, DemoScenario } from '../demo/handle';
 import { resultView } from '../domain/verdict';
@@ -46,7 +46,7 @@ export function DemoScreen() {
   const num = (v: string, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.round(Number(v) || lo)));
   return (
     <>
-      <PageHeader title="Генератор демо-данных" subtitle="Действующая маршрутная сеть Казани (OpenStreetMap), движение ТС смоделировано: расписание и сценарии событий в реальном времени" aside={<DemoBadge>Демо-данные</DemoBadge>} />
+      <PageHeader title="Генератор демо-данных" subtitle="Действующие маршруты: Ханты-Мансийск, Мегион и Приобье (данные заказчика), Москва и Санкт-Петербург (OpenStreetMap); движение ТС смоделировано: расписание и сценарии событий в реальном времени" />
       <div className="metrics" role="group" aria-label="Генерация">
         <Metric2 label="ТС на маршрутах" value={stats.vehicles} note={`маршрутов: ${String(stats.routes)}`} dark />
         <Metric2 label="Рейсы" value={stats.trips} note={`в пути ${String(stats.inProgress)} · завершено ${String(stats.finished)}`} />
@@ -67,13 +67,18 @@ export function DemoScreen() {
           </div>
           <fieldset className="presets">
             <legend className="field__label">Маршруты</legend>
-            <div className="presets__list">
-              {demo.routes().map((r) => (
-                <button key={r} type="button" className="toggle-chip" aria-pressed={cfg.routes.includes(r)} onClick={() => { setCfg({ ...cfg, routes: cfg.routes.includes(r) ? cfg.routes.filter((x) => x !== r) : [...cfg.routes, r] }); }}>
-                  № {r}
-                </button>
-              ))}
-            </div>
+            {demo.cities().map((c) => (
+              <div key={c.name}>
+                <p className="caption">{c.name}</p>
+                <div className="presets__list">
+                  {c.routes.map((r) => (
+                    <button key={r} type="button" className="toggle-chip" aria-pressed={cfg.routes.includes(r)} onClick={() => { setCfg({ ...cfg, routes: cfg.routes.includes(r) ? cfg.routes.filter((x) => x !== r) : [...cfg.routes, r] }); }}>
+                      № {r}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
           </fieldset>
           <div className="form__row">
             <label className="field">

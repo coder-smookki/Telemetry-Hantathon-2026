@@ -62,7 +62,7 @@ class ReportsScreen extends ConsumerWidget {
               ),
             for (final e in entries) ...[
               ListRowTile(
-                title: '${e.kind.title} · ${DateFormat('dd.MM').format(e.createdAt)}',
+                title: '${e.kind.title} · ${DateFormat('dd.MM').format(networkTime(e.createdAt))}',
                 subtitle: 'CSV · готов · ${fmtTime(e.createdAt)} · ${e.rows} ${plural(e.rows, 'строка', 'строки', 'строк')}',
                 icon: 'icon-file-text',
                 onTap: () => context.push('/reports/progress?id=${Uri.encodeQueryComponent(e.id)}'),

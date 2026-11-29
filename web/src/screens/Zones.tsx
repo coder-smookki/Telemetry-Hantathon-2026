@@ -114,35 +114,130 @@ export function ZonesScreen() {
   return (
     <>
       <PageHeader title="Зоны помех ГЛОНАСС/GPS" subtitle="Глушение и подмена: точки в зоне не доказывают ни сход, ни проезд, рейсы уходят на решение диспетчера" />
-      <div className="grid-2">
-        <Card title="Карта зон" titleId="zones-map-title" className="card--wide">
-          <MapCanvas
-            ariaLabel="Карта зон помех: щелчок задаёт центр новой зоны"
-            polygons={polygons}
-            markers={markers}
-            fit={fit}
-            fitKey={fit.length > 0 ? 'zones' : ''}
-            height={420}
-            onMapClick={([lon, lat]) => {
-              set({ lat: lat.toFixed(5), lon: lon.toFixed(5) });
-            }}
-          />
-          <ul className="legend" aria-label="Обозначения карты">
-            <li>
-              <span className="legend__swatch legend__swatch--zone" aria-hidden="true" />
-              Сохранённая зона
-            </li>
-            <li>
-              <span className="legend__swatch legend__swatch--suggested" aria-hidden="true" />
-              Предложение системы (групповая подмена)
-            </li>
-            <li>
-              <span className="legend__swatch legend__swatch--draft" aria-hidden="true" />
-              Новая зона (щёлкните по карте)
-            </li>
-          </ul>
-        </Card>
-        <Card title="Новая зона" titleId="zone-form-title">
+      <div className="grid-2 zones-layout">
+        <div className="stack zones-layout__main">
+          <Card title="Карта зон" titleId="zones-map-title" className="card--wide card--map-fill zones-layout__map">
+            <MapCanvas
+              ariaLabel="Карта зон помех: щелчок задаёт центр новой зоны"
+              polygons={polygons}
+              markers={markers}
+              fit={fit}
+              fitKey={fit.length > 0 ? 'zones' : ''}
+              height={420}
+              onMapClick={([lon, lat]) => {
+                set({ lat: lat.toFixed(5), lon: lon.toFixed(5) });
+              }}
+            />
+            <ul className="legend" aria-label="Обозначения карты">
+              <li>
+                <span className="legend__swatch legend__swatch--zone" aria-hidden="true" />
+                Сохранённая зона
+              </li>
+              <li>
+                <span className="legend__swatch legend__swatch--suggested" aria-hidden="true" />
+                Предложение системы (групповая подмена)
+              </li>
+              <li>
+                <span className="legend__swatch legend__swatch--draft" aria-hidden="true" />
+                Новая зона (щёлкните по карте)
+              </li>
+            </ul>
+          </Card>
+          {suggestions.length > 0 ? (
+            <Card title="Предложения системы: групповая подмена" titleId="zones-suggest-title" className="zones-layout__more">
+              <p className="muted">Несколько ТС одновременно оказались в одной точке вдали от своих маршрутов. Пока диспетчер не подтвердит зону, предложение не влияет на решения.</p>
+              <ul className="attention">
+                {suggestions.map((x, i) => (
+                  <li key={x.zone.id || String(i)} className="suggestion">
+                    <span className="attention__icon attention__icon--warn" aria-hidden="true">
+                      <Icon name="zone" />
+                    </span>
+                    <span className="attention__body">
+                      <span className="attention__title">
+                        {String(x.devices.length)} ТС, {String(x.points)} точек, радиус {formatDistance(x.zone.radius_m)}
+                      </span>
+                      <span className="attention__meta">
+                        {formatDateTime(x.zone.from)} - {formatDateTime(x.zone.to)}; ТС: {x.devices.join(', ')}
+                        {x.note ? `; ${x.note}` : ''}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn--outline btn--sm"
+                      onClick={() => {
+                        adopt(x);
+                      }}
+                    >
+                      Проверить и подтвердить
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          ) : null}
+          <Card title="Зоны" titleId="zones-list-title" className="zones-layout__more">
+            {zones.loading ? <Loading text="Загружаем зоны помех" /> : null}
+            {zones.error && !zones.data ? <ErrorState error={zones.error} onRetry={zones.reload} onSignOut={signOut} /> : null}
+            {zones.data && list.length === 0 ? <Empty title="Зон нет" text="Создайте зону, если в районе глушат или подменяют ГЛОНАСС/GPS." icon="check" /> : null}
+            {list.length > 0 ? (
+              <div className="table-wrap">
+                <table className="table table--stack">
+                  <caption className="sr-only">Зоны помех</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Причина</th>
+                      <th scope="col">Состояние</th>
+                      <th scope="col">Интервал</th>
+                      <th scope="col">Центр и радиус</th>
+                      <th scope="col">Создал</th>
+                      <th scope="col">
+                        <span className="sr-only">Действия</span>
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {list.map((z) => {
+                      const st = zoneState(z, now);
+                      return (
+                        <tr key={z.id}>
+                          <th scope="row">
+                            {z.reason}
+                            <span className="cell-sub">{zoneKindLabel(z.kind)}</span>
+                          </th>
+                          <td data-label="Состояние">
+                            <Tag tone={st === 'active' ? 'fail' : st === 'upcoming' ? 'warn' : 'neutral'}>{zoneStateLabel(st)}</Tag>
+                          </td>
+                          <td data-label="Интервал">
+                            {formatDateTime(z.from)} - {formatDateTime(z.to)}
+                          </td>
+                          <td data-label="Центр и радиус">
+                            {z.center.lat.toFixed(4)}, {z.center.lon.toFixed(4)}, {formatDistance(z.radius_m)}
+                          </td>
+                          <td data-label="Создал">
+                            {z.created_by === 'auto' ? 'система' : z.created_by || 'нет данных'}
+                            <span className="cell-sub">{formatDateTime(z.created_at)}</span>
+                          </td>
+                          <td>
+                            <button
+                              type="button"
+                              className="btn btn--outline btn--sm"
+                              onClick={() => {
+                                setToDelete(z);
+                              }}
+                            >
+                              Удалить
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ) : null}
+          </Card>
+        </div>
+        <Card title="Новая зона" titleId="zone-form-title" className="zones-layout__form">
           <form className="form" onSubmit={submit} noValidate>
             <div className="form__row">
               <label className="field">
@@ -250,99 +345,6 @@ export function ZonesScreen() {
           </form>
         </Card>
       </div>
-      {suggestions.length > 0 ? (
-        <Card title="Предложения системы: групповая подмена" titleId="zones-suggest-title">
-          <p className="muted">Несколько ТС одновременно оказались в одной точке вдали от своих маршрутов. Пока диспетчер не подтвердит зону, предложение не влияет на решения.</p>
-          <ul className="attention">
-            {suggestions.map((x, i) => (
-              <li key={x.zone.id || String(i)} className="suggestion">
-                <span className="attention__icon attention__icon--warn" aria-hidden="true">
-                  <Icon name="zone" />
-                </span>
-                <span className="attention__body">
-                  <span className="attention__title">
-                    {String(x.devices.length)} ТС, {String(x.points)} точек, радиус {formatDistance(x.zone.radius_m)}
-                  </span>
-                  <span className="attention__meta">
-                    {formatDateTime(x.zone.from)} - {formatDateTime(x.zone.to)}; ТС: {x.devices.join(', ')}
-                    {x.note ? `; ${x.note}` : ''}
-                  </span>
-                </span>
-                <button
-                  type="button"
-                  className="btn btn--outline btn--sm"
-                  onClick={() => {
-                    adopt(x);
-                  }}
-                >
-                  Проверить и подтвердить
-                </button>
-              </li>
-            ))}
-          </ul>
-        </Card>
-      ) : null}
-      <Card title="Зоны" titleId="zones-list-title">
-        {zones.loading ? <Loading text="Загружаем зоны помех" /> : null}
-        {zones.error && !zones.data ? <ErrorState error={zones.error} onRetry={zones.reload} onSignOut={signOut} /> : null}
-        {zones.data && list.length === 0 ? <Empty title="Зон нет" text="Создайте зону, если в районе глушат или подменяют ГЛОНАСС/GPS." icon="check" /> : null}
-        {list.length > 0 ? (
-          <div className="table-wrap">
-            <table className="table table--stack">
-              <caption className="sr-only">Зоны помех</caption>
-              <thead>
-                <tr>
-                  <th scope="col">Причина</th>
-                  <th scope="col">Состояние</th>
-                  <th scope="col">Интервал</th>
-                  <th scope="col">Центр и радиус</th>
-                  <th scope="col">Создал</th>
-                  <th scope="col">
-                    <span className="sr-only">Действия</span>
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {list.map((z) => {
-                  const st = zoneState(z, now);
-                  return (
-                    <tr key={z.id}>
-                      <th scope="row">
-                        {z.reason}
-                        <span className="cell-sub">{zoneKindLabel(z.kind)}</span>
-                      </th>
-                      <td data-label="Состояние">
-                        <Tag tone={st === 'active' ? 'fail' : st === 'upcoming' ? 'warn' : 'neutral'}>{zoneStateLabel(st)}</Tag>
-                      </td>
-                      <td data-label="Интервал">
-                        {formatDateTime(z.from)} - {formatDateTime(z.to)}
-                      </td>
-                      <td data-label="Центр и радиус">
-                        {z.center.lat.toFixed(4)}, {z.center.lon.toFixed(4)}, {formatDistance(z.radius_m)}
-                      </td>
-                      <td data-label="Создал">
-                        {z.created_by === 'auto' ? 'система' : z.created_by || 'нет данных'}
-                        <span className="cell-sub">{formatDateTime(z.created_at)}</span>
-                      </td>
-                      <td>
-                        <button
-                          type="button"
-                          className="btn btn--outline btn--sm"
-                          onClick={() => {
-                            setToDelete(z);
-                          }}
-                        >
-                          Удалить
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        ) : null}
-      </Card>
       <Dialog
         open={toDelete !== null}
         title="Удалить зону помех?"

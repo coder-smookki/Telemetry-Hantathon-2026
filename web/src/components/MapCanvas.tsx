@@ -1,12 +1,16 @@
 /**
  * Карта MapLibre GL JS на растровых тайлах OpenStreetMap с видимой
  * атрибуцией. Слои линий, многоугольников (зоны помех, круги точности) и
- * точек задаются данными GeoJSON, подписи ТС - кнопками-маркерами DOM
- * (доступны с клавиатуры и экранному диктору). Щелчок по карте передаётся
- * onMapClick (центр зоны помех). Если браузер не поддерживает WebGL, вместо
- * карты показывается текст; таблицы и поля ввода дублируют карту. Без
- * подписей ТС (настройка устройства) обычные ТС - точки, а ТС с незачётом
- * и без связи подписаны всегда; при уменьшенной анимации камера карты
+ * точек задаются данными GeoJSON и рисуются самой картой (остановки -
+ * кружками, контрольные пункты - ромбами слоя символов), поэтому стоят
+ * точно на линии при любом масштабе. Подписи ТС - кнопки-маркеры DOM
+ * (доступны с клавиатуры и экранному диктору); подписи, которые
+ * наложились бы на соседние, показываются точкой, пока для них не
+ * появится место. Щелчок по карте передаётся onMapClick (центр зоны
+ * помех). Если браузер не поддерживает WebGL, вместо карты показывается
+ * текст; таблицы и поля ввода дублируют карту. Без подписей ТС (настройка
+ * устройства) обычные ТС - точки, а ТС с незачётом и без связи подписаны,
+ * если им хватает места; при уменьшенной анимации камера карты
  * перемещается без плавного перехода.
  */
 import { AttributionControl, LngLatBounds, Map as MapLibreMap, Marker, NavigationControl, setWorkerUrl, type GeoJSONSource, type StyleSpecification } from 'maplibre-gl';
@@ -15,6 +19,7 @@ import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import type { FeatureCollection } from 'geojson';
 import { useEffect, useRef, useState } from 'react';
 import { useReducedMotion, useSettings } from '../app/useSettings';
+import { collidingLabels, diamondImage } from './mapMarks';
 
 setWorkerUrl(workerUrl);
 
@@ -29,7 +34,11 @@ export interface LineLayer {
   casing?: string;
 }
 
-/** Слой точек одного оформления; opacity - прозрачность заливки, strokeWidth - толщина обводки. */
+/**
+ * Слой точек одного оформления; opacity - прозрачность заливки,
+ * strokeWidth - толщина обводки, shape - кружок (по умолчанию) или ромб
+ * контрольного пункта с половиной диагонали radius.
+ */
 export interface PointLayer {
   id: string;
   points: [number, number][];
@@ -38,6 +47,7 @@ export interface PointLayer {
   stroke?: string;
   strokeWidth?: number;
   opacity?: number;
+  shape?: 'circle' | 'diamond';
 }
 
 /** Слой многоугольников (замкнутых колец) одного оформления с контуром outline. */
@@ -55,7 +65,7 @@ export interface MapMarker {
   lngLat: [number, number];
   label: string;
   description: string;
-  tone: 'active' | 'stale' | 'alert' | 'lost' | 'flag' | 'label' | 'label-fail' | 'bus' | 'cp';
+  tone: 'active' | 'stale' | 'alert' | 'lost' | 'flag' | 'label' | 'label-fail' | 'bus';
   onSelect?: () => void;
 }
 
@@ -148,6 +158,21 @@ function syncLayers(map: MapLibreMap, polygons: PolygonLayer[], lines: LineLayer
       continue;
     }
     map.addSource(p.id, { type: 'geojson', data });
+    if (p.shape === 'diamond') {
+      const icon = `${p.id}-icon`;
+      const ratio = Math.min(3, Math.max(1, Math.ceil(window.devicePixelRatio || 1)));
+      if (!map.hasImage(icon)) {
+        map.addImage(icon, diamondImage(p.radius, p.color, p.stroke ?? '#FFFFFF', p.strokeWidth ?? 2, ratio), { pixelRatio: ratio });
+      }
+      map.addLayer({
+        id: p.id,
+        type: 'symbol',
+        source: p.id,
+        layout: { 'icon-image': icon, 'icon-allow-overlap': true, 'icon-ignore-placement': true, 'icon-rotation-alignment': 'viewport', 'icon-pitch-alignment': 'viewport' },
+        paint: { 'icon-opacity': p.opacity ?? 1 },
+      });
+      continue;
+    }
     map.addLayer({
       id: p.id,
       type: 'circle',
@@ -155,6 +180,49 @@ function syncLayers(map: MapLibreMap, polygons: PolygonLayer[], lines: LineLayer
       paint: { 'circle-color': p.color, 'circle-radius': p.radius, 'circle-opacity': p.opacity ?? 1, 'circle-stroke-color': p.stroke ?? '#FFFFFF', 'circle-stroke-width': p.strokeWidth ?? 2 },
     });
   }
+}
+
+/** Важность подписи ТС при наложении: незачёт и потеря связи размещаются первыми; подписи других тонов не прячутся. */
+const LABEL_PRIORITY: Partial<Record<MapMarker['tone'], number>> = { alert: 3, lost: 3, active: 1, stale: 0 };
+
+/** Маркер DOM на карте: объект MapLibre, ключ оформления и данные для раскладки подписей. */
+interface MarkerRef {
+  marker: Marker;
+  key: string;
+  el: HTMLElement;
+  lngLat: [number, number];
+  priority: number | null;
+  w: number;
+  h: number;
+}
+
+/**
+ * Подписи ТС, которые наложились бы на соседние или вышли за край карты,
+ * становятся точками; остальные показываются полностью. Размер подписи
+ * измеряется, когда карта видна (скрытая карта даёт нулевой размер).
+ */
+function declutter(map: MapLibreMap, refs: Iterable<MarkerRef>): void {
+  const all = [...refs];
+  for (const r of all) {
+    if (r.priority !== null && r.w === 0 && !r.el.classList.contains('map-marker--collide')) {
+      r.w = r.el.offsetWidth;
+      r.h = r.el.offsetHeight;
+    }
+  }
+  const list = all.filter((r) => r.priority !== null && r.w > 0);
+  const box = map.getContainer();
+  const hidden = collidingLabels(
+    list.map((r, i) => {
+      const p = map.project(r.lngLat);
+      return { id: String(i), x: p.x, y: p.y, w: r.w, h: r.h, priority: r.priority ?? 0 };
+    }),
+    14,
+    2,
+    { w: box.clientWidth, h: box.clientHeight },
+  );
+  list.forEach((r, i) => {
+    r.el.classList.toggle('map-marker--collide', hidden.has(String(i)));
+  });
 }
 
 /** Метки ТС, которые без подписей показываются точкой: обычные и устаревшие; незачёт и потеря связи подписаны всегда. */
@@ -209,7 +277,7 @@ export function MapCanvas({
   const mapRef = useRef<MapLibreMap | null>(null);
   const loaded = useRef(false);
   const fitted = useRef<string | null>(null);
-  const markerRefs = useRef(new globalThis.Map<string, { marker: Marker; key: string }>());
+  const markerRefs = useRef(new globalThis.Map<string, MarkerRef>());
   const latest = useRef({ lines, points, polygons, markers, fit, fitKey, controls, onMapClick });
   const [failed, setFailed] = useState(false);
   const [tilesFailed, setTilesFailed] = useState(false);
@@ -260,9 +328,21 @@ export function MapCanvas({
     map.on('click', (ev) => {
       latest.current.onMapClick?.([ev.lngLat.lng, ev.lngLat.lat]);
     });
+    let frame = 0;
+    const relayout = () => {
+      if (frame === 0) {
+        frame = window.requestAnimationFrame(() => {
+          frame = 0;
+          declutter(map, markerRefs.current.values());
+        });
+      }
+    };
+    map.on('move', relayout);
+    map.on('resize', relayout);
     mapRef.current = map;
     const markersMap = markerRefs.current;
     return () => {
+      window.cancelAnimationFrame(frame);
       for (const { marker } of markersMap.values()) {
         marker.remove();
       }
@@ -306,6 +386,7 @@ export function MapCanvas({
       const existing = refs.get(m.id);
       if (existing && existing.key === key) {
         existing.marker.setLngLat(m.lngLat);
+        existing.lngLat = m.lngLat;
         continue;
       }
       existing?.marker.remove();
@@ -314,7 +395,8 @@ export function MapCanvas({
         el.addEventListener('click', m.onSelect);
       }
       const marker = new Marker({ element: el, anchor: m.tone === 'label' || m.tone === 'label-fail' ? 'bottom' : 'center' }).setLngLat(m.lngLat).addTo(map);
-      refs.set(m.id, { marker, key });
+      const priority = compact ? null : (LABEL_PRIORITY[m.tone] ?? null);
+      refs.set(m.id, { marker, key, el, lngLat: m.lngLat, priority, w: priority === null ? 0 : el.offsetWidth, h: priority === null ? 0 : el.offsetHeight });
     }
     for (const [id, ref] of refs) {
       if (!seen.has(id)) {
@@ -322,6 +404,7 @@ export function MapCanvas({
         refs.delete(id);
       }
     }
+    declutter(map, refs.values());
   }, [markers, labels]);
 
   // Число - высота в пикселях, строка - готовая длина CSS (например "100%" на табло).

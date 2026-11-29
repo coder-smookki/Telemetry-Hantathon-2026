@@ -118,7 +118,7 @@ export function ParkScreen() {
     ];
   }, [cards, patterns, settings.routeLines]);
   const fit = useMemo(() => lines.flatMap((l) => l.lines.flat()), [lines]);
-  const routes = [...new Set(Object.values(patterns).map((p) => p.route_number ?? ''))].filter((r) => r !== '').sort((a, b) => Number(a) - Number(b));
+  const routes = [...new Set(Object.values(patterns).map((p) => p.route_number ?? ''))].filter((r) => r !== '').sort((a, b) => a.localeCompare(b, 'ru', { numeric: true }));
   const tz = timeZoneLabel(new Date(now));
   const at = state.lastSyncAt ? formatTime(new Date(state.lastSyncAt).toISOString()).slice(0, 5) : '...';
   return (
@@ -161,7 +161,7 @@ export function ParkScreen() {
           <span className="reason-pill reason-pill--static">Маршруты: {s.routes.map(([r, v]) => `${r} - ${String(pct(v.pass, v.all))} %`).join(' · ')} зачтено</span>
         </div>
       </Card>
-      <div className="grid-policy">
+      <div className="grid-policy grid-policy--even">
         <Card title={`Доля прибытий в окне ${policy ? windowText(policy) : 'допуска'} по часам`} titleId="hours-title">
           <HourChart points={s.byHour} />
         </Card>

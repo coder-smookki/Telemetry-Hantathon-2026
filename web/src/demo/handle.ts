@@ -106,6 +106,7 @@ export interface QaReport {
 export interface DemoHandle {
   config(): DemoConfig;
   routes(): string[];
+  cities(): { name: string; routes: string[] }[];
   restart(config: DemoConfig): void;
   stats(): DemoStats;
   qa(): QaReport;

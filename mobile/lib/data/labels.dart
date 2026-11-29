@@ -6,14 +6,20 @@ import '../theme/tokens.dart';
 import '../widgets/components.dart' show BadgeKind;
 import 'models.dart';
 
+/// Смещение часов сети (Казань, UTC+3, поле timezone рейсов на сервере).
+const networkOffset = Duration(hours: 3);
+
+/// Момент времени на часах сети, независимо от часового пояса устройства.
+DateTime networkTime(DateTime t) => t.toUtc().add(networkOffset);
+
 /// Время в формате ЧЧ:ММ или «-».
-String fmtTime(DateTime? t) => t == null ? '-' : DateFormat('HH:mm').format(t);
+String fmtTime(DateTime? t) => t == null ? '-' : DateFormat('HH:mm').format(networkTime(t));
 
 /// Время с секундами ЧЧ:ММ:СС или «-».
-String fmtTimeSec(DateTime? t) => t == null ? '-' : DateFormat('HH:mm:ss').format(t);
+String fmtTimeSec(DateTime? t) => t == null ? '-' : DateFormat('HH:mm:ss').format(networkTime(t));
 
 /// Дата «29 ноября».
-String fmtDate(DateTime? t) => t == null ? '-' : DateFormat('d MMMM', 'ru').format(t);
+String fmtDate(DateTime? t) => t == null ? '-' : DateFormat('d MMMM', 'ru').format(networkTime(t));
 
 /// Длительность «1 мин 24 с».
 String fmtDuration(num seconds) {

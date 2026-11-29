@@ -31,6 +31,7 @@ import { Overview } from '../screens/Overview';
 import { MoreScreen, NotificationsScreen, ProfileScreen } from '../screens/Account';
 import { ParkScreen, ReportsScreen } from '../screens/Park';
 import { PoliciesScreen } from '../screens/Policies';
+import { HelpScreen } from '../screens/Help';
 import { SettingsScreen } from '../screens/Settings';
 import { SignIn } from '../screens/SignIn';
 import { SummaryScreen } from '../screens/Summary';
@@ -39,6 +40,7 @@ import { Trips } from '../screens/Trips';
 import { Wallboard } from '../screens/Wallboard';
 import { ZonesScreen } from '../screens/Zones';
 import { navItems, PHONE_TABS, routeAllowed, type NavItem } from './access';
+import { CityProvider } from './city';
 import { LiveProvider, SessionProvider, useLive, useSession } from './context';
 import { DataProvider } from './data';
 import { emptyTripsQuery, formatRoute, navigate, parseRoute, type Route } from './router';
@@ -166,7 +168,9 @@ function Root() {
       <RoleRefresh client={client} role={session.caps.role} onRole={acceptRole} />
       <LiveProvider client={session.client} createSocket={transport.createSocket}>
         <DataProvider client={session.client}>
-          <Shell />
+          <CityProvider>
+            <Shell />
+          </CityProvider>
         </DataProvider>
       </LiveProvider>
     </SessionProvider>
@@ -228,13 +232,14 @@ const TITLES: Record<Route['name'], string> = {
   zones: 'Зоны помех',
   summary: 'Сводка',
   audit: 'Журнал действий',
+  help: 'Помощь',
   board: 'Обзор во весь экран',
   demo: 'Генератор демо-данных',
   'not-found': 'Страница не найдена',
 };
 
 /** Маршруты, которые на телефоне открываются из меню «Ещё», кроме разделов навигации. */
-const MORE_ROUTES: Route['name'][] = ['profile', 'settings', 'notifications', 'more'];
+const MORE_ROUTES: Route['name'][] = ['profile', 'settings', 'help', 'notifications', 'more'];
 
 /**
  * Меню «Ещё» для телефона (макеты M30 и M32): разделы, не поместившиеся в
@@ -257,6 +262,9 @@ function MoreSheet({ open, onClose, items, route, name }: { open: boolean; onClo
           </li>
           <li>
             <ListLink href={formatRoute({ name: 'settings', section: '' })} icon="settings" tone="neutral" title="Настройки" meta="Оформление, уведомления, карта и данные на устройстве" current={route.name === 'settings'} onClick={onClose} />
+          </li>
+          <li>
+            <ListLink href={formatRoute({ name: 'help' })} icon="question" tone="neutral" title="Помощь" meta="Где что находится и как выполнить задачу" current={route.name === 'help'} onClick={onClose} />
           </li>
           {caps.role !== 'manager' ? (
             <li>
@@ -333,6 +341,10 @@ function Shell() {
           <a className="rail-btn" href={formatRoute({ name: 'settings', section: '' })} aria-current={route.name === 'settings' ? 'page' : undefined}>
             <Icon name="settings" size={24} />
             <span className="tip">Настройки</span>
+          </a>
+          <a className="rail-btn" href={formatRoute({ name: 'help' })} aria-current={route.name === 'help' ? 'page' : undefined}>
+            <Icon name="question" size={24} />
+            <span className="tip">Помощь</span>
           </a>
           <a className="avatar" href={formatRoute({ name: 'profile' })} aria-current={route.name === 'profile' ? 'page' : undefined}>
             <span aria-hidden="true">{initials(name)}</span>
@@ -427,6 +439,8 @@ function RouteView({ route }: { route: Route }): ReactNode {
       return <ProfileScreen />;
     case 'settings':
       return <SettingsScreen section={route.section} />;
+    case 'help':
+      return <HelpScreen />;
     case 'more':
       return <MoreScreen />;
     case 'reports':

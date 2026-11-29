@@ -482,7 +482,7 @@ func (e *Engine) inputs(ctx context.Context, tripID string, latest domain.Verdic
 func (e *Engine) evaluate(trip domain.TripInstance, in tripInput, finished bool, now time.Time) domain.Verdict {
 	obs := in.obs
 	pol := e.pol
-	pattern := e.patterns[trip.PatternID]
+	pattern := e.patterns[e.patternOf(trip)]
 	lifecycle := domain.LifecycleInProgress
 	if finished {
 		lifecycle = domain.LifecycleFinished
@@ -580,7 +580,7 @@ func unassignedReason(finished bool) string {
 // завершённого - полное окно назначения, поэтому окончательный результат
 // не зависит от часов.
 func (e *Engine) traceInput(trip domain.TripInstance, in tripInput, finished bool, now time.Time) (routecontrol.TraceInput, time.Time) {
-	pattern := e.patterns[trip.PatternID]
+	pattern := e.patterns[e.patternOf(trip)]
 	var watermark time.Time
 	for _, o := range in.obs {
 		if o.EventTime.After(watermark) {
@@ -602,7 +602,7 @@ func (e *Engine) traceInput(trip domain.TripInstance, in tripInput, finished boo
 		endAlong = *pattern.EndAlongM
 	}
 	return routecontrol.TraceInput{
-		TripID: trip.TripID, Line: e.lines[trip.PatternID], Obs: in.obs, Policy: e.pol,
+		TripID: trip.TripID, Line: e.lines[pattern.PatternID], Obs: in.obs, Policy: e.pol,
 		WindowStart: in.win.Start, WindowEnd: windowEnd, PlannedStart: trip.PlannedStart, Finished: finished,
 		Zones: in.zones, EndAlongM: endAlong,
 	}, watermark

@@ -66,7 +66,7 @@ func TestHoldCountsOnlyPointsBeyondThreshold(t *testing.T) {
 	steps := append(irregular(10, 0), step{5, 0}, step{5, 103}, step{5, 106}, step{5, 104}, step{5, 99}, step{5, 92}, step{5, 0})
 	steps = append(steps, irregular(10, 0)...)
 	obs := track(steps, 8)
-	in := input(obs, straightLine(t), 15)
+	in := wave5Rule(input(obs, straightLine(t), 15))
 	res := DetectTrace(in)
 	if len(res.Deviations) != 0 || len(res.Unconfirmed) != 1 {
 		t.Fatalf("hold reached only through points inside the threshold: deviations %+v candidates %d", res.Deviations, len(res.Unconfirmed))

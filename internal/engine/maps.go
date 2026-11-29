@@ -5,9 +5,20 @@ import (
 
 	"transitlab/internal/domain"
 	"transitlab/internal/memstore"
+	"transitlab/internal/plan"
 	"transitlab/internal/ports"
 	"transitlab/internal/routecontrol"
 )
+
+// patternOf возвращает идентификатор варианта, по которому оценивается рейс
+// trip (route-06): временную схему плана, действующую на плановое начало
+// рейса (plan.PatternFor), иначе вариант рейса.
+func (e *Engine) patternOf(trip domain.TripInstance) string {
+	if p, ok := plan.PatternFor(e.plan, trip); ok {
+		return p.PatternID
+	}
+	return trip.PatternID
+}
 
 // Pattern реализует ports.MapReader: вариант маршрута плана арендатора с
 // геометрией и вхождениями остановок (копия); false - варианта нет или он

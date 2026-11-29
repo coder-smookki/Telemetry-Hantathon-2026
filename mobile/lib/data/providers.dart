@@ -3,6 +3,7 @@ import 'package:intl/intl.dart';
 
 import '../session/session.dart';
 import 'demo_repository.dart';
+import 'labels.dart' show networkTime;
 import 'models.dart';
 import 'transit_repository.dart';
 
@@ -16,7 +17,7 @@ final repositoryProvider = Provider<TransitRepository>((ref) {
 /// Дата сводки: в демо - дата демо-данных, иначе сегодня.
 final summaryDateProvider = Provider<String>((ref) {
   final demo = ref.watch(sessionProvider.select((s) => s.isDemo));
-  return demo ? DemoRepository.summaryDate : DateFormat('yyyy-MM-dd').format(DateTime.now());
+  return demo ? DemoRepository.summaryDate : DateFormat('yyyy-MM-dd').format(networkTime(DateTime.now()));
 });
 
 /// Список рейсов с фильтром в виде строки запроса ("" - все рейсы).

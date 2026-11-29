@@ -180,6 +180,7 @@ func TestInterferenceZoneMakesSectionUnknown(t *testing.T) {
 		t.Fatalf("dead reckoning covers the zone, source allowed: trace=%s reasons=%v gaps=%d", res.Trace, res.Reasons, len(res.Gaps))
 	}
 	in.Obs = sortedObs(drive("g", 0, 90, 10, 0), drive("x", 100, 160, 10, 250), drive("k", 170, 200, 10, 0), spoofedSection(), drive("h", 410, 700, 10, 0))
+	in = wave5Rule(in)
 	if res := DetectTrace(in); res.Trace != domain.TriFail || strings.Join(res.Reasons, ",") != domain.ReasonOffRoute {
 		t.Fatalf("real deviation outside the zone: trace=%s reasons=%v", res.Trace, res.Reasons)
 	}

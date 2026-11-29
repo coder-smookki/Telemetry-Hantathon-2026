@@ -573,6 +573,14 @@ paths:
       summary: Revoke the manual decision
       parameters:
         - $ref: "#/components/parameters/TripId"
+        - name: expected_revision
+          in: query
+          required: false
+          description: |
+            Revision the dispatcher looked at (wave 5). Another latest
+            revision is 409 REVISION_CHANGED with `current_revision`, and
+            the decision is not revoked.
+          schema: { type: integer, minimum: 1 }
       description: |
         Role `dispatcher` only. Creates a new revision with the automatic
         result (`change_reason` «ручное решение отменено: ...»). A trip
@@ -594,6 +602,8 @@ paths:
           $ref: "#/components/responses/TooManyRequests"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/DecisionConflict"
         "500":
           $ref: "#/components/responses/Internal"
         "503":

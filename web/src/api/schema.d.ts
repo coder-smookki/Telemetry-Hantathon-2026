@@ -2553,7 +2553,14 @@ export interface operations {
     };
     revokeTripDecision: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description Revision the dispatcher looked at (wave 5). Another latest
+                 *     revision is 409 REVISION_CHANGED with `current_revision`, and
+                 *     the decision is not revoked.
+                 */
+                expected_revision?: number;
+            };
             header?: never;
             path: {
                 tripId: components["parameters"]["TripId"];
@@ -2575,6 +2582,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["DecisionConflict"];
             429: components["responses"]["TooManyRequests"];
             500: components["responses"]["Internal"];
             503: components["responses"]["Timeout"];

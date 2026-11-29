@@ -161,8 +161,8 @@ func (d *deadlineRecorder) SetWriteDeadline(time.Time) error { d.writes++; retur
 // ответов клиента: index.html, файл assets/ и отсутствующий файл несут
 // Content-Security-Policy без встраивания в чужие фреймы, с запросами и
 // WebSocket только к своему адресу и тайлам (без схем ws: и wss: для любого
-// хоста) и X-Frame-Options: DENY, и для каждого ответа заданы сроки чтения
-// и записи.
+// хоста), X-Frame-Options: DENY и Referrer-Policy с адресом сайта для
+// сервера тайлов, и для каждого ответа заданы сроки чтения и записи.
 func TestWebResponsesAreHardened(t *testing.T) {
 	fsys, err := openWeb(writeWebDir(t))
 	if err != nil {
@@ -178,6 +178,9 @@ func TestWebResponsesAreHardened(t *testing.T) {
 		}
 		if !strings.Contains(csp, "connect-src 'self' https://tile.openstreetmap.org;") || strings.Contains(csp, " ws:") || strings.Contains(csp, " wss:") {
 			t.Errorf("%s: connect-src allows WebSocket or requests to any host: %q", p, csp)
+		}
+		if got := rec.Header().Get("Referrer-Policy"); got != "strict-origin-when-cross-origin" {
+			t.Errorf("%s: Referrer-Policy %q: tile requests need the site origin as Referer", p, got)
 		}
 		if rec.reads != 1 || rec.writes != 1 {
 			t.Errorf("%s: read deadlines %d, write deadlines %d, want 1 and 1", p, rec.reads, rec.writes)

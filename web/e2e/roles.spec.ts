@@ -194,6 +194,8 @@ test('trips and the summary follow the chosen period, summing the days of the pe
   const errors = trackErrors(page);
   const day = planDate();
   const shift = (d: string, n: number) => new Date(Date.parse(`${d}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
+  // Часы браузера - через двое суток после даты плана: на «сегодня» рейсов нет при любой дате запуска.
+  await page.clock.setFixedTime(new Date(`${shift(day, 2)}T12:00:00Z`));
   await signIn(page, env('E2E_MANAGER_KEY'));
   await expect(page.getByRole('heading', { level: 1, name: 'Работа парка' })).toBeVisible();
   await page.goto('/#/trips');

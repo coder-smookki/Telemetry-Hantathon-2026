@@ -2314,26 +2314,6 @@ select.input {
   background: var(--subtle);
 }
 
-.action-status {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 0;
-  font-weight: 500;
-}
-
-.action-status:empty {
-  display: none;
-}
-
-.action-status--pass {
-  color: var(--pass);
-}
-
-.action-status--fail {
-  color: var(--fail);
-}
-
 .contact {
   display: grid;
   gap: 10px;
@@ -3559,28 +3539,14 @@ html[data-contrast='high'] body {
   }
 }
 
-.map-marker--cp {
-  position: relative;
-  width: 16px;
-  height: 16px;
-  padding: 0;
-  background: transparent;
-  box-shadow: none;
-}
-
-.map-marker--cp::before {
-  content: '';
-  position: absolute;
-  inset: 2px;
-  background: var(--dark);
-  border: 2px solid #fff;
-  transform: rotate(45deg);
-}
-
+/*
+ * Ромб КП в легенде того же размера, что ромб слоя символов на карте:
+ * диагональ 18 пикселей, сторона 12,7.
+ */
 .legend__swatch--cp {
-  width: 10px;
-  height: 10px;
-  margin: 0 7px;
+  width: 12.7px;
+  height: 12.7px;
+  margin: 0 5.65px;
   border-radius: 0;
   background: var(--dark);
   transform: rotate(45deg);
@@ -3601,7 +3567,7 @@ html[data-contrast='high'] body {
 .signin {
   flex-direction: column;
   align-items: stretch;
-  justify-content: flex-start;
+  justify-content: center;
   gap: 30px;
   max-width: 1200px;
   margin: 0 auto;
@@ -3616,7 +3582,7 @@ html[data-contrast='high'] body {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 24px;
-  align-items: start;
+  align-items: stretch;
 }
 
 .signin__card {
@@ -3655,14 +3621,109 @@ html[data-contrast='high'] body {
   color: rgb(255 255 255 / 60%);
 }
 
-.signin-hero__map {
+.signin-hero__art {
+  display: block;
   width: 100%;
   height: auto;
-  border-radius: 16px;
+  margin-top: auto;
+  border-radius: 20px;
+  background: rgb(255 255 255 / 4%);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 8%);
+}
+
+.signin-hero__grid line {
+  stroke: rgb(255 255 255 / 6%);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.signin-hero__plan,
+.signin-hero__done,
+.signin-hero__dev,
+.signin-hero__dev-glow {
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.signin-hero__plan {
+  stroke: rgb(255 255 255 / 22%);
+  stroke-width: 8;
+}
+
+.signin-hero__done {
+  stroke: #fff;
+  stroke-width: 4;
+}
+
+.signin-hero__dev-glow {
+  stroke: rgb(237 28 36 / 25%);
+  stroke-width: 11;
+}
+
+.signin-hero__dev {
+  stroke: #ed1c24;
+  stroke-width: 4;
+}
+
+.signin-hero__stop {
+  fill: var(--dark);
+  stroke: rgb(255 255 255 / 55%);
+  stroke-width: 2.5;
+}
+
+.signin-hero__stop--passed {
+  stroke: #fff;
+}
+
+.signin-hero__halo {
+  fill: rgb(237 28 36 / 30%);
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: signin-hero-pulse 2.4s ease-out infinite;
+}
+
+.signin-hero__bus {
+  fill: #ed1c24;
+  stroke: #fff;
+  stroke-width: 3;
+}
+
+.signin-hero__bus-core {
+  fill: #fff;
+}
+
+@keyframes signin-hero-pulse {
+  from {
+    opacity: 1;
+    transform: scale(0.6);
+  }
+
+  to {
+    opacity: 0;
+    transform: scale(1.35);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .signin-hero__halo {
+    animation: none;
+  }
+}
+
+html[data-motion='reduce'] .signin-hero__halo {
+  animation: none;
 }
 
 .notice--danger {
   background: var(--notice-danger);
+}
+
+.signin__demo .filter {
+  display: flex;
+  justify-content: space-between;
+  height: 48px;
+  padding: 0 20px;
 }
 
 @media (max-width: 900px) {
@@ -3677,6 +3738,17 @@ html[data-contrast='high'] body {
   .signin__head {
     flex-direction: column;
     align-items: flex-start;
+  }
+}
+
+@media (max-width: 480px) {
+  .signin__card,
+  .signin-hero {
+    padding: 28px 24px;
+  }
+
+  .signin .field__row .btn {
+    padding-inline: 16px;
   }
 }
 
@@ -3932,12 +4004,28 @@ ol.stack {
   opacity: 1;
 }
 
-.map-marker--dot {
+.map-marker--dot,
+.map-marker--collide {
   width: 14px;
   height: 14px;
   padding: 0;
   border-radius: 50%;
   box-shadow: 0 0 0 2px #fff, 0 1px 4px rgb(0 0 0 / 25%);
+}
+
+/*
+ * Подпись ТС, для которой рядом нет места: точка того же тона, текст
+ * скрыт до приближения карты. Три класса - чтобы размер точки не
+ * перекрывали размеры подписей табло (.wb .map-marker).
+ */
+.maplibregl-marker.map-marker.map-marker--collide {
+  width: 14px;
+  min-width: 0;
+  height: 14px;
+  padding: 0;
+  overflow: hidden;
+  font-size: 0;
+  color: transparent;
 }
 
 .freshness--inline {
@@ -4239,6 +4327,104 @@ html[data-motion='reduce'] *::after {
   animation-iteration-count: 1 !important;
   transition-duration: 0.01ms !important;
   scroll-behavior: auto !important;
+}
+
+/* Очередь событий без выбранного события (событий нет): карточка очереди на всю ширину */
+.grid-events--single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/*
+ * Две колонки без пустых мест: карточка с картой растягивается до высоты
+ * соседней колонки, карта заполняет карточку (не ниже прежней высоты);
+ * длинным формам и очередям боковая панель сопутствует при прокрутке.
+ */
+.card--map-fill > .map-wrap,
+.grid-main--trip #evidence > .map-wrap,
+.grid-evidence > .card:first-child > .map-wrap {
+  flex: 1 1 auto;
+  min-height: var(--fill-map-min, 360px);
+}
+
+.card--map-fill > .map-wrap > .map,
+.grid-main--trip #evidence > .map-wrap > .map,
+.grid-evidence > .card:first-child > .map-wrap > .map {
+  position: absolute;
+  inset: 0;
+  height: auto;
+}
+
+.zones-layout,
+.overview-grid,
+.grid-main--trip,
+.grid-evidence,
+.grid-policy--even,
+.grid-policy.profile {
+  align-items: stretch;
+}
+
+.zones-layout__main > .zones-layout__map,
+.grid-main--trip > .stack > #evidence {
+  flex: 1 1 auto;
+}
+
+.zones-layout__map {
+  --fill-map-min: 420px;
+}
+
+.overview-grid > .card--map-fill {
+  --fill-map-min: 380px;
+}
+
+.grid-main--trip #evidence {
+  --fill-map-min: 340px;
+}
+
+@media (min-width: 1920px) and (min-height: 1000px) {
+  .overview-grid > .card--map-fill > .map-wrap,
+  .grid-main--trip #evidence > .map-wrap,
+  .grid-evidence > .card:first-child > .map-wrap {
+    min-height: calc(var(--fill-map-min, 360px) * 1.25);
+  }
+}
+
+@media (min-width: 1101px) {
+  .settings-grid {
+    display: block;
+    columns: 2;
+    column-gap: var(--gap);
+  }
+
+  .settings-grid > .stack {
+    display: contents;
+  }
+
+  .settings-grid .settings-card {
+    break-inside: avoid;
+    margin-bottom: var(--gap);
+  }
+}
+
+@media (min-width: 1024px) and (min-height: 900px) {
+  .grid-events > .card:last-child,
+  .grid-policy--sticky > .card:last-child {
+    position: sticky;
+    top: 24px;
+  }
+}
+
+@media (max-width: 1023px) {
+  .zones-layout > .zones-layout__main {
+    display: contents;
+  }
+
+  .zones-layout__form {
+    order: 1;
+  }
+
+  .zones-layout__more {
+    order: 2;
+  }
 }
 
 /*
@@ -4648,5 +4834,95 @@ html[data-contrast='high'] .conn-legend__swatch {
   .conn__pill--bad {
     padding: 0 8px;
     border-width: 1px;
+  }
+}
+
+/* Раздел «Помощь»: оглавление слева (липкое на широком экране) и карточки разделов. */
+.help {
+  display: grid;
+  grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
+  gap: var(--gap);
+  align-items: start;
+}
+
+.help__toc {
+  position: sticky;
+  top: 20px;
+  gap: 12px;
+  padding: 20px;
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
+}
+
+.help__toc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding-left: 22px;
+  font-size: 15px;
+  line-height: 22px;
+}
+
+.help__toc-list a {
+  color: var(--text);
+}
+
+.help__toc-list a:hover {
+  color: var(--primary);
+}
+
+.help__toc-list a:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.help__body {
+  min-width: 0;
+  max-width: 880px;
+}
+
+.help__section {
+  gap: 14px;
+  scroll-margin-top: 20px;
+}
+
+.help__steps {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding-left: 24px;
+  font-size: 16px;
+  line-height: 24px;
+}
+
+.help__notes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding-left: 20px;
+}
+
+@media (max-width: 900px) {
+  .help {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .help__toc {
+    position: static;
+    max-height: none;
+  }
+
+  .help__toc-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 4px 16px;
+    font-size: 14px;
+  }
+
+  .help__section {
+    padding: 20px;
   }
 }

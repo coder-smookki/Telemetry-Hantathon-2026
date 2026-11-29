@@ -1,8 +1,9 @@
 /**
  * События (D04): очередь событий диспетчера - нарушения, затем качество
  * данных, затем справочные - с вкладками обработки (новые, в работе,
- * закрытые), фильтрами типа и маршрута, сортировкой и панелью выбранного
- * события с картой, границами, длительностью, удалением и действиями
+ * закрытые), фильтрами города (app/city.tsx), типа и маршрута,
+ * сортировкой и панелью выбранного события с картой, границами,
+ * длительностью, удалением и действиями
  * «Взять в работу», «Открыть доказательства», «Связаться с водителем».
  * Обработка хранится на сервере (GET /api/v1/events); пока сервер её не
  * отдаёт, очередь собирается из карточек начатых рейсов без статусов. В
@@ -12,6 +13,7 @@
 import { useMemo, useState } from 'react';
 import { actionErrorMessage, isMissingEndpoint } from '../api/client';
 import type { ControlEvent, EventState, QueueEvent, TripSummary } from '../api/types';
+import { CitySelect, useCityScope } from '../app/city';
 import { useLive, useSession } from '../app/context';
 import { usePatterns, useTripCards } from '../app/data';
 import { formatRoute, navigate, tripRoute, type EventsQuery } from '../app/router';
@@ -81,13 +83,15 @@ export function Events({ query }: { query: EventsQuery }) {
   const missing = queue.error !== null && isMissingEndpoint(queue.error);
   const started = useMemo(() => sortedTrips(state.trips).filter((t) => t.lifecycle !== 'SCHEDULED').reverse().slice(0, 60), [state.trips]);
   const cards = useTripCards(missing ? started : []);
-  const items = useMemo(() => (missing ? fromCards(started, cards) : (queue.data?.items ?? [])), [missing, started, cards, queue.data]);
-  const { patterns } = usePatterns(items.map((e) => e.pattern_id));
+  const queued = useMemo(() => (missing ? fromCards(started, cards) : (queue.data?.items ?? [])), [missing, started, cards, queue.data]);
+  const { patterns } = usePatterns(queued.map((e) => e.pattern_id));
+  const scope = useCityScope(patterns);
+  const items = useMemo(() => queued.filter((e) => scope.matches(e)), [queued, scope]);
   const [assign, setAssign] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const stateTab = (query.state || 'new') as EventState;
   const types = [...new Set(items.map((e) => e.event.type))];
-  const routes = [...new Set(items.map((e) => routeNumber(patterns[e.pattern_id], e.pattern_id)))].sort();
+  const routes = [...new Set(items.map((e) => routeNumber(patterns[e.pattern_id], e.pattern_id)))].sort((a, b) => a.localeCompare(b, 'ru', { numeric: true }));
   const shown = items
     .filter((e) => (missing || e.state === stateTab) && (query.type === '' || e.event.type === query.type) && (query.route === '' || routeNumber(patterns[e.pattern_id], e.pattern_id) === query.route))
     .sort((a, b) => (query.sort === 'time' ? 0 : rank(a.event) - rank(b.event)) || b.event.start.earliest.localeCompare(a.event.start.earliest));
@@ -105,7 +109,7 @@ export function Events({ query }: { query: EventsQuery }) {
       });
     }
   };
-  const counts = queue.data?.counts;
+  const counts = scope.city === '' ? queue.data?.counts : Object.fromEntries(STATES.map((st) => [st.id, items.filter((e) => e.state === st.id).length]));
   const act = (fn: () => Promise<unknown>, done: string, failed: string) => {
     setBusy(true);
     fn().then(
@@ -136,19 +140,21 @@ export function Events({ query }: { query: EventsQuery }) {
   const card = selected ? selectedCard[selected.trip_id] : undefined;
   return (
     <>
-      <PageHeader title="События" subtitle={`Нарушения -> качество данных -> справочно · новые сверху · данные на ${state.lastSyncAt ? formatTime(new Date(state.lastSyncAt).toISOString()).slice(0, 5) : '...'} (${timeZoneLabel(new Date(now))})`} />
+      <PageHeader title="События" subtitle={`Нарушения -> качество данных -> справочно · новые сверху${state.lastSyncAt ? ` · данные на ${formatTime(new Date(state.lastSyncAt).toISOString()).slice(0, 5)} (${timeZoneLabel(new Date(now))})` : ''}`} />
       <div className="toolbar toolbar--split">
         {missing ? <span className="muted">Статусы обработки событий сервер пока не хранит: показаны события начатых рейсов.</span> : <TabButtons label="Состояние обработки" value={stateTab} onChange={(id) => { setQuery({ state: id, id: '' }); }} items={STATES.map((s) => ({ id: s.id, label: s.id === 'closed' ? s.label : `${s.label} · ${String(counts?.[s.id] ?? 0)}` }))} />}
         <div className="toolbar__group">
+          <CitySelect scope={scope} />
           <FilterSelect label="Тип события" value={query.type} onChange={(v) => { setQuery({ type: v, id: '' }); }} options={[{ value: '', label: 'Все' }, ...types.map((t) => ({ value: t, label: eventKind(t).label }))]} />
           <FilterSelect label="Маршрут" value={query.route} onChange={(v) => { setQuery({ route: v, id: '' }); }} options={[{ value: '', label: 'Все' }, ...routes.map((r) => ({ value: r, label: `№ ${r}` }))]} />
           <FilterSelect label="Сортировка" value={query.sort} onChange={(v) => { setQuery({ sort: v }); }} options={[{ value: '', label: 'По важности' }, { value: 'time', label: 'По времени' }]} />
         </div>
       </div>
-      <div className="grid-events">
+      <div className={`grid-events${selected ? '' : ' grid-events--single'}`}>
         <Card title="Очередь событий" titleId="events-title">
           <p className="muted">
-            {shown.length} {plural(shown.length, 'событие', 'события', 'событий')} · {state.lastSyncAt ? formatTime(new Date(state.lastSyncAt).toISOString()) : ''}
+            {shown.length} {plural(shown.length, 'событие', 'события', 'событий')}
+            {state.lastSyncAt ? ` · ${formatTime(new Date(state.lastSyncAt).toISOString())}` : ''}
           </p>
           {queue.loading && !missing ? <Loading text="Собираем события" /> : null}
           {queue.error && !missing ? <ErrorState error={queue.error} onRetry={queue.reload} onSignOut={signOut} /> : null}

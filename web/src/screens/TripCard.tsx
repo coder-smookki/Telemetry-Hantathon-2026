@@ -28,7 +28,7 @@ import { Badge, Card, DemoBadge, ErrorState, Legend, Loading, PageHeader, Verdic
 import { formatClock, formatDateTime, formatTime, formatWindow, timeZoneLabel } from '../domain/format';
 import { deviationNumber, deviations, stopProgress, terminals, tripTitle } from '../domain/trip';
 import { lifecycleView, statusView } from '../domain/verdict';
-import { tripLayers } from '../components/TripMap';
+import { tripLayers } from '../domain/tripMap';
 import { toLngLat } from '../domain/geometry';
 
 /** Вкладки карточки рейса. */
@@ -281,7 +281,7 @@ export function TripScreen({ tripId, view, at }: { tripId: string; view: TripVie
         </div>
       ) : null}
       {view === 'events' ? <TripEvents card={c} /> : null}
-      {view === 'replay' ? <Replay card={c} vehicle={vehicle} start={start} end={end} at={at} /> : null}
+      {view === 'replay' ? <Replay key={at} card={c} vehicle={vehicle} start={start} end={end} at={at} /> : null}
     </>
   );
 }
@@ -337,7 +337,7 @@ function clock(ms: number): string {
   return [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60].map((n) => String(n).padStart(2, '0')).join(':');
 }
 
-/** Повтор рейса: карта на момент времени, проигрыватель, переходы к сходам и ссылка на эпизод. */
+/** Повтор рейса: карта на момент времени, проигрыватель, переходы к сходам и ссылка на эпизод; новый момент at в адресе (ссылка на эпизод) открывает повтор заново. */
 function Replay({ card, vehicle, start, end, at }: { card: TripCard; vehicle: string; start: string; end: string; at: string }) {
   const { now } = useLive();
   const notify = useToast();

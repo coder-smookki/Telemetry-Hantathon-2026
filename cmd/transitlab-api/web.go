@@ -83,7 +83,10 @@ func isAPIPath(p string) bool {
 // sw.js и манифест отдаются с Cache-Control: no-cache (новая сборка
 // подхватывается сразу), файлы assets/ - как неизменяемые. Каждый ответ
 // клиента несёт Content-Security-Policy (webCSP) и X-Frame-Options: DENY, а
-// чтение и запись ограничены webIOTimeout. Клиент и API работают с одного
+// чтение и запись ограничены webIOTimeout. Referrer-Policy
+// strict-origin-when-cross-origin: сервер тайлов OpenStreetMap получает
+// только адрес сайта (без пути и фрагмента) - без заголовка Referer он
+// отвечает тайлами «Access blocked». Клиент и API работают с одного
 // адреса, поэтому WebSocket проходит проверку Origin без настройки
 // WSOriginPatterns.
 func withWeb(apiHandler http.Handler, fsys fs.FS) http.Handler {
@@ -102,6 +105,7 @@ func withWeb(apiHandler http.Handler, fsys fs.FS) http.Handler {
 		h := w.Header()
 		h.Set("Content-Security-Policy", webCSP)
 		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -125,7 +129,6 @@ func withWeb(apiHandler http.Handler, fsys fs.FS) http.Handler {
 			h.Set("Content-Type", ct)
 		}
 		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("Referrer-Policy", "no-referrer")
 		http.ServeFileFS(w, r, fsys, name)
 	})
 }

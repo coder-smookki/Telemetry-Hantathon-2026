@@ -1,12 +1,17 @@
 /**
  * Генератор движения ТС по действующей маршрутной сети (src/demo/network.ts).
  * ТС делятся между выбранными маршрутами пропорционально времени оборота
- * (рейсы в оба конца по расписанию и отстой на конечных) и выходят на
- * линию так, что в каждом направлении отправления идут с равным
- * интервалом. Расписание рейса - средняя плановая скорость с учётом
- * стоянок. Истинное движение следует расписанию: между остановками ТС идёт
- * с крейсерской скоростью, опережает расписание не больше чем на 2 мин,
- * отстав - нагоняет не быстрее 50 км/ч, на остановках стоит 12-40 с.
+ * (рейсы по кругу вариантов маршрута - туда и обратно или кольца от одной
+ * остановки - с отстоем на конечных) и выходят на линию так, что по
+ * каждому варианту отправления идут с равным интервалом. Бортовой номер
+ * ТС - код города, номер маршрута и порядковый номер (MSK-119-03), рейс -
+ * бортовой номер, номер рейса ТС и вариант (MSK-119-03-05F). Расписание
+ * рейса - смещения остановок и отстой по расписанию заказчика (линия
+ * CTRL-RZV), у остальных - средняя плановая скорость с учётом стоянок и
+ * общий отстой. Истинное движение
+ * следует расписанию: между остановками ТС идёт с крейсерской скоростью,
+ * опережает расписание не больше чем на 2 мин, отстав - нагоняет не
+ * быстрее 50 км/ч, на остановках стоит 12-40 с.
  *
  * В рейсы по заданным долям внедряются события эталонной разметки:
  * опоздание, сход в сторону от трассы, потеря ГЛОНАСС/GPS, потеря связи с
@@ -19,7 +24,7 @@
 import type { LatLon } from '../api/types';
 import { shift, type Line } from './geo';
 import type { DemoConfig, TruthEvent } from './handle';
-import { ROUTE_NUMBERS, routePatterns, type NetPattern } from './network';
+import { ROUTE_NUMBERS, routeRing, type NetPattern } from './network';
 import { chance, derive, gauss, int, makeRng, uniform, type Rng } from './rng';
 
 /** Миллисекунд в секунде. */
@@ -114,13 +119,13 @@ export interface WorldTrip {
   delivered: Obs[];
 }
 
-/** ТС с курсором расписания и передачи точек. */
+/** ТС с кругом вариантов маршрута, номером следующего варианта, курсором расписания и передачи точек. */
 export interface WorldVehicle {
   id: string;
   driver: string;
   route: string;
-  patterns: [NetPattern, NetPattern];
-  dir: 0 | 1;
+  ring: NetPattern[];
+  next: number;
   nextPlanned: number;
   available: number;
   emitAt: number;
@@ -141,9 +146,14 @@ interface VehicleState {
 /** Имена водителей (синтетические). */
 const DRIVERS = ['И. Петров', 'С. Иванов', 'А. Смирнов', 'Р. Галиев', 'Д. Сафин', 'М. Зайцев', 'Н. Хабибуллин', 'О. Морозов', 'Т. Гарипов', 'В. Николаев', 'Э. Шарипов', 'П. Козлов'];
 
-/** Плановое время прохода остановок варианта p от отправления start при средней скорости speed м/с с учётом стоянок. */
+/**
+ * Плановое время прохода остановок варианта p от отправления start: по
+ * смещениям расписания заказчика, если они есть у всех остановок, иначе
+ * при средней скорости speed м/с с учётом стоянок.
+ */
 function plannedStops(p: NetPattern, start: number, speed: number): number[] {
-  return p.stops.map((s) => start + Math.round(s.dist / speed) * S);
+  const timed = p.stops.every((s) => s.offset !== null);
+  return p.stops.map((s) => start + (timed ? (s.offset ?? 0) : Math.round(s.dist / speed)) * S);
 }
 
 /**
@@ -193,17 +203,27 @@ export function apportion(count: number, weights: number[]): number[] {
 }
 
 /**
- * Первые отправления n ТС маршрута, у которого рейс с отстоем занимает tf
- * секунд в прямом направлении и tr в обратном: направление и сдвиг от
- * общего начала, с. ТС k стоит в цикле оборота на доле k/n, поэтому с
- * самого начала в каждом направлении ТС отправляются через равный
+ * Первые отправления n ТС маршрута, у которого рейс с отстоем по варианту
+ * m круга занимает legs[m] секунд: номер первого варианта и сдвиг от
+ * общего начала, с. ТС k стоит в цикле оборота на доле k/n: рейсы по
+ * варианту m у неё отправляются в моменты (доля + начало варианта m в
+ * круге) по модулю оборота, и первым берётся самый ранний из них. Поэтому
+ * с самого начала по каждому варианту ТС отправляются через равный
  * интервал (оборот / n).
  */
-export function launches(n: number, tf: number, tr: number): { dir: 0 | 1; offsetS: number }[] {
-  const cycle = tf + tr;
+export function launches(n: number, legs: number[]): { index: number; offsetS: number }[] {
+  const cycle = legs.reduce((s, x) => s + x, 0);
+  const starts = legs.map((_, m) => legs.slice(0, m).reduce((s, x) => s + x, 0));
   return Array.from({ length: n }, (_, k) => {
     const phase = (cycle * k) / n;
-    return phase >= tr ? { dir: 1 as const, offsetS: phase - tr } : { dir: 0 as const, offsetS: phase };
+    let best = { index: 0, offsetS: cycle > 0 ? phase % cycle : 0 };
+    starts.forEach((start, m) => {
+      const t = cycle > 0 ? (phase + start) % cycle : 0;
+      if (t < best.offsetS) {
+        best = { index: m, offsetS: t };
+      }
+    });
+    return best;
   });
 }
 
@@ -308,30 +328,32 @@ export class World {
     this.config = config;
     this.start = now - config.historyMin * 60 * S;
     this.generatedUntil = this.start;
-    const known = config.routes.filter((r) => routePatterns(r) !== null);
+    const known = config.routes.filter((r) => routeRing(r).length > 0);
     const chosen = (known.length > 0 ? known : ROUTE_NUMBERS).flatMap((number) => {
-      const pair = routePatterns(number);
-      return pair ? [{ number, pair }] : [];
+      const ring = routeRing(number);
+      return ring.length > 0 ? [{ number, ring }] : [];
     });
     const speed = config.planSpeedKmh / 3.6;
     const layover = config.layoverMin * 60;
-    const turns = chosen.map(({ pair }) => pair.map((p) => p.line.length / speed + layover) as [number, number]);
+    const turns = chosen.map(({ ring }) => ring.map((p) => (p.stops.at(-1)?.offset ?? p.line.length / speed) + (p.layover ?? layover)));
     const counts = apportion(
       config.vehicles,
-      turns.map(([tf, tr]) => tf + tr),
+      turns.map((legs) => legs.reduce((s, x) => s + x, 0)),
     );
-    chosen.forEach(({ number, pair }, j) => {
-      const [tf, tr] = turns[j] ?? [0, 0];
-      const base = Math.min(this.start - 20 * 60 * S, now - Math.ceil(tf + tr + 60) * S);
-      for (const { dir, offsetS } of launches(counts[j] ?? 0, tf, tr)) {
+    chosen.forEach(({ number, ring }, j) => {
+      const legs = turns[j] ?? [];
+      const base = Math.min(this.start - 20 * 60 * S, now - Math.ceil(legs.reduce((s, x) => s + x, 0) + 60) * S);
+      const head = ring[0]?.id ?? number;
+      const prefix = head.slice(0, Math.max(0, head.lastIndexOf('-'))) || head;
+      launches(counts[j] ?? 0, legs).forEach(({ index, offsetS }, n) => {
         const i = this.vehicles.length;
         const first = Math.floor((base + offsetS * S) / (60 * S)) * 60 * S;
         this.vehicles.push({
-          id: `А${String(i + 1).padStart(3, '0')}`,
+          id: `${prefix}-${String(n + 1).padStart(2, '0')}`,
           driver: DRIVERS[i % DRIVERS.length] ?? 'Водитель',
           route: number,
-          patterns: pair,
-          dir,
+          ring,
+          next: index,
           nextPlanned: first,
           available: first,
           emitAt: first - 60 * S,
@@ -339,7 +361,7 @@ export class World {
           trips: [],
           rng: makeRng(derive(config.seed, i)),
         });
-      }
+      });
     });
   }
 
@@ -365,7 +387,11 @@ export class World {
   private planTrip(v: WorldVehicle): void {
     const c = this.config;
     const r = v.rng;
-    const pattern = v.patterns[v.dir];
+    const pattern = v.ring[v.next] ?? v.ring[0];
+    if (!pattern) {
+      v.nextPlanned = Infinity;
+      return;
+    }
     const stops = pattern.stops;
     const plannedStart = v.nextPlanned;
     const stopTimes = plannedStops(pattern, plannedStart, c.planSpeedKmh / 3.6);
@@ -451,16 +477,15 @@ export class World {
       truth.push({ kind: 'outage', start, end: outage.end, distanceM: 0, label: `Нет связи ${String(dur)} с, затем досылка` });
     }
     v.tripSeq += 1;
-    const day = new Date(plannedStart);
-    const id = `TL-${String(day.getMonth() + 1).padStart(2, '0')}${String(day.getDate()).padStart(2, '0')}-${v.id.slice(1)}-${String(v.tripSeq).padStart(2, '0')}`;
+    const id = `${v.id}-${String(v.tripSeq).padStart(2, '0')}${pattern.id.slice(pattern.id.lastIndexOf('-') + 1)}`;
     const prevEnd = v.trips.at(-1)?.actualEnd ?? -Infinity;
     const observedFrom = Math.max(prevEnd + LINGER_S * S, Math.min(plannedStart, actualStart) - LINGER_S * S);
     const trip: WorldTrip = { id, vehicle: v.id, pattern, plannedStart, plannedEnd, stopTimes, actualStart, actualEnd, observedFrom, legs, truth, lateral, spikes, loss, outage, delivered: [] };
     v.trips.push(trip);
     this.trips.set(id, trip);
     v.available = actualEnd + 2 * 60 * S;
-    v.nextPlanned = plannedEnd + c.layoverMin * 60 * S;
-    v.dir = v.dir === 0 ? 1 : 0;
+    v.nextPlanned = plannedEnd + (pattern.layover ?? c.layoverMin * 60) * S;
+    v.next = (v.next + 1) % v.ring.length;
   }
 
   /**

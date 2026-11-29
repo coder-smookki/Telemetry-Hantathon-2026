@@ -31,8 +31,13 @@ import (
 // переставленные оси и единицы скорости - события качества, а не
 // доказательства; доказанный пропуск остановки, проезд между точками
 // (PASSED_UNOBSERVED), выбор прохода по прогрессу и конец рейса на
-// прибытии при сопоставлении остановок.
-const AlgorithmVersion = "trace-4"
+// прибытии при сопоставлении остановок. trace-5 (исследование точности):
+// подтверждение по интерполированному времени за порогом (INTERPOLATED_SPAN,
+// от TraceMinPoints точек), отбраковка эпизодов с невозможной для автобуса
+// скоростью изменения расстояния до трассы, проверка среднего расстояния
+// эпизода и продолжение схода через разрыв до TraceBridgeGapS; при политике
+// без этих настроек результаты равны trace-4.
+const AlgorithmVersion = "trace-5"
 
 const (
 	distEpsM           = 1e-6
@@ -691,14 +696,15 @@ func (res *TraceResult) collectEpisodes(in TraceInput, pts []domain.Observation,
 	thr := pol.TraceThresholdM
 	exit := thr - pol.TraceExitHysteresisM
 	gapS := float64(pol.ObservationGapS)
+	rule := newEpisodeRule(pol, pts, locs)
 	var pre []domain.Event
 	var ep *episode
 	closeEp := func(nextOn int) {
 		ep.nextOn = nextOn
 		if moveFrom < 0 || ep.first < moveFrom {
-			pre = append(pre, preDeparture(episodeEvent(in, pts, ep), ids))
+			pre = append(pre, preDeparture(episodeEvent(in, pts, locs, ep, rule), ids))
 		} else {
-			res.addEpisode(in, pts, ep, openTail, ids)
+			res.addEpisode(in, pts, locs, glob, ep, rule, openTail, ids)
 		}
 		ep = nil
 	}
@@ -800,14 +806,29 @@ func nearOtherPart(d float64, g geo.Location, thr float64) bool {
 }
 
 // addEpisode оценивает эпизод схода (episodeEvent) и добавляет его в
-// подтверждённые сходы или в кандидаты. Кандидат у разрыва наблюдений
-// (закрыт разрывом, начался после разрыва или не закрыт к концу окна
-// завершённого рейса при открытом разрыве в конце, openTail) с наибольшим
-// расстоянием не меньше порога плюс unconfirmedMarginM - односторонний: ТС
-// могло оставаться вне трассы весь разрыв, поэтому он отмечает
-// unconfirmedAtGap (критерий C неизвестен, UNCONFIRMED_DEVIATION, route-12).
-func (res *TraceResult) addEpisode(in TraceInput, pts []domain.Observation, ep *episode, openTail bool, ids eventIDs) {
-	ev := episodeEvent(in, pts, ep)
+// подтверждённые сходы или в кандидаты. Эпизод, прошедший удержание, остаётся
+// неподтверждённым кандидатом с пояснением и на критерий C не влияет, если
+// скорость изменения расстояния до всей линии невозможна для автобуса
+// (episodeRule.artifact: выброс положения) или среднее расстояние эпизода с
+// учётом шума не дальше порога (episodeRule.meanAbove). Кандидат, не
+// прошедший удержание, у разрыва наблюдений (закрыт разрывом, начался после
+// разрыва или не закрыт к концу окна завершённого рейса при открытом разрыве
+// в конце, openTail) с наибольшим расстоянием не меньше порога плюс
+// unconfirmedMarginM - односторонний: ТС могло оставаться вне трассы весь
+// разрыв, поэтому он отмечает unconfirmedAtGap (критерий C неизвестен,
+// UNCONFIRMED_DEVIATION, route-12). Выброс и шум у порога этого не делают:
+// их точки не доказывают положение вне трассы.
+func (res *TraceResult) addEpisode(in TraceInput, pts []domain.Observation, locs, glob []geo.Location, ep *episode, rule episodeRule, openTail bool, ids eventIDs) {
+	ev := episodeEvent(in, pts, locs, ep, rule)
+	held := ev.Confirmed
+	if ev.Confirmed && rule.artifact(pts, glob, ep) {
+		ev.Confirmed = false
+		ev.Note = joinNotes(ev.Note, "скорость удаления от трассы или возврата на неё невозможна для автобуса: выброс положения, а не сход")
+	}
+	if ev.Confirmed && !rule.meanAbove(pts, locs, ep) {
+		ev.Confirmed = false
+		ev.Note = joinNotes(ev.Note, "среднее расстояние эпизода с учётом шума ГЛОНАСС/GPS не дальше порога")
+	}
 	if ev.Confirmed {
 		ev.ID = ids.next(in.TripID, "off", ev.Start.Latest)
 		res.Deviations = append(res.Deviations, ev)
@@ -816,7 +837,7 @@ func (res *TraceResult) addEpisode(in TraceInput, pts []domain.Observation, ep *
 	ev.ID = ids.next(in.TripID, "cand", ev.Start.Latest)
 	res.Unconfirmed = append(res.Unconfirmed, ev)
 	atGap := ep.closedByGap || ep.afterGapStart || (ep.nextOn < 0 && openTail)
-	if atGap && ep.maxD >= in.Policy.TraceThresholdM+unconfirmedMarginM-distEpsM {
+	if !held && atGap && ep.maxD >= in.Policy.TraceThresholdM+unconfirmedMarginM-distEpsM {
 		res.unconfirmedAtGap = true
 	}
 }
@@ -828,10 +849,13 @@ func (res *TraceResult) addEpisode(in TraceInput, pts []domain.Observation, ep *
 // последней точки за порогом). Эпизод вдоль другого участка линии получает
 // подтип OUT_OF_SEQUENCE (route-14). У схода с разрывом внутри (route-12)
 // наблюдённая длительность - только наблюдённые части (без объединённых
-// разрывов), наибольшая - весь интервал, а подтверждение - не меньше двух
-// точек за порогом и время между первой и последней из них не меньше
-// удержания.
-func episodeEvent(in TraceInput, pts []domain.Observation, ep *episode) domain.Event {
+// разрывов), наибольшая - весь интервал. Эпизод проходит удержание
+// (Confirmed), если длительность по режиму политики (episodeRule.durationS;
+// для схода с разрывом внутри наблюдённая длительность берётся от первой до
+// последней точки за порогом вместе с разрывом) не меньше TraceHoldS и точек
+// за порогом не меньше TraceMinPoints (при TraceHoldS = 0 достаточно одной);
+// проверки выброса и среднего выполняет addEpisode.
+func episodeEvent(in TraceInput, pts []domain.Observation, locs []geo.Location, ep *episode, rule episodeRule) domain.Event {
 	first, last := pts[ep.first].EventTime, pts[ep.lastAbove].EventTime
 	ev := domain.Event{
 		Type:              domain.EventOffRoute,
@@ -854,16 +878,12 @@ func episodeEvent(in TraceInput, pts []domain.Observation, ep *episode) domain.E
 	ev.MaxDurationS = ev.End.Latest.Sub(ev.Start.Earliest).Seconds()
 	from, to := ep.minAl, ep.maxAl
 	ev.RouteFromM, ev.RouteToM = &from, &to
-	hold := float64(in.Policy.TraceHoldS)
 	observed := ev.ObservedDurationS
 	if ep.joined > 0 {
 		observed = last.Sub(first).Seconds()
 	}
-	dur := observed
-	if in.Policy.TraceConfirmMode == domain.ConfirmEstimatedDuration {
-		dur = (observed + ev.MaxDurationS) / 2
-	}
-	ev.Confirmed = hold == 0 || (dur >= hold && len(ep.evidence) >= 2)
+	dur := rule.durationS(pts, locs, ep, observed, ev.MaxDurationS)
+	ev.Confirmed = rule.holdS == 0 || (dur >= rule.holdS && len(ep.evidence) >= rule.minPts)
 	var notes []string
 	if ep.afterGapStart {
 		notes = append(notes, "начало после разрыва наблюдений")
